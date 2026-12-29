@@ -1,7 +1,7 @@
-// Lossless speculative verify and the per-lane guess budget (engine/include/banz/spec_verify.hpp). Distribution checks
+// Lossless speculative verify and the per-lane guess budget (engine/include/banz/core/drafts/spec_verify.hpp). Distribution checks
 // are chi-square at p = 0.001 over 200,000 seeds per case: the tokens a guess step writes must follow plain sampling
 // from p whatever the guesser proposes.
-#include "banz/spec_verify.hpp"
+#include "banz/core/drafts/spec_verify.hpp"
 
 #include <algorithm>
 #include <cmath>

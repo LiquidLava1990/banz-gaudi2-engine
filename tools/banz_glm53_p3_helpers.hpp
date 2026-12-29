@@ -16,6 +16,12 @@
 //   6. CPU-only Pass-3 selftest suite (0 `/dev/accel*` opens)
 
 #pragma once
+#include "banz/core/scalar.hpp"
+#include "banz/core/serve/request.hpp"
+#include "banz/core/stdio/cancel_set.hpp"
+#include "banz/core/stdio/frames.hpp"
+#include "banz/core/stdio/request_line.hpp"
+#include "banz/core/stdio/text.hpp"
 
 #include "banz/direct_roce_nic.hpp"
 #include "banz/hw_direct_scal.hpp"
@@ -25,11 +31,11 @@
 #include "banz/speed_levers.hpp"
 #include "banz_directwave_spec.hpp"
 #include "banz_ep_a2a.hpp"
-#include "banz_moe_mme_dispatch.hpp"
-#include "banz_mme_attn_dispatch.hpp"
-#include "banz_mme_prefill_flash_dispatch.hpp"
+#include "banz/core/experts/mme_dispatch.hpp"
+#include "banz/core/attention/mme_attn_dispatch.hpp"
+#include "banz/core/attention/prefill_flash_dispatch.hpp"
 #include "banz_pchain_adapter.hpp"
-#include "banz_wy_prefill.hpp"
+#include "banz/core/attention/wy_prefill.hpp"
 #include "banz_wy_ref.hpp"
 
 #include <algorithm>
@@ -84,61 +90,14 @@ inline constexpr uint32_t kGlm53NumExperts            = 288u;
 inline constexpr uint32_t kGlm53TopK                  = 8u;
 inline constexpr uint32_t kGlm53MlaKvLoraRank         = 512u;
 
-inline uint32_t f32_to_u32(float f) noexcept {
-    uint32_t u = 0u;
-    std::memcpy(&u, &f, sizeof(u));
-    return u;
-}
+inline uint32_t f32_to_u32(float f) noexcept { return ::banz::core::scalar::f32_bits(f); }
 
-inline float bf16_to_f32(uint16_t b) noexcept {
-    const uint32_t u = static_cast<uint32_t>(b) << 16;
-    float f = 0.0f;
-    std::memcpy(&f, &u, sizeof(f));
-    return f;
-}
+using ::banz::core::scalar::bf16_to_f32;
+using ::banz::core::scalar::f32_to_bf16_rne;
 
-inline uint16_t f32_to_bf16_rne(float f) noexcept {
-    uint32_t u = 0u;
-    std::memcpy(&u, &f, sizeof(u));
-    if ((u & 0x7FFFFFFFu) > 0x7F800000u) return 0x7FC0u; // qNaN
-    const uint32_t lsb = (u >> 16) & 1u;
-    u += 0x7FFFu + lsb;
-    return static_cast<uint16_t>(u >> 16);
-}
+using ::banz::core::stdio::to_lower_copy;
 
-inline std::string to_lower_copy(std::string_view sv) {
-    std::string out(sv);
-    for (char& c : out) {
-        c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
-    }
-    return out;
-}
-
-inline std::string json_escape_str(std::string_view s) {
-    std::string out;
-    out.reserve(s.size() + 8u);
-    for (const unsigned char c : s) {
-        switch (c) {
-            case '\"': out += "\\\""; break;
-            case '\\': out += "\\\\"; break;
-            case '\b': out += "\\b"; break;
-            case '\f': out += "\\f"; break;
-            case '\n': out += "\\n"; break;
-            case '\r': out += "\\r"; break;
-            case '\t': out += "\\t"; break;
-            default:
-                if (c < 0x20u) {
-                    char buf[8];
-                    std::snprintf(buf, sizeof(buf), "\\u%04x", static_cast<unsigned>(c));
-                    out += buf;
-                } else {
-                    out.push_back(static_cast<char>(c));
-                }
-                break;
-        }
-    }
-    return out;
-}
+using ::banz::core::stdio::json_escape_str;
 
 inline bool read_text_file(const std::string& path, std::string& out, std::string* err = nullptr) {
     std::ifstream f(path, std::ios::binary);
@@ -421,7 +380,7 @@ inline bool select_glm53_moe_block_scale(MoeScalePolicy policy,
 
 // ---------------------------------------------------------------------------
 // 2. Card 5 Attention MME, Cascade Shared-Prefix, Pure3Bit KV & DSA Dispatch
-//    Wired via `tools/banz_mme_attn_dispatch.hpp` (48/48 PASS, Opus #23 approved).
+//    Wired via `tools/banz_mme_attn_dispatch.hpp` (48/48 PASS, Review #23 approved).
 //    GLM-5.3 D=512 K==V uses BF16 MME (SP2048 & T=12288 dense) per receipt.
 // ---------------------------------------------------------------------------
 
@@ -719,7 +678,7 @@ inline bool make_fnh_mhc_collapse_norm_f8_params(uint64_t k_va,
 
 // Wave 8 (W8-GLM-1): Fail-closed host ABI validator & builder for `banz_glm53_mhc_sink_norm_f8.o`
 // (12 tensors, 9 SRFs, single-launch `flags |= 16` eliminates 90 barriers + 90 TPC launches/step!).
-// Opus Vet W8 [P2-2] & [N2]/[N3]:
+// Review Vet W8 [P2-2] & [N2]/[N3]:
 //   - Always set `small_vlm = false` (16 KiB static VLM leaves 0 B margin with small_vlm=1).
 //   - Always pass `kRmsEps` (NOT `kHcEps`!) in SRF 5 `hc_rms_eps` to match `mhc_sinkhorn_f32.o`.
 //   - NEVER set `flags & 32` (`emit_pre_only`) when `mhc_sinkhorn_f32.o` runs in the same barrier group.
@@ -876,7 +835,7 @@ inline bool make_mhc_sink_norm_f8_params(uint64_t k_va,
     out = ge::TpcLaunchParams{};
     out.kernel_text_hbm_va = k_va;
     out.code_hash          = k_hash;
-    out.small_vlm          = false; // Opus W8 N3: 16 KiB static VLM
+    out.small_vlm          = false; // Review W8 N3: 16 KiB static VLM
     out.tensors = {
         make_tpc_nd(h_stream_va, ge::kTpcDtBf16, 2u,
                     {width, 4u, num_rows, 1u, 1u}, {1u, width, width * 4u, 0u, 0u}),
@@ -902,7 +861,7 @@ inline bool make_mhc_sink_norm_f8_params(uint64_t k_va,
         sinkhorn_iters,
         f32_to_u32(rms_eps),
         f32_to_u32(0.0f) /*w_off=0.0f for GLM-5.3*/,
-        f32_to_u32(hc_rms_eps) /*Opus W8 P2-2: caller passes kRmsEps, NOT kHcEps!*/,
+        f32_to_u32(hc_rms_eps) /*Review W8 P2-2: caller passes kRmsEps, NOT kHcEps!*/,
         f32_to_u32(hc_eps),
         f32_to_u32(hc_eps),
         f32_to_u32(post_mult),
@@ -992,7 +951,7 @@ inline uint32_t pick_mla_abs_bgemm_batch(const ge::MmeDescriptorCache& mme_cache
     return 0u;
 }
 
-// Wave 8 (Opus W7 P2-2): Cross-rank optional ELF agreement check (prevents silent TP shard drift).
+// Wave 8 (Review W7 P2-2): Cross-rank optional ELF agreement check (prevents silent TP shard drift).
 struct TpRankOptionalElfState {
     uint64_t elf_bundle_hash   = 0ULL;
     bool     has_wy_hilo       = false;
@@ -1037,7 +996,7 @@ inline bool check_tp_optional_elf_parity(const TpRankOptionalElfState* states,
     return true;
 }
 
-// Wave 8 (Opus W7 P2-1): Trim drafter context append span to the newest `ring_toks` (2304) rows
+// Wave 8 (Review W7 P2-1): Trim drafter context append span to the newest `ring_toks` (2304) rows
 // so a single ring-scatter launch never overwrites positions `p` and `p + ring_toks` out of order.
 struct DraftAppendTrim {
     uint32_t skip_rows = 0u;
@@ -1247,39 +1206,9 @@ inline bool make_splitkv_int4_mla_params(uint64_t k_va,
 //    Per P3_SERVER_LIVE_RECEIPT.md: ALWAYS pass all 10 SRFs (incl. top_k,
 //    top_p, min_p at SRFs 7..9) whenever inv_temp > 0 / do_sample != 0!
 // ---------------------------------------------------------------------------
-struct VocabBitmaskPayload {
-    bool                  present = false;
-    std::string           kernel;
-    std::string           mode;
-    uint32_t              active_cols = 0u;
-    uint32_t              mask_words  = 0u;
-    bool                  mask_tail   = true;
-    std::vector<uint32_t> words;
-};
+using VocabBitmaskPayload = ::banz::core::serve::VocabMask;  // the serve loop's one request type
 
-struct SamplingParams {
-    float    temperature        = 0.0f;  // <= 0 -> deterministic greedy argmax
-    int32_t  top_k              = 0;     // <= 0 or >= V disables
-    float    top_p              = 1.0f;  // (0, 1) enables nucleus
-    float    min_p              = 0.0f;  // > 0 enables min-p (clamped to <= 1.0f)
-    float    repetition_penalty = 1.0f;  // 1.0 disables (CTRL)
-    float    presence_penalty   = 0.0f;  // 0.0 disables
-    float    frequency_penalty  = 0.0f;  // 0.0 disables
-    uint64_t seed               = 0ULL;
-    bool     has_seed           = false; // true when caller supplied an explicit non-null seed
-    bool     do_sample          = false;
-    float    final_softcap      = 0.0f;  // Wave 11 SRF 10: <= 0.0f disables (0-ULP no-op)
-
-    float effective_inv_temp() const noexcept {
-        if (!do_sample || !(temperature > 0.0f) || !std::isfinite(temperature)) return 0.0f;
-        return 1.0f / temperature;
-    }
-    bool has_penalties() const noexcept {
-        return (repetition_penalty != 1.0f && std::isfinite(repetition_penalty)) ||
-               (presence_penalty != 0.0f && std::isfinite(presence_penalty)) ||
-               (frequency_penalty != 0.0f && std::isfinite(frequency_penalty));
-    }
-};
+using SamplingParams = ::banz::core::serve::Sampling;
 
 inline bool make_batched_sampler_10srf_params(uint64_t k_va,
                                               uint64_t k_hash,
@@ -1819,7 +1748,7 @@ inline SeededVerifyResult verify_seeded_draft_sequence(const uint16_t* verify_lo
         const SampleOutcome so = sample_logits_host_bf16(
             row, vocab_size, sp, track_pen ? tok_counts_opt : nullptr, nullptr,
             base_step_idx + uint64_t(i));
-        // Opus #A [P1-1]: Never accept invalid negative token_id (-1) or score_nan row against a -1 draft pad!
+        // Review #A [P1-1]: Never accept invalid negative token_id (-1) or score_nan row against a -1 draft pad!
         if (!drafts || so.token_id < 0 || so.score_nan || so.token_id != drafts[i]) {
             out.bonus_outcome = so;
             undo_bumps();
@@ -1858,7 +1787,7 @@ inline size_t choose_prefill_interleave_chunk(size_t eff_chunk_base,
         return std::min<size_t>(eff_chunk_base, std::max<uint32_t>(64u, req_budget_tokens));
     }
     if (default_interleave_slice > 0u) {
-        // Opus #2B #5: when <= 4 decode slots are active, bump slice to >= 1024 to cut
+        // Review #2B #5: when <= 4 decode slots are active, bump slice to >= 1024 to cut
         // interleaved prefill loop overhead 4x and coalesce burst arrivals into 1 wave.
         const uint32_t eff_slice = (adaptive_low_concurrency && n_decoding <= 4u)
                                        ? std::max<uint32_t>(default_interleave_slice, 1024u)
@@ -2039,7 +1968,7 @@ inline bool parse_glm53_module_mask_csv(const char* csv,
         size_t b = tok.size();
         while (b > a && std::isspace(static_cast<unsigned char>(tok[b - 1u]))) --b;
         const std::string t = tok.substr(a, b - a);
-        // Opus #44b [P2-4]: Strictly reject empty CSV entries ("4,,5", "4,", ",4", ",", "4, ,5").
+        // Review #44b [P2-4]: Strictly reject empty CSV entries ("4,,5", "4,", ",4", ",", "4, ,5").
         if (t.empty()) {
             if (err) *err = std::string("Empty module token in BANZ_ALLOWED_MODULES: ") + csv;
             out_mask = 0u;
@@ -2143,7 +2072,7 @@ inline bool discover_allowed_node_a_roce(const std::vector<uint32_t>& modules,
     return true;
 }
 
-// Opus #44b [P1-3]: Derive host NUMA binding node from per-module sysfs topology (fallback:
+// Review #44b [P1-3]: Derive host NUMA binding node from per-module sysfs topology (fallback:
 // Gaudi 2 HLS-2 Node B modules 0..3 -> NUMA 0, Node A modules 4..7 -> NUMA 1). Returns -1
 // (no hard single-socket bind) when modules span multiple sockets or the list is empty.
 inline int resolve_glm53_numa_node(const std::vector<uint32_t>& modules,
@@ -2183,734 +2112,29 @@ inline RoceArChunkPlan plan_roce_ar_chunks(uint32_t total_rows,
 }
 
 // ---------------------------------------------------------------------------
-// 6. `--serve-stdio` Framed-JSONL Protocol (`server/src/runner_bridge.rs`)
+// 6. `--serve-stdio` Framed-JSONL Protocol (`server/src/runner_bridge.rs`): the core's (banz/core/stdio), GLM's
+//    names below; GLM's own parts are its ready line and its effort rule's name.
 // ---------------------------------------------------------------------------
-enum class StdioCmdKind : uint8_t {
-    Invalid       = 0u,
-    Ping          = 1u,
-    Generate      = 2u,
-    Cancel        = 3u,
-    Shutdown      = 4u,
-    Enqueue       = 5u, // NDJSON Protocol v2 multi-slot continuous batching (P6-01)
-    EvictSlot     = 6u, // NDJSON Protocol v2 LRU checkpoint eviction (P6-18)
-    EvictIdleSlot = 7u, // NDJSON Protocol v2 idle-session DDR offload hook (P6-23)
-};
-
-struct StdioGenerateReq {
-    uint64_t                 id = 0ULL;
-    bool                     is_v2_enqueue = false;
-    std::vector<int32_t>     prompt_ids;
-    uint32_t                 max_tokens = 256u;
-    SamplingParams           sampling{};
-    std::vector<std::string> stop;
-    std::string              reasoning_effort; // empty = keep current; xhigh -> max
-    bool                     has_clear_thinking = false;
-    bool                     clear_thinking = false;
-    uint32_t                 cached_prefix_tokens = 0u;
-    uint64_t                 checkpoint_id = 0ULL;
-    bool                     has_checkpoint_id = false;
-    uint32_t                 checkpoint_tokens = 0u;
-    bool                     has_checkpoint_tokens = false;
-    int32_t                  slot_affinity = -1;
-    uint32_t                 prefill_budget_tokens = 0u;
-    std::vector<uint64_t>    sys_ckpt_ends; // Wave 8.1: optional explicit prefix checkpoint offsets (up to 2 kept)
-    std::vector<std::string> prefix_block_hashes;
-    VocabBitmaskPayload      vocab_bitmask{};
-    std::string              levers_json; // raw flat JSON object string if present
-};
-
-struct StdioCmd {
-    StdioCmdKind     kind = StdioCmdKind::Invalid;
-    uint64_t         seq  = 0ULL; // ping
-    uint64_t         id   = 0ULL; // cancel / generate / enqueue (req_id or id)
-    uint64_t         checkpoint_id = 0ULL;
-    bool             has_checkpoint_id = false;
-    int32_t          slot_affinity = -1;
-    bool             offload_to_ddr = true;
-    uint64_t         cmd_seq = 0ULL;
-    bool             has_cmd_seq = false;
-    StdioGenerateReq gen{};
-};
-
-struct StdioStats {
-    size_t   prompt_tokens          = 0u;
-    size_t   cached_tokens          = 0u;
-    bool     prefix_prefill_skipped = false;
-    size_t   output_tokens          = 0u;
-    uint32_t draft_k                = 0u;
-    double   accepted_drafts        = 0.0;
-    double   step_ms                = 0.0;
-    double   ttft_ms                = 0.0;
-    double   decode_tok_s           = 0.0;
-    uint64_t free_hbm_bytes         = 0ULL;
-    double   free_hbm_gib           = 0.0;
-    // NDJSON Protocol v2 checkpoint telemetry (P6-01 / P6-18; checkpoint_id==0 => omitted)
-    uint64_t checkpoint_id          = 0ULL;
-    size_t   checkpoint_tokens      = 0u;
-    uint64_t checkpoint_bytes       = 0ULL;
-    int32_t  slot_id                = -1;
-    bool     spec_compatible        = false;
-    bool     dsa_kpool_saved        = false;
-};
+using ::banz::core::stdio::StdioCmdKind;
+using ::banz::core::stdio::StdioGenerateReq;
+using ::banz::core::stdio::StdioCmd;
+using ::banz::core::stdio::StdioStats;
 
 namespace detail {
-
-class JsonCursor {
-public:
-    explicit JsonCursor(std::string_view s) noexcept : s_(s) {}
-
-    void skip_ws() noexcept {
-        while (pos_ < s_.size() &&
-               (s_[pos_] == ' ' || s_[pos_] == '\t' || s_[pos_] == '\r' || s_[pos_] == '\n')) {
-            ++pos_;
-        }
-    }
-    bool eof() noexcept { skip_ws(); return pos_ >= s_.size(); }
-    char peek() noexcept { skip_ws(); return (pos_ < s_.size()) ? s_[pos_] : '\0'; }
-    bool consume(char ch) noexcept {
-        skip_ws();
-        if (pos_ < s_.size() && s_[pos_] == ch) { ++pos_; return true; }
-        return false;
-    }
-    size_t pos() const noexcept { return pos_; }
-    std::string_view slice(size_t a, size_t b) const noexcept {
-        return (a <= b && b <= s_.size()) ? s_.substr(a, b - a) : std::string_view{};
-    }
-
-    bool parse_string(std::string& out) {
-        out.clear();
-        if (!consume('\"')) return false;
-        while (pos_ < s_.size()) {
-            const char c = s_[pos_++];
-            if (c == '\"') return true;
-            if (c == '\\') {
-                if (pos_ >= s_.size()) return false;
-                const char e = s_[pos_++];
-                switch (e) {
-                    case '\"': out.push_back('\"'); break;
-                    case '\\': out.push_back('\\'); break;
-                    case '/':  out.push_back('/');  break;
-                    case 'b':  out.push_back('\b'); break;
-                    case 'f':  out.push_back('\f'); break;
-                    case 'n':  out.push_back('\n'); break;
-                    case 'r':  out.push_back('\r'); break;
-                    case 't':  out.push_back('\t'); break;
-                    case 'u': {
-                        if (pos_ + 4u > s_.size()) return false;
-                        uint32_t cp = 0u;
-                        for (int k = 0; k < 4; ++k) {
-                            const char h = s_[pos_++];
-                            cp <<= 4;
-                            if (h >= '0' && h <= '9') cp |= static_cast<uint32_t>(h - '0');
-                            else if (h >= 'a' && h <= 'f') cp |= static_cast<uint32_t>(h - 'a' + 10);
-                            else if (h >= 'A' && h <= 'F') cp |= static_cast<uint32_t>(h - 'A' + 10);
-                            else return false;
-                        }
-                        if (cp < 0x80u) {
-                            out.push_back(static_cast<char>(cp));
-                        } else if (cp < 0x800u) {
-                            out.push_back(static_cast<char>(0xC0u | (cp >> 6)));
-                            out.push_back(static_cast<char>(0x80u | (cp & 0x3Fu)));
-                        } else {
-                            out.push_back(static_cast<char>(0xE0u | (cp >> 12)));
-                            out.push_back(static_cast<char>(0x80u | ((cp >> 6) & 0x3Fu)));
-                            out.push_back(static_cast<char>(0x80u | (cp & 0x3Fu)));
-                        }
-                        break;
-                    }
-                    default: return false;
-                }
-            } else {
-                out.push_back(c);
-            }
-        }
-        return false;
-    }
-
-    bool parse_bool(bool& out) {
-        skip_ws();
-        if (s_.substr(pos_, 4u) == "true")  { pos_ += 4u; out = true;  return true; }
-        if (s_.substr(pos_, 5u) == "false") { pos_ += 5u; out = false; return true; }
-        return false;
-    }
-
-    bool parse_null() {
-        skip_ws();
-        if (s_.substr(pos_, 4u) == "null") { pos_ += 4u; return true; }
-        return false;
-    }
-
-    bool parse_number_token(std::string& tok) {
-        skip_ws();
-        const size_t start = pos_;
-        if (pos_ < s_.size() && s_[pos_] == '-') ++pos_;
-        bool any = false;
-        while (pos_ < s_.size() && std::isdigit(static_cast<unsigned char>(s_[pos_]))) {
-            ++pos_;
-            any = true;
-        }
-        if (pos_ < s_.size() && s_[pos_] == '.') {
-            ++pos_;
-            while (pos_ < s_.size() && std::isdigit(static_cast<unsigned char>(s_[pos_]))) {
-                ++pos_;
-                any = true;
-            }
-        }
-        if (any && pos_ < s_.size() && (s_[pos_] == 'e' || s_[pos_] == 'E')) {
-            ++pos_;
-            if (pos_ < s_.size() && (s_[pos_] == '+' || s_[pos_] == '-')) ++pos_;
-            bool exp_any = false;
-            while (pos_ < s_.size() && std::isdigit(static_cast<unsigned char>(s_[pos_]))) {
-                ++pos_;
-                exp_any = true;
-            }
-            if (!exp_any) return false;
-        }
-        if (!any) return false;
-        tok.assign(s_.substr(start, pos_ - start));
-        return true;
-    }
-
-    bool parse_u64(uint64_t& out) {
-        std::string tok;
-        if (!parse_number_token(tok) || tok.empty() || tok[0] == '-' || tok.size() > 20u) return false;
-        if (!std::isdigit(static_cast<unsigned char>(tok[0]))) return false;
-        char* ep = nullptr;
-        errno = 0;
-        const unsigned long long v = std::strtoull(tok.c_str(), &ep, 10);
-        if (errno == ERANGE || !ep || *ep != '\0') return false;
-        out = static_cast<uint64_t>(v);
-        return true;
-    }
-
-    bool parse_i64(int64_t& out) {
-        std::string tok;
-        if (!parse_number_token(tok) || tok.empty()) return false;
-        char* ep = nullptr;
-        const long long v = std::strtoll(tok.c_str(), &ep, 10);
-        if (!ep || *ep != '\0') return false;
-        out = static_cast<int64_t>(v);
-        return true;
-    }
-
-    bool parse_f64(double& out) {
-        std::string tok;
-        if (!parse_number_token(tok) || tok.empty()) return false;
-        char* ep = nullptr;
-        const double v = std::strtod(tok.c_str(), &ep);
-        if (!ep || *ep != '\0' || !std::isfinite(v)) return false;
-        out = v;
-        return true;
-    }
-
-    bool skip_value(int depth = 0) {
-        if (depth > 32) return false;
-        const char c = peek();
-        if (c == '\"') { std::string tmp; return parse_string(tmp); }
-        if (c == 't' || c == 'f') { bool b = false; return parse_bool(b); }
-        if (c == 'n') { return parse_null(); }
-        if (c == '[') {
-            ++pos_;
-            if (consume(']')) return true;
-            for (;;) {
-                if (!skip_value(depth + 1)) return false;
-                if (consume(']')) return true;
-                if (!consume(',')) return false;
-            }
-        }
-        if (c == '{') {
-            ++pos_;
-            if (consume('}')) return true;
-            for (;;) {
-                std::string k;
-                if (!parse_string(k) || !consume(':') || !skip_value(depth + 1)) return false;
-                if (consume('}')) return true;
-                if (!consume(',')) return false;
-            }
-        }
-        std::string num;
-        return parse_number_token(num);
-    }
-
-private:
-    std::string_view s_;
-    size_t           pos_ = 0u;
-};
-
-inline bool parse_bitmask_obj(JsonCursor& cur, VocabBitmaskPayload& bm) {
-    bm = VocabBitmaskPayload{};
-    if (cur.parse_null()) return true;
-    if (!cur.consume('{')) return false;
-    bm.present = true;
-    if (cur.consume('}')) return true;
-    for (;;) {
-        std::string k;
-        if (!cur.parse_string(k) || !cur.consume(':')) return false;
-        if (k == "kernel") {
-            if (!cur.parse_string(bm.kernel)) return false;
-        } else if (k == "mode") {
-            if (!cur.parse_string(bm.mode)) return false;
-        } else if (k == "active_cols") {
-            uint64_t v = 0ULL;
-            if (!cur.parse_u64(v)) return false;
-            bm.active_cols = static_cast<uint32_t>(v);
-        } else if (k == "mask_words") {
-            uint64_t v = 0ULL;
-            if (!cur.parse_u64(v)) return false;
-            bm.mask_words = static_cast<uint32_t>(v);
-        } else if (k == "mask_tail") {
-            if (!cur.parse_bool(bm.mask_tail)) return false;
-        } else if (k == "words") {
-            if (!cur.consume('[')) return false;
-            bm.words.clear();
-            if (!cur.consume(']')) {
-                for (;;) {
-                    uint64_t w = 0ULL;
-                    if (!cur.parse_u64(w)) return false;
-                    bm.words.push_back(static_cast<uint32_t>(w));
-                    if (cur.consume(']')) break;
-                    if (!cur.consume(',')) return false;
-                }
-            }
-        } else {
-            if (!cur.skip_value()) return false;
-        }
-        if (cur.consume('}')) return true;
-        if (!cur.consume(',')) return false;
-    }
-}
-
+using ::banz::core::stdio::detail::JsonCursor;
+using ::banz::core::stdio::detail::parse_bitmask_obj;
 } // namespace detail
 
+static_assert(kGlm53MaxSysCkptJsonItems == ::banz::core::stdio::kMaxSysCkptItems, "the parser's sys checkpoint cap");
+
 inline bool normalize_glm53_effort(std::string_view raw, std::string& out) {
-    const std::string v = to_lower_copy(raw);
-    if (v == "high") { out = "high"; return true; }
-    if (v == "max" || v == "xhigh") { out = "max"; return true; } // xhigh -> max auto-map!
-    return false;
+    return ::banz::core::stdio::effort_high_max(raw, out);
 }
 
-inline bool parse_stdio_jsonl_line(std::string_view line, StdioCmd& out, std::string* err = nullptr) {
-    out = StdioCmd{};
-    detail::JsonCursor cur(line);
-    if (!cur.consume('{')) {
-        if (err) *err = "Expected JSON object";
-        return false;
-    }
-    std::string cmd_str;
-    bool has_id = false;
-    bool has_req_id = false;
-    bool has_temp = false;
-    bool saw_do_sample = false;
-    bool explicit_do_sample = false;
-    std::string deferred_err;
-
-    if (!cur.consume('}')) {
-        for (;;) {
-            std::string k;
-            if (!cur.parse_string(k) || !cur.consume(':')) {
-                if (err) *err = "Malformed JSON key/colon";
-                return false;
-            }
-            if (k == "cmd") {
-                if (!cur.parse_string(cmd_str)) {
-                    if (err) *err = "Invalid 'cmd' string";
-                    return false;
-                }
-            } else if (k == "seq") {
-                if (!cur.parse_u64(out.seq)) {
-                    if (err) *err = "Invalid 'seq' uint64";
-                    return false;
-                }
-            } else if (k == "cmd_seq") {
-                if (!cur.parse_null()) {
-                    if (!cur.parse_u64(out.cmd_seq)) {
-                        if (err) *err = "Invalid 'cmd_seq' uint64";
-                        return false;
-                    }
-                    out.has_cmd_seq = true;
-                }
-            } else if (k == "req_id") {
-                if (!cur.parse_u64(out.id)) {
-                    if (err) *err = "Invalid 'req_id' uint64";
-                    return false;
-                }
-                out.gen.id = out.id;
-                has_id = true;
-                has_req_id = true;
-            } else if (k == "id") {
-                uint64_t iv = 0ULL;
-                if (!cur.parse_u64(iv)) {
-                    if (err) *err = "Invalid 'id' uint64";
-                    return false;
-                }
-                if (!has_req_id) {
-                    out.id = iv;
-                    out.gen.id = iv;
-                }
-                has_id = true;
-            } else if (k == "checkpoint_id") {
-                if (!cur.parse_null()) {
-                    uint64_t cid = 0ULL;
-                    bool cid_ok = false;
-                    const char pk = cur.peek();
-                    if (pk == '\"') {
-                        std::string cs;
-                        if (!cur.parse_string(cs)) {
-                            if (err) *err = "Invalid 'checkpoint_id' string";
-                            return false;
-                        }
-                        if (cs.empty()) {
-                            if (deferred_err.empty()) deferred_err = "Invalid or empty 'checkpoint_id' string";
-                        } else if (cs.size() > 20u || !std::isdigit(static_cast<unsigned char>(cs[0]))) {
-                            if (deferred_err.empty()) deferred_err = "Invalid numeric 'checkpoint_id' string";
-                        } else {
-                            char* ep = nullptr;
-                            errno = 0;
-                            const unsigned long long v = std::strtoull(cs.c_str(), &ep, 10);
-                            if (errno == ERANGE || !ep || *ep != '\0') {
-                                if (deferred_err.empty()) deferred_err = "Invalid or overflowing 'checkpoint_id' string";
-                            } else {
-                                cid = static_cast<uint64_t>(v);
-                                cid_ok = true;
-                            }
-                        }
-                    } else if (std::isdigit(static_cast<unsigned char>(pk)) || pk == '-') {
-                        if (cur.parse_u64(cid)) {
-                            cid_ok = true;
-                        } else if (deferred_err.empty()) {
-                            deferred_err = "Invalid 'checkpoint_id' uint64";
-                        }
-                    } else {
-                        if (!cur.skip_value()) {
-                            if (err) *err = "Invalid 'checkpoint_id' uint64";
-                            return false;
-                        }
-                        if (deferred_err.empty()) deferred_err = "Invalid 'checkpoint_id' uint64";
-                    }
-                    if (cid_ok) {
-                        out.checkpoint_id = cid;
-                        out.has_checkpoint_id = true;
-                        out.gen.checkpoint_id = cid;
-                        out.gen.has_checkpoint_id = true;
-                    }
-                }
-            } else if (k == "checkpoint_tokens") {
-                if (!cur.parse_null()) {
-                    uint64_t ct = 0ULL;
-                    if (!cur.parse_u64(ct)) {
-                        if (err) *err = "Invalid 'checkpoint_tokens' uint64";
-                        return false;
-                    }
-                    out.gen.checkpoint_tokens = static_cast<uint32_t>(std::min<uint64_t>(ct, 1048576ULL));
-                    out.gen.has_checkpoint_tokens = true;
-                }
-            } else if (k == "slot_affinity") {
-                if (!cur.parse_null()) {
-                    int64_t sa = -1;
-                    if (!cur.parse_i64(sa)) {
-                        if (err) *err = "Invalid 'slot_affinity'";
-                        return false;
-                    }
-                    out.slot_affinity = (sa >= 0 && sa < 1024) ? static_cast<int32_t>(sa) : -1;
-                    out.gen.slot_affinity = out.slot_affinity;
-                }
-            } else if (k == "prefill_budget_tokens") {
-                if (!cur.parse_null()) {
-                    uint64_t pb = 0ULL;
-                    if (!cur.parse_u64(pb)) {
-                        if (err) *err = "Invalid 'prefill_budget_tokens'";
-                        return false;
-                    }
-                    out.gen.prefill_budget_tokens = static_cast<uint32_t>(std::min<uint64_t>(pb, 1048576ULL));
-                }
-            } else if (k == "sys_ckpt_ends") {
-                out.gen.sys_ckpt_ends.clear();
-                if (!cur.parse_null()) {
-                    if (!cur.consume('[')) {
-                        if (err) *err = "Expected array for 'sys_ckpt_ends'";
-                        return false;
-                    }
-                    if (!cur.consume(']')) {
-                        for (;;) {
-                            uint64_t end_off = 0ULL;
-                            if (!cur.parse_u64(end_off)) {
-                                if (err) *err = "Invalid unsigned integer in 'sys_ckpt_ends'";
-                                return false;
-                            }
-                            if (out.gen.sys_ckpt_ends.size() >= kGlm53MaxSysCkptJsonItems) {
-                                if (err) *err = "Too many entries in 'sys_ckpt_ends' (max 16)";
-                                return false;
-                            }
-                            out.gen.sys_ckpt_ends.push_back(end_off);
-                            if (cur.consume(']')) break;
-                            if (!cur.consume(',')) {
-                                if (err) *err = "Expected ',' or ']' in 'sys_ckpt_ends'";
-                                return false;
-                            }
-                        }
-                    }
-                }
-            } else if (k == "offload_to_ddr") {
-                if (!cur.parse_bool(out.offload_to_ddr)) {
-                    if (err) *err = "Invalid 'offload_to_ddr'";
-                    return false;
-                }
-            } else if (k == "prompt_ids") {
-                if (!cur.consume('[')) {
-                    if (err) *err = "Expected array for 'prompt_ids'";
-                    return false;
-                }
-                out.gen.prompt_ids.clear();
-                if (!cur.consume(']')) {
-                    for (;;) {
-                        int64_t tid = 0;
-                        if (!cur.parse_i64(tid) || tid < 0 || tid >= static_cast<int64_t>(kGlm53VocabGlobal)) {
-                            if (err) *err = "Out-of-range token ID in 'prompt_ids'";
-                            return false;
-                        }
-                        out.gen.prompt_ids.push_back(static_cast<int32_t>(tid));
-                        if (cur.consume(']')) break;
-                        if (!cur.consume(',')) {
-                            if (err) *err = "Expected ',' in 'prompt_ids'";
-                            return false;
-                        }
-                    }
-                }
-            } else if (k == "max_tokens") {
-                uint64_t mt = 0ULL;
-                if (!cur.parse_u64(mt)) {
-                    if (err) *err = "Invalid 'max_tokens'";
-                    return false;
-                }
-                out.gen.max_tokens = static_cast<uint32_t>(std::min<uint64_t>(mt, 1048576ULL));
-            } else if (k == "temperature") {
-                double t = 0.0;
-                if (!cur.parse_f64(t) || t < 0.0) {
-                    if (err) *err = "Invalid 'temperature'";
-                    return false;
-                }
-                out.gen.sampling.temperature = static_cast<float>(t);
-                has_temp = true;
-            } else if (k == "do_sample") {
-                if (!cur.parse_bool(explicit_do_sample)) {
-                    if (err) *err = "Invalid 'do_sample'";
-                    return false;
-                }
-                saw_do_sample = true;
-            } else if (k == "top_k") {
-                int64_t tk = 0;
-                if (!cur.parse_i64(tk)) {
-                    if (err) *err = "Invalid 'top_k'";
-                    return false;
-                }
-                out.gen.sampling.top_k = static_cast<int32_t>(std::max<int64_t>(0, tk));
-            } else if (k == "top_p") {
-                double tp = 1.0;
-                if (!cur.parse_f64(tp)) {
-                    if (err) *err = "Invalid 'top_p'";
-                    return false;
-                }
-                out.gen.sampling.top_p = static_cast<float>(tp);
-            } else if (k == "min_p") {
-                double mp = 0.0;
-                if (!cur.parse_f64(mp)) {
-                    if (err) *err = "Invalid 'min_p'";
-                    return false;
-                }
-                out.gen.sampling.min_p = static_cast<float>(mp);
-            } else if (k == "seed") {
-                if (!cur.parse_null()) {
-                    if (!cur.parse_u64(out.gen.sampling.seed)) {
-                        if (err) *err = "Invalid 'seed'";
-                        return false;
-                    }
-                    out.gen.sampling.has_seed = true;
-                }
-            } else if (k == "repetition_penalty") {
-                if (!cur.parse_null()) {
-                    double v = 1.0;
-                    if (!cur.parse_f64(v)) {
-                        if (err) *err = "Invalid 'repetition_penalty'";
-                        return false;
-                    }
-                    out.gen.sampling.repetition_penalty = static_cast<float>(v);
-                }
-            } else if (k == "presence_penalty") {
-                if (!cur.parse_null()) {
-                    double v = 0.0;
-                    if (!cur.parse_f64(v)) {
-                        if (err) *err = "Invalid 'presence_penalty'";
-                        return false;
-                    }
-                    out.gen.sampling.presence_penalty = static_cast<float>(v);
-                }
-            } else if (k == "frequency_penalty") {
-                if (!cur.parse_null()) {
-                    double v = 0.0;
-                    if (!cur.parse_f64(v)) {
-                        if (err) *err = "Invalid 'frequency_penalty'";
-                        return false;
-                    }
-                    out.gen.sampling.frequency_penalty = static_cast<float>(v);
-                }
-            } else if (k == "stop") {
-                if (!cur.consume('[')) {
-                    if (err) *err = "Expected array for 'stop'";
-                    return false;
-                }
-                out.gen.stop.clear();
-                if (!cur.consume(']')) {
-                    for (;;) {
-                        std::string sv;
-                        if (!cur.parse_string(sv)) return false;
-                        out.gen.stop.push_back(std::move(sv));
-                        if (cur.consume(']')) break;
-                        if (!cur.consume(',')) return false;
-                    }
-                }
-            } else if (k == "reasoning_effort") {
-                if (!cur.parse_null()) {
-                    std::string raw_eff;
-                    if (!cur.parse_string(raw_eff)) {
-                        if (err) *err = "Invalid 'reasoning_effort'";
-                        return false;
-                    }
-                    if (!raw_eff.empty()) {
-                        std::string norm;
-                        if (!normalize_glm53_effort(raw_eff, norm)) {
-                            if (err) {
-                                *err = "Invalid reasoning_effort '" + raw_eff +
-                                       "' (expected high|max|xhigh)";
-                            }
-                            return false;
-                        }
-                        out.gen.reasoning_effort = std::move(norm);
-                    }
-                }
-            } else if (k == "clear_thinking") {
-                bool ct = false;
-                if (!cur.parse_bool(ct)) {
-                    if (err) *err = "Invalid 'clear_thinking'";
-                    return false;
-                }
-                out.gen.has_clear_thinking = true;
-                out.gen.clear_thinking = ct;
-            } else if (k == "cached_prefix_tokens") {
-                uint64_t cpt = 0ULL;
-                if (!cur.parse_u64(cpt)) return false;
-                out.gen.cached_prefix_tokens = static_cast<uint32_t>(cpt);
-            } else if (k == "prefix_block_hashes") {
-                if (!cur.consume('[')) return false;
-                out.gen.prefix_block_hashes.clear();
-                if (!cur.consume(']')) {
-                    for (;;) {
-                        std::string hv;
-                        if (!cur.parse_string(hv)) return false;
-                        out.gen.prefix_block_hashes.push_back(std::move(hv));
-                        if (cur.consume(']')) break;
-                        if (!cur.consume(',')) return false;
-                    }
-                }
-            } else if (k == "vocab_bitmask") {
-                if (!detail::parse_bitmask_obj(cur, out.gen.vocab_bitmask)) {
-                    if (err) *err = "Invalid 'vocab_bitmask' object";
-                    return false;
-                }
-            } else if (k == "levers") {
-                cur.skip_ws();
-                if (!cur.parse_null()) {
-                    const size_t b0 = cur.pos();
-                    if (cur.peek() != '{' || !cur.skip_value()) {
-                        if (err) *err = "Invalid 'levers' JSON object";
-                        return false;
-                    }
-                    out.gen.levers_json.assign(cur.slice(b0, cur.pos()));
-                }
-            } else {
-                if (!cur.skip_value()) {
-                    if (err) *err = "Invalid JSON value for key '" + k + "'";
-                    return false;
-                }
-            }
-            if (cur.consume('}')) break;
-            if (!cur.consume(',')) {
-                if (err) *err = "Expected ',' or '}' in JSON object";
-                return false;
-            }
-        }
-    }
-    if (!cur.eof()) {
-        if (err) *err = "Trailing bytes after JSON object";
-        return false;
-    }
-    if (!deferred_err.empty()) {
-        out.gen.is_v2_enqueue = (to_lower_copy(cmd_str) == "enqueue");
-        if (err) *err = deferred_err;
-        return false;
-    }
-
-    const std::string cl = to_lower_copy(cmd_str);
-    if (cl == "ping") {
-        out.kind = StdioCmdKind::Ping;
-        return true;
-    }
-    if (cl == "shutdown" || cl == "exit") {
-        out.kind = StdioCmdKind::Shutdown;
-        return true;
-    }
-    if (cl == "cancel") {
-        if (!has_id) {
-            if (err) *err = "cancel command missing 'id'";
-            return false;
-        }
-        out.kind = StdioCmdKind::Cancel;
-        return true;
-    }
-    if (cl == "evict_slot") {
-        if (!out.has_checkpoint_id) {
-            if (err) *err = "evict_slot command missing 'checkpoint_id'";
-            return false;
-        }
-        out.kind = StdioCmdKind::EvictSlot;
-        return true;
-    }
-    if (cl == "evict_idle_slot") {
-        if (!out.has_checkpoint_id) {
-            if (err) *err = "evict_idle_slot command missing 'checkpoint_id'";
-            return false;
-        }
-        out.kind = StdioCmdKind::EvictIdleSlot;
-        return true;
-    }
-    if (cl == "generate" || cl == "enqueue" || (cl.empty() && !out.gen.prompt_ids.empty())) {
-        out.gen.is_v2_enqueue = (cl == "enqueue");
-        if (!has_id) {
-            if (err) *err = (cl == "enqueue") ? "enqueue command missing 'req_id'" : "generate command missing 'id'";
-            return false;
-        }
-        if (out.gen.has_clear_thinking && out.gen.clear_thinking) {
-            if (err) *err = "clear_thinking=true refused by owner policy (thinking always ON)";
-            return false;
-        }
-        if (out.gen.prompt_ids.empty()) {
-            if (err) *err = (cl == "enqueue") ? "enqueue command requires non-empty 'prompt_ids'"
-                                              : "generate command requires non-empty 'prompt_ids'";
-            return false;
-        }
-        out.gen.sampling.do_sample = saw_do_sample
-                                         ? (explicit_do_sample && out.gen.sampling.temperature > 0.0f)
-                                         : (has_temp && out.gen.sampling.temperature > 0.0f);
-        if (cl == "enqueue") {
-            out.gen.is_v2_enqueue = true;
-            out.kind = StdioCmdKind::Enqueue;
-        } else {
-            out.gen.is_v2_enqueue = false;
-            out.kind = StdioCmdKind::Generate;
-        }
-        return true;
-    }
-    if (err) *err = "Unknown cmd: '" + cmd_str + "'";
-    return false;
+// `token_bound`: prompt token ids at or past it are refused (the model's vocabulary).
+inline bool parse_stdio_jsonl_line(std::string_view line, StdioCmd& out, std::string* err = nullptr,
+                                   uint32_t token_bound = kGlm53VocabGlobal) {
+    return ::banz::core::stdio::parse_stdio_jsonl_line(line, out, err, token_bound, &normalize_glm53_effort);
 }
 
 inline std::string format_ready_jsonl(uint32_t tp_size,
@@ -2938,198 +2162,17 @@ inline std::string format_ready_jsonl(uint32_t tp_size,
     return oss.str();
 }
 
-inline std::string format_pong_jsonl(uint64_t seq) {
-    std::ostringstream oss;
-    oss << "{\"event\":\"pong\",\"seq\":" << seq << "}";
-    return oss.str();
-}
-
-// Per-request prefill-chunk progress heartbeat (`[N-P2-C]`) consumed by server `runner_bridge.rs`.
-inline std::string format_progress_jsonl(uint64_t id, size_t done_tokens) {
-    std::ostringstream oss;
-    oss << "{\"event\":\"progress\",\"id\":" << id << ",\"done_tokens\":" << done_tokens << "}";
-    return oss.str();
-}
-
-// NDJSON Protocol v2 per-request progress frame (supports queued heartbeat contract `queued_progress`).
-inline std::string format_progress_v2_jsonl(uint64_t id, size_t prefilled_tokens, bool queued) {
-    std::ostringstream oss;
-    oss << "{\"event\":\"progress\",\"id\":" << id
-        << ",\"req_id\":" << id
-        << ",\"done_tokens\":" << prefilled_tokens
-        << ",\"prefilled\":" << prefilled_tokens
-        << ",\"queued\":" << (queued ? "true" : "false") << "}";
-    return oss.str();
-}
-
-// NDJSON Protocol v2 cancel acknowledgement (releases server `zombie_slots` immediately
-// and includes saved `checkpoint_id` when non-zero so late-cancel eviction fires cleanly).
-inline std::string format_cancelled_jsonl(uint64_t id, uint64_t checkpoint_id = 0ULL) {
-    std::ostringstream oss;
-    oss << "{\"event\":\"cancelled\",\"id\":" << id << ",\"req_id\":" << id;
-    if (checkpoint_id != 0ULL) oss << ",\"checkpoint_id\":" << checkpoint_id;
-    oss << "}";
-    return oss.str();
-}
-
-inline std::string format_slot_evicted_jsonl(uint64_t checkpoint_id,
-                                             uint64_t cmd_seq = 0ULL,
-                                             bool has_cmd_seq = false) {
-    std::ostringstream oss;
-    oss << "{\"event\":\"slot_evicted\",\"checkpoint_id\":" << checkpoint_id;
-    if (has_cmd_seq) oss << ",\"cmd_seq\":" << cmd_seq;
-    oss << "}";
-    return oss.str();
-}
-
-// Fable G6: Proactive runner notification for internal LRU checkpoint eviction (distinct from
-// solicited `slot_evicted` command ACKs). Matches `server/src/runner_bridge.rs:2155-2179`.
-// Skips id=0 and duplicate IDs; returns empty string when no non-zero IDs remain.
-inline std::string format_checkpoint_evicted_jsonl(const std::vector<uint64_t>& checkpoint_ids,
-                                                   const char* reason = "lru") {
-    std::vector<uint64_t> uniq;
-    uniq.reserve(checkpoint_ids.size());
-    for (uint64_t cid : checkpoint_ids) {
-        if (cid == 0ULL) continue;
-        if (std::find(uniq.begin(), uniq.end(), cid) == uniq.end()) {
-            uniq.push_back(cid);
-        }
-    }
-    if (uniq.empty()) return {};
-    std::ostringstream oss;
-    oss << "{\"event\":\"checkpoint_evicted\",\"checkpoint_ids\":[";
-    for (size_t i = 0u; i < uniq.size(); ++i) {
-        if (i > 0u) oss << ",";
-        oss << uniq[i];
-    }
-    oss << "],\"reason\":\"" << ((reason && reason[0] != '\0') ? reason : "lru") << "\"}";
-    return oss.str();
-}
-
-inline std::string format_slot_offloaded_jsonl(uint64_t checkpoint_id,
-                                               uint64_t checkpoint_bytes,
-                                               uint64_t cmd_seq = 0ULL,
-                                               bool has_cmd_seq = false) {
-    std::ostringstream oss;
-    oss << "{\"event\":\"slot_offloaded\",\"checkpoint_id\":" << checkpoint_id
-        << ",\"checkpoint_bytes\":" << checkpoint_bytes;
-    if (has_cmd_seq) oss << ",\"cmd_seq\":" << cmd_seq;
-    oss << "}";
-    return oss.str();
-}
-
-// Non-fatal id-less command error frame (P6-01 / Audit #38 P1-4): NEVER sets `"fatal":true` unless fatal!
-inline std::string format_cmd_error_jsonl(std::string_view error_msg,
-                                          uint64_t cmd_seq = 0ULL,
-                                          bool has_cmd_seq = false,
-                                          bool fatal = false) {
-    std::ostringstream oss;
-    oss << "{\"event\":\"error\"";
-    if (has_cmd_seq) oss << ",\"cmd_seq\":" << cmd_seq;
-    oss << ",\"error\":\"" << json_escape_str(error_msg) << "\"";
-    if (fatal) oss << ",\"fatal\":true";
-    oss << "}";
-    return oss.str();
-}
-
-inline std::string format_token_jsonl(uint64_t id,
-                                      int32_t tok,
-                                      std::string_view text,
-                                      bool is_thinking,
-                                      double prob,
-                                      double logprob,
-                                      bool score_nan,
-                                      bool v2_frame = false) {
-    std::ostringstream oss;
-    oss << std::fixed << std::setprecision(6);
-    oss << "{";
-    if (v2_frame) oss << "\"event\":\"token\",\"req_id\":" << id << ",";
-    oss << "\"id\":" << id
-        << ",\"tok\":" << tok;
-    if (!text.empty()) {
-        oss << ",\"text\":\"" << json_escape_str(text) << "\"";
-    }
-    oss << ",\"is_thinking\":" << (is_thinking ? "true" : "false");
-    if (std::isfinite(prob) && !score_nan) {
-        oss << ",\"prob\":" << prob;
-    }
-    if (std::isfinite(logprob) && !score_nan) {
-        oss << ",\"logprob\":" << logprob;
-    }
-    if (score_nan || !std::isfinite(prob)) {
-        oss << ",\"score_nan\":true";
-    }
-    oss << ",\"done\":false}";
-    return oss.str();
-}
-
-inline std::string format_terminal_jsonl(uint64_t id,
-                                         std::optional<int32_t> tok,
-                                         bool is_thinking,
-                                         std::string_view finish_reason,
-                                         const StdioStats& st,
-                                         std::string_view effort = {},
-                                         bool v2_frame = false) {
-    const size_t safe_ck_toks = std::min(st.checkpoint_tokens, st.prompt_tokens);
-    std::ostringstream oss;
-    oss << std::fixed << std::setprecision(3);
-    oss << "{";
-    if (v2_frame) oss << "\"event\":\"done\",\"req_id\":" << id << ",";
-    oss << "\"id\":" << id;
-    if (tok.has_value()) oss << ",\"tok\":" << *tok;
-    oss << ",\"is_thinking\":" << (is_thinking ? "true" : "false")
-        << ",\"done\":true"
-        << ",\"finish_reason\":\"" << json_escape_str(finish_reason) << "\"";
-    if (st.checkpoint_id > 0ULL && safe_ck_toks > 0u) {
-        oss << ",\"checkpoint_id\":" << st.checkpoint_id
-            << ",\"checkpoint_tokens\":" << safe_ck_toks
-            << ",\"checkpoint_bytes\":" << st.checkpoint_bytes;
-    }
-    if (st.slot_id >= 0) {
-        oss << ",\"slot_id\":" << st.slot_id;
-    }
-    if (v2_frame) {
-        oss << ",\"cached_tokens\":" << st.cached_tokens
-            << ",\"prefix_prefill_skipped\":" << (st.prefix_prefill_skipped ? "true" : "false");
-    }
-    if (!effort.empty()) {
-        oss << ",\"reasoning_effort\":\"" << json_escape_str(effort)
-            << "\",\"clear_thinking\":false";
-    }
-    oss << ",\"stats\":{"
-        << "\"prompt_tokens\":" << st.prompt_tokens
-        << ",\"cached_tokens\":" << st.cached_tokens
-        << ",\"prefix_prefill_skipped\":" << (st.prefix_prefill_skipped ? "true" : "false")
-        << ",\"output_tokens\":" << st.output_tokens
-        << ",\"draft_k\":" << st.draft_k
-        << ",\"accepted_drafts\":" << st.accepted_drafts
-        << ",\"step_ms\":" << st.step_ms
-        << ",\"ttft_ms\":" << st.ttft_ms
-        << ",\"decode_tok_s\":" << st.decode_tok_s
-        << ",\"free_hbm_bytes\":" << st.free_hbm_bytes
-        << ",\"free_hbm_gib\":" << st.free_hbm_gib;
-    if (st.checkpoint_id > 0ULL && safe_ck_toks > 0u) {
-        oss << ",\"checkpoint_id\":" << st.checkpoint_id
-            << ",\"checkpoint_tokens\":" << safe_ck_toks
-            << ",\"checkpoint_bytes\":" << st.checkpoint_bytes
-            << ",\"spec_compatible\":" << (st.spec_compatible ? "true" : "false")
-            << ",\"dsa_kpool_saved\":" << (st.dsa_kpool_saved ? "true" : "false");
-    }
-    oss << "}}";
-    return oss.str();
-}
-
-inline std::string format_error_jsonl(uint64_t id, std::string_view error_msg, bool v2_frame = false) {
-    std::ostringstream oss;
-    oss << "{";
-    if (v2_frame || id == 0ULL) oss << "\"event\":\"error\",";
-    if (id > 0ULL) {
-        if (v2_frame) oss << "\"req_id\":" << id << ",";
-        oss << "\"id\":" << id << ",\"done\":true,";
-    }
-    oss << "\"error\":\"" << json_escape_str(error_msg) << "\"}";
-    return oss.str();
-}
+using ::banz::core::stdio::format_pong_jsonl;
+using ::banz::core::stdio::format_progress_jsonl;
+using ::banz::core::stdio::format_progress_v2_jsonl;
+using ::banz::core::stdio::format_cancelled_jsonl;
+using ::banz::core::stdio::format_slot_evicted_jsonl;
+using ::banz::core::stdio::format_checkpoint_evicted_jsonl;
+using ::banz::core::stdio::format_slot_offloaded_jsonl;
+using ::banz::core::stdio::format_cmd_error_jsonl;
+using ::banz::core::stdio::format_token_jsonl;
+using ::banz::core::stdio::format_terminal_jsonl;
+using ::banz::core::stdio::format_error_jsonl;
 
 // ---------------------------------------------------------------------------
 // 6b. Pass-4 Zero-Alloc MoE Bucket Planner, Byte-Exact MME/TPC Static ECB
@@ -4171,12 +3214,12 @@ struct BakedTpcEcbTemplate {
         if (err) *err = "Invalid TpcLaunchParams for static ECB template";
         return false;
     }
-    // Opus A R3: rate_limit_rst_token == 0 deadlocks Gaudi 2 TPC!
+    // Review A R3: rate_limit_rst_token == 0 deadlocks Gaudi 2 TPC!
     if (params.wr_rate_limit_rst_token == 0u || params.rd_rate_limit_rst_token == 0u) {
         if (err) *err = "Invalid TpcLaunchParams: rate_limit_rst_token must be non-zero";
         return false;
     }
-    // Opus A P0-3: refuse unowned or forbidden long-monitor WA sink SOB.
+    // Review A P0-3: refuse unowned or forbidden long-monitor WA sink SOB.
     if (tpc_sink_sob_lbw == 0u || tpc_sink_sob_lbw == kForbiddenTpcSinkSobLbw) {
         if (err) *err = "Invalid TPC sink SOB LBW address";
         return false;
@@ -5523,7 +4566,7 @@ inline bool run_p4_cpu_selftests(uint32_t& passed_counter,
                  "p4_tpc_ecb_template_patch_memcmp0")) {
             return false;
         }
-        // Fail-closed rate-limit == 0 and forbidden sink SOB guards (Opus A R3 / P0-3).
+        // Fail-closed rate-limit == 0 and forbidden sink SOB guards (Review A R3 / P0-3).
         auto p_bad_rl = p_a;
         p_bad_rl.wr_rate_limit_rst_token = 0u;
         BakedTpcEcbTemplate dummy_bt{};
@@ -6043,7 +5086,7 @@ inline uint32_t build_dsa_sparse_token_indices(const int32_t* pool_ids,
         if (seq_len <= out_width) {
             for (uint32_t t = 0u; t < seq_len; ++t) out_idx[w++] = static_cast<int32_t>(t);
         } else {
-            // Preserve newest incomplete tail tokens when out_width < seq_len (Opus P2-3).
+            // Preserve newest incomplete tail tokens when out_width < seq_len (Review P2-3).
             const uint32_t keep_tail = std::min(tail_cnt, out_width);
             const uint32_t keep_head = out_width - keep_tail;
             for (uint32_t t = 0u; t < keep_head; ++t) out_idx[w++] = static_cast<int32_t>(t);
@@ -6177,7 +5220,7 @@ inline uint32_t select_topk_pool_ids_nth_element(const float* scores,
         const bool na = std::isnan(sa);
         const bool nb = std::isnan(sb);
         if (na != nb) return !na; // finite always beats NaN
-        if (na && nb) return a < b; // deterministic lowest-id tie-break on NaN ties (Opus P2-1)
+        if (na && nb) return a < b; // deterministic lowest-id tie-break on NaN ties (Review P2-1)
         if (sa != sb) return sa > sb;
         return a < b;
     };
@@ -6245,7 +5288,7 @@ inline DrafterTapPackPlan plan_drafter_tap_pack(uint64_t taps_arena_va,
     }
     if (tot == 0u) return p;
     p.total_rows = tot;
-    // Opus P2-2: Check padded MME bucket row count (`tb >= tot`) against `max_taps_rows` so
+    // Review P2-2: Check padded MME bucket row count (`tb >= tot`) against `max_taps_rows` so
     // the drafter `fc` MME never reads even unused padding rows past the end of `s_taps`.
     const uint32_t eff_need = std::max(tot, padded_rows);
     if (contiguous) {
@@ -7107,7 +6150,7 @@ inline bool make_moe_dedup_pack_mode0_params(
 // aligns to a 256-byte cache line (2x 128-elem tiles for FP8_143 stores, 0 mid-line false sharing!)
 // AND set `bypass_l0 = true` (`L0CD = 1`) on multi-TPC 4-byte scalar outputs (`ms_out`, `out_scales`,
 // `ss_part`, `amax_part`) so concurrent TPC cores never overwrite neighbors in shared L0D lines!
-// [Wave-26 Opus 5.5 Gap #1] Opt-in fixed partition count (`BANZ_MHC24_FIXED_PARTS=4|8|16`):
+// [Wave-26 Review 5.5 Gap #1] Opt-in fixed partition count (`BANZ_MHC24_FIXED_PARTS=4|8|16`):
 // Forces identical FP32 reduction order across ALL T in [1..32] (T=1 decode, T=8 DFlash2 verify,
 // and B=16/32), achieving 0-ULP decode/verify parity while unlocking -0.70 ms at B=1 and eliminating
 // the 16/24-TPC tail wave at B=32!
@@ -7128,7 +6171,7 @@ inline uint32_t pick_mhc_24tpc_parts(uint32_t T) noexcept {
     if (const uint32_t fp = mhc_24tpc_fixed_parts(); fp != 0u) {
         return fp;
     }
-    // Opus B R2 A/B: `BANZ_MHC24_PARTS_W24=1` restores the W24-staged table (24/12/6/3), which R2 silicon
+    // Review B R2 A/B: `BANZ_MHC24_PARTS_W24=1` restores the W24-staged table (24/12/6/3), which R2 silicon
     // measured lossless-exact at T<=8 on two prompts, while 16/8/4/2 gave an 8-ulp verify-row error.
     static const bool w24_parts = read_bool_env_flag("BANZ_MHC24_PARTS_W24", false);
     if (w24_parts) {
@@ -7189,7 +6232,7 @@ inline std::string lossless_logit_json(float value) {
 inline constexpr bool mhc_24tpc_rows_ok(uint32_t T, uint32_t max_t) noexcept {
     return T >= 1u && T <= max_t;
 }
-// Opus B R2: A/B override `BANZ_MHC24_MAX_T` (1..8, default kMhc24TpcMaxProvenT). R2 silicon found the
+// Review B R2: A/B override `BANZ_MHC24_MAX_T` (1..8, default kMhc24TpcMaxProvenT). R2 silicon found the
 // T=1-only split (24-TPC decode vs reference verify) is what breaks `--verify-lossless` (1-ulp tie).
 inline uint32_t mhc_24tpc_max_t() noexcept {
     static const uint32_t v = [] {
@@ -7869,7 +6912,7 @@ inline bool build_inchain_roce_spliced_ccb(
         n_db_writes += 2u;
     }
 
-    // 2. Astra A1 P0 fix: consume per-call receive wait (MON_ARM LBW write + FENCE_WAIT)
+    // 2. the P0 fix: consume per-call receive wait (MON_ARM LBW write + FENCE_WAIT)
     // strictly BEFORE reduction dispatch so incoming peer stripes are certified visible.
     const uint32_t arm_lbu = static_cast<uint32_t>(
         banz::inchain_roce::kG2LbuWindowBase + (arm_pkt.addr - banz::inchain_roce::kG2CfgBase));
@@ -7926,7 +6969,7 @@ inline bool build_inchain_roce_spliced_ccb(
     return !out_ccb_bytes.empty() && ((out_ccb_bytes.size() % 256u) == 0u);
 }
 
-// Wave 27 (Opus #1 BIG lever): True whole-layer in-chain CCB splicing a compute `PreparedChain`
+// Wave 27 (Review #1 BIG lever): True whole-layer in-chain CCB splicing a compute `PreparedChain`
 // prefix + Scheduler-ARC compute-completion fence (MON_ARM + FENCE_WAIT) strictly ahead of the
 // first RoCEv2 doorbell pair, followed by receive fence + deterministic TPC reduction + SOB reset.
 // Sets `out_metrics->has_compute_prefix = true` when a valid compute chain prefix is spliced.
@@ -8201,7 +7244,7 @@ inline banz::DeterministicArAlgorithm select_glm53_roce_ar_algorithm(
     return banz::DeterministicArAlgorithm::DirectFullMesh;
 }
 
-// Opus B R2 (`kda_mega`): parameter builder for `banz_glm53_kda_mega_bf16.o` matching the kernel's
+// Review B R2 (`kda_mega`): parameter builder for `banz_glm53_kda_mega_bf16.o` matching the kernel's
 // real ABI (kernels/src/banz_glm53_kda_mega_bf16.c: 15 tensors, 10 SRFs, grid {1, H, b_stride}).
 // The Wave-24 stub that lived here used a different SRF order and a [4B+4] meta vector the kernel
 // never reads; it had zero call sites.
@@ -9197,7 +8240,7 @@ inline DsaIndexerSubTilePlan pick_dsa_indexer_subtile_sm(uint32_t rem_rows,
     return plan;
 }
 
-// Phase 3B (Opus #43 P0-2 / Gate A `--binary`): Clean-room parser for top-level `"runner_levers"`
+// Phase 3B (Review #43 P0-2 / Gate A `--binary`): Clean-room parser for top-level `"runner_levers"`
 // in `models/glm53_flash.json`. Skips `"opt_in_notes"` (and nested comment objects), enforces
 // immutable owner policy locks, and applies each scalar `key=value` via `apply_kv`.
 template <typename ApplyKvFn>
@@ -9462,7 +8505,7 @@ inline bool apply_glm53_model_spec_runner_levers_json(std::string_view raw_json,
                     if (err) *err = "runner_levers policy lock: dynamic_edma_wd_ctxt must remain false";
                     return false;
                 }
-                // Opus P3B Audit B [P2]: A model-spec JSON must never open the experimental gate.
+                // Review P3B Audit B [P2]: A model-spec JSON must never open the experimental gate.
                 if (kl == "allow_experimental") {
                     if (err) *err = "runner_levers policy lock: allow_experimental cannot be set in model-spec JSON";
                     return false;
@@ -9488,7 +8531,7 @@ inline bool apply_glm53_model_spec_runner_levers_json(std::string_view raw_json,
     return false;
 }
 
-// Phase 3B Gap #2D (Opus P3B Audit B [P1]): Compute per-slot speculative draft cap `ck` with
+// Phase 3B Gap #2D (Review P3B Audit B [P1]): Compute per-slot speculative draft cap `ck` with
 // `uniform_tail_verify` bounded strictly by `min(daemon_kv_cap, dsa_daemon_ctx_cap)` for DSA slots
 // (never exceeding `dsa_pools_per_seq * kIdxKpoolSize`!) and `min(daemon_kv_cap, max_deq_toks)` for dense slots.
 inline uint32_t compute_uniform_tail_verify_cap_k(bool uniform_tail_verify,
@@ -9871,7 +8914,7 @@ struct BoundedLruTracker {
         return pop_oldest_except(out_key, Key{}, /*has_skip=*/false, out_bytes);
     }
 
-    // Pop the oldest entry skipping an optionally pinned in-use key (Opus #35 [P1-1]).
+    // Pop the oldest entry skipping an optionally pinned in-use key (Review #35 [P1-1]).
     bool pop_oldest_except(Key& out_key,
                            const Key& skip_key,
                            bool has_skip,
@@ -10201,51 +9244,8 @@ inline uint32_t resolve_kda_conv_init_flag(const uint8_t* has_init,
     return 1u;
 }
 
-// Bounded FIFO cancel-ID set preventing unbounded growth from late cancels on finished IDs ([A-P2-3]).
-class BoundedCancelSet {
-public:
-    explicit BoundedCancelSet(size_t max_entries = 4096u) noexcept
-        : max_entries_(std::max<size_t>(1u, max_entries)) {}
-
-    void insert(uint64_t id) {
-        if (set_.find(id) != set_.end()) return;
-        while (set_.size() >= max_entries_ && !fifo_.empty()) {
-            const uint64_t old = fifo_.front();
-            fifo_.pop_front();
-            set_.erase(old);
-            ++evictions_;
-        }
-        fifo_.push_back(id);
-        set_.insert(id);
-    }
-
-    bool contains(uint64_t id) const noexcept {
-        return set_.find(id) != set_.end();
-    }
-
-    void erase(uint64_t id) noexcept {
-        if (set_.erase(id) > 0u) {
-            // Compact stale FIFO tombstones lazily when deque outgrows 2x live size.
-            if (fifo_.size() > max_entries_ * 2u) {
-                std::deque<uint64_t> fresh;
-                for (uint64_t v : fifo_) {
-                    if (set_.find(v) != set_.end()) fresh.push_back(v);
-                }
-                fifo_.swap(fresh);
-            }
-        }
-    }
-
-    size_t size() const noexcept { return set_.size(); }
-    uint64_t evictions() const noexcept { return evictions_; }
-    void clear() noexcept { set_.clear(); fifo_.clear(); }
-
-private:
-    size_t                       max_entries_ = 4096u;
-    std::unordered_set<uint64_t> set_;
-    std::deque<uint64_t>         fifo_;
-    uint64_t                     evictions_ = 0ULL;
-};
+// Bounded FIFO cancel-ID set ([A-P2-3]): the core's.
+using ::banz::core::stdio::BoundedCancelSet;
 
 // Classifies GLM-5.3 `<think>` (154841) and `</think>` (154842) tokens so literal
 // delimiter tokens update `in_thinking` state without leaking into visible output ([B-P1-2]).
@@ -10527,7 +9527,7 @@ inline PrefixTokenHash compute_prefix_token_hash(const int32_t* tokens, size_t l
     return PrefixTokenHash{h0, h1};
 }
 
-// Opus #35 [P1-2] + Pass-6 [P6-02]: Spec decode gating under live 11-layer DSA kpool tracking.
+// Review #35 [P1-2] + Pass-6 [P6-02]: Spec decode gating under live 11-layer DSA kpool tracking.
 // Without per-sequence DSA kpool CoW snapshot (`has_dsa_cow_snapshot == false`), fails closed to
 // exact non-spec K=0 decode. With Pass-6 `DsaKpoolCowSnapshot` enabled (`true`), speculative verify
 // runs losslessly past 4096 with exact kpool + tail rollback on all 11 MLA layers!
@@ -10714,7 +9714,7 @@ struct DsaKpoolCowSeqState {
         }
     }
 
-    // Opus #2A [P2-2]: Fail closed if n_rows > kMaxVerify instead of silently truncating.
+    // Review #2A [P2-2]: Fail closed if n_rows > kMaxVerify instead of silently truncating.
     bool stage_layer_rows(uint32_t mi, uint32_t n_rows, const uint16_t* k_rows, const uint16_t* g_rows) {
         if (!armed || mi >= kLayers || !k_rows || !g_rows || n_rows == 0u || n_rows > kMaxVerify) {
             return false;
@@ -10758,7 +9758,7 @@ struct DsaKpoolCowSeqState {
                          WritePoolFn&& write_pool) {
         if (!armed) return true;
         const size_t t_elems = size_t(kPoolSize) * kHeadDim;
-        // Opus #2A [P2-2]: Pre-validate ALL 11 layers before mutating any tail or writing any HBM pool
+        // Review #2A [P2-2]: Pre-validate ALL 11 layers before mutating any tail or writing any HBM pool
         // so a short/missing layer can NEVER leave a half-committed multi-layer state.
         for (uint32_t mi = 0u; mi < kLayers; ++mi) {
             if (seq_id >= tail_cnt[mi].size()) continue;
@@ -11245,7 +10245,7 @@ inline uint32_t pick_verify_m_bucket_loaded(const ge::MmeDescriptorCache& mme_ca
     return 0u;
 }
 
-// Opus #35 [P1-3]: Collective TP consensus helper (returns true iff every rank voted ok).
+// Review #35 [P1-3]: Collective TP consensus helper (returns true iff every rank voted ok).
 inline bool all_ranks_consensus_ok(const uint8_t* votes, uint32_t world_size) noexcept {
     if (!votes || world_size == 0u) return false;
     for (uint32_t r = 0u; r < world_size; ++r) {
@@ -11260,7 +10260,7 @@ inline bool all_ranks_consensus_ok(const uint8_t* votes, uint32_t world_size) no
 //   - 11L MLA INT4 paged KV packed bytes + FP32 scales (2,904 B/tok/rank) + block count
 //   - Retained KV length, 11L DSA kpool=4 snapshot (unlocks >4K reuse!), incomplete tail buffers
 //   - Speculative drafter ctx watermark (`draft_ctx_len`) & optional 1L MTP KV snapshot
-// Opus #42b [P1-N1]: Pure CPU classifier for daemon DSA arena admission & drain-on-regrow.
+// Review #42b [P1-N1]: Pure CPU classifier for daemon DSA arena admission & drain-on-regrow.
 // Never rejects a long-context request solely because sibling slots are active if it can fit
 // once active slots drain (`DrainAndRetry`); only rejects when `need_ctx` exceeds `daemon_kv_cap`
 // or the maximum physically allocatable idle HBM capacity (`max_fit_ctx`).
@@ -11281,7 +10281,7 @@ inline DsaAdmitAction classify_dsa_admission(size_t need_ctx,
                                              size_t max_deq_toks) noexcept {
     if (need_ctx > daemon_kv_cap) return DsaAdmitAction::RejectTooLarge;
     if (need_ctx <= max_deq_toks) return DsaAdmitAction::Ready;
-    // Opus #2A [P1-2]: Never return Ready when `!want_dsa && need_ctx > max_deq_toks`
+    // Review #2A [P1-2]: Never return Ready when `!want_dsa && need_ctx > max_deq_toks`
     // (otherwise dense attention silently truncates context to the last `max_deq_toks` tokens!).
     if (!want_dsa) return DsaAdmitAction::RejectTooLarge;
     if (dsa_active && need_ctx <= cur_dsa_ctx_cap) return DsaAdmitAction::Ready;
@@ -11292,7 +10292,7 @@ inline DsaAdmitAction classify_dsa_admission(size_t need_ctx,
 struct KdaPrefixCheckpointSlot {
     static constexpr size_t kMlaLayers = 11u;
     uint64_t                             checkpoint_id   = 0ULL; // primary v2 radix checkpoint_id (P6-01/P6-18)
-    std::vector<uint64_t>                alias_ids;              // Opus #42b [P2-4]: preserved prior IDs on dedupe!
+    std::vector<uint64_t>                alias_ids;              // Review #42b [P2-4]: preserved prior IDs on dedupe!
 
     bool matches_id(uint64_t cid) const noexcept {
         if (cid == 0ULL) return false;
@@ -11303,7 +10303,7 @@ struct KdaPrefixCheckpointSlot {
         return false;
     }
     PrefixTokenHash                      hash{};
-    uint64_t                             config_sig      = 0ULL; // plan_cache_sig + elf_bundle_hash + model_id (Opus #35 [P2-2])
+    uint64_t                             config_sig      = 0ULL; // plan_cache_sig + elf_bundle_hash + model_id (Review #35 [P2-2])
     uint32_t                             seq_len         = 0u;
     bool                                 has_kda_init    = false;
     bool                                 fwht_kv         = true;
@@ -11364,7 +10364,7 @@ public:
         if (max_bytes_ > 0ULL && sz > max_bytes_) return false;
 
         // Replace existing exact match in place while preserving ALL prior checkpoint IDs as
-        // ref-counted aliases (Opus #42b [P2-4]) so no running slot's `saved_ck_id` ever dangles!
+        // ref-counted aliases (Review #42b [P2-4]) so no running slot's `saved_ck_id` ever dangles!
         for (size_t i = 0u; i < slots_.size(); ++i) {
             if (slots_[i].seq_len == slot.seq_len && slots_[i].hash == slot.hash &&
                 slots_[i].fwht_kv == slot.fwht_kv &&
@@ -11564,7 +10564,7 @@ public:
     }
 
     // Evict explicit checkpoint by v2 `checkpoint_id` (returns false if unknown -> non-fatal error).
-    // Opus #42b [P2-4]: Reference-counted across dedupe aliases - drops only the requested ID while
+    // Review #42b [P2-4]: Reference-counted across dedupe aliases - drops only the requested ID while
     // sibling aliases remain live, freeing slot bytes when the final ID is evicted!
     bool evict_by_id(uint64_t checkpoint_id, bool force_erase_slot = false) noexcept {
         if (checkpoint_id == 0ULL) return false;
@@ -12045,7 +11045,7 @@ inline bool run_p5_audit_flash_cpu_selftests(uint32_t& passed,
         }
     }
 
-    // 9. Opus #35 [P1-1]: Pinned MLA MME plan key cannot be evicted during LRU reclaim
+    // 9. Review #35 [P1-1]: Pinned MLA MME plan key cannot be evicted during LRU reclaim
     {
         BoundedLruTracker<uint64_t> lru(4u, 0ULL);
         lru.record_insert(101ULL, 10ULL);
@@ -12064,7 +11064,7 @@ inline bool run_p5_audit_flash_cpu_selftests(uint32_t& passed,
         }
     }
 
-    // 10. Opus #35 [P1-2]: Fail-closed spec decode gating under live DSA kpool tracking (>4096)
+    // 10. Review #35 [P1-2]: Fail-closed spec decode gating under live DSA kpool tracking (>4096)
     {
         const bool ok_gate =
             should_allow_spec_cow_verify(/*dsa_live_tracking=*/false) &&
@@ -12079,7 +11079,7 @@ inline bool run_p5_audit_flash_cpu_selftests(uint32_t& passed,
         }
     }
 
-    // 11. Opus #35 [P1-3]: Collective TP4 consensus check for build_lm_head_fp8
+    // 11. Review #35 [P1-3]: Collective TP4 consensus check for build_lm_head_fp8
     {
         const uint8_t all_ok[4] = {1u, 1u, 1u, 1u};
         const uint8_t r2_fail[4] = {1u, 1u, 0u, 1u};
@@ -12098,7 +11098,7 @@ inline bool run_p5_audit_flash_cpu_selftests(uint32_t& passed,
                 "(FP8 lm_head rescale, KDA B>1 conv init_f, MME FlashAttn tile+fail-closed, "
                 "BoundedCancelSet, <think> strip, KDA+KV prefix checkpoint LRU+config_sig, "
                 "has_seed, WY partial-chunk guard T=77/93, prefix_prefill_skipped+progress JSONL, "
-                "Opus #35 P1-1/P1-2/P1-3 guards)\n");
+                "Review #35 P1-1/P1-2/P1-3 guards)\n");
     return true;
 }
 
@@ -12168,7 +11168,7 @@ inline bool run_p6_glm_cpu_selftests(uint32_t& passed,
                  "ndjson_v2_framing_enqueue_cancel_evict_nonfatal")) {
             return false;
         }
-        // Opus #42 P2-1/P2-2/P2-3: overflow rejection, trailing cmd_seq on bad checkpoint_id, cancelled checkpoint_id
+        // Review #42 P2-1/P2-2/P2-3: overflow rejection, trailing cmd_seq on bad checkpoint_id, cancelled checkpoint_id
         StdioCmd c_ovf{}, c_emp{}, c_len{};
         std::string pe;
         const bool rej_ovf = !parse_stdio_jsonl_line(
@@ -12544,7 +11544,7 @@ inline bool run_p6_glm_cpu_selftests(uint32_t& passed,
         const bool hit_ok = hit && hit->has_dsa_kpool && hit->spec_compatible && hit->has_mtp_kv &&
                             !hit->offloaded_to_ddr && hit->dsa_kpool_bf16 == sl.dsa_kpool_bf16 &&
                             hit->mtp_kv_packed_host == sl.mtp_kv_packed_host;
-        // Opus #42b [P2-4]: Dedupe preserves prior checkpoint_id as a ref-counted alias!
+        // Review #42b [P2-4]: Dedupe preserves prior checkpoint_id as a ref-counted alias!
         KdaPrefixCheckpointSlot sl_dup = sl;
         sl_dup.checkpoint_id = 778ULL;
         std::vector<uint64_t> ev_ids;
@@ -12562,7 +11562,7 @@ inline bool run_p6_glm_cpu_selftests(uint32_t& passed,
                  "prefix_cache_gt4k_dsa_spec_evict_and_idle_offload")) {
             return false;
         }
-        // Opus #42b [P1-N1]: DSA admission drain-and-requeue classifier (never drop long-ctx while siblings run!)
+        // Review #42b [P1-N1]: DSA admission drain-and-requeue classifier (never drop long-ctx while siblings run!)
         const bool dsa_cls_ok =
             (classify_dsa_admission(4096u, 524288u, 131072u, 262144u, true, true, 4u, 4096u) == DsaAdmitAction::Ready) &&
             (classify_dsa_admission(131072u, 524288u, 131072u, 262144u, true, true, 4u, 4096u) == DsaAdmitAction::Ready) &&
@@ -12617,7 +11617,7 @@ inline bool run_p6_glm_cpu_selftests(uint32_t& passed,
         }
     }
 
-    // 15. Opus #44b [P1-3]: Topology-derived NUMA node resolution (Node B 0..3 -> 0, Node A 4..7 -> 1, mixed -> -1)
+    // 15. Review #44b [P1-3]: Topology-derived NUMA node resolution (Node B 0..3 -> 0, Node A 4..7 -> 1, mixed -> -1)
     {
         const int nb_fb   = resolve_glm53_numa_node({0u, 1u, 2u, 3u}, {-1, -1, -1, -1});
         const int na_fb   = resolve_glm53_numa_node({4u, 5u, 6u, 7u}, {-1, -1, -1, -1});
@@ -12807,7 +11807,7 @@ inline bool run_p6_glm_cpu_selftests(uint32_t& passed,
         const auto r_v0 = verify_seeded_draft_sequence(rows.data(), kV, nullptr, 0u, sp, cnt_e.data(), 100ULL, is_eos);
         const bool ok_v0 = (r_v0.accepted == 0u && !r_v0.hit_eos &&
                             r_v0.bonus_outcome.token_id == ref_out[0].token_id && cnt_e == init_cnt);
-        // (f) Opus Audit A [P1-1]: all-NaN row returns token_id=-1, score_nan=true -> MUST NOT match -1 draft pad!
+        // (f) Review Audit A [P1-1]: all-NaN row returns token_id=-1, score_nan=true -> MUST NOT match -1 draft pad!
         std::vector<uint16_t> nan_rows(2u * kV, 0x7FC0u);
         const int32_t d_pad[1] = {-1};
         std::vector<int32_t> cnt_f = init_cnt;
@@ -13109,7 +12109,7 @@ inline bool run_p6_glm_cpu_selftests(uint32_t& passed,
         for (uint32_t i = 0u; i < kK && eq_ok; ++i) {
             if (got[i] != ref_idx[i]) eq_ok = false;
         }
-        // Opus P2-1: verify NaN-vs-NaN tie-break strictly orders by lowest pool index!
+        // Review P2-1: verify NaN-vs-NaN tie-break strictly orders by lowest pool index!
         const float nan_v = std::numeric_limits<float>::quiet_NaN();
         const float nan_sc[5] = {nan_v, 1.0f, nan_v, nan_v, 2.0f};
         int32_t nan_out[4] = {-1, -1, -1, -1};
@@ -13122,7 +12122,7 @@ inline bool run_p6_glm_cpu_selftests(uint32_t& passed,
         std::vector<int32_t> o1(32u), o2(32u);
         const uint32_t c1 = build_dsa_sparse_token_indices(p1.data(), uint32_t(p1.size()), 4099u, 4u, 4u, true, o1.data(), 32u);
         const uint32_t c2 = build_dsa_sparse_token_indices(p2.data(), uint32_t(p2.size()), 8193u, 4u, 4u, true, o2.data(), 32u);
-        // Opus P2-3: short-circuit preserves newest incomplete tail tokens when out_width < seq_len!
+        // Review P2-3: short-circuit preserves newest incomplete tail tokens when out_width < seq_len!
         int32_t o3[6]{};
         const uint32_t c3 = build_dsa_sparse_token_indices(nullptr, 0u, 11u, 4u, 4u, true, o3, 6u);
         const bool tail_ok = (c3 == 6u) && (o3[0] == 0 && o3[2] == 2 && o3[3] == 8 && o3[4] == 9 && o3[5] == 10);
@@ -13213,7 +12213,7 @@ inline bool run_p6_glm_cpu_selftests(uint32_t& passed,
                             pick_dsa_sram_mla_box_h(16u, 4u) == 1u &&
                             pick_dsa_sram_mla_box_h(16u, 6u) == 4u &&
                             pick_dsa_sram_mla_box_h(16u, 256u) == 4u;
-        // Opus P2-2: padded `tb` overflow guard + fixed_pack_row=256 constant base VA
+        // Review P2-2: padded `tb` overflow guard + fixed_pack_row=256 constant base VA
         const uint32_t tn[2] = {3u, 4u};
         const uint64_t tva[2] = {0x100000ULL, 0x100000ULL + 8ULL * 40960ULL};
         const auto pf_fix = plan_drafter_tap_pack(0x100000ULL, 2048u, 40960ULL, tn, tva, 2u, 16u, 256u);
@@ -13270,7 +12270,7 @@ inline bool run_p6_glm_cpu_selftests(uint32_t& passed,
             !apply_glm53_model_spec_runner_levers_json(R"({"runner_levers":{"dynamic_edma_wd_ctxt":true}})", noop, &perr) &&
             !apply_glm53_model_spec_runner_levers_json(R"({"runner_levers":{"allow_experimental":true}})", noop, &perr) &&
             !apply_glm53_model_spec_runner_levers_json(R"({"runner_levers":{"allow_experimental":false}})", noop, &perr);
-        // Opus P3B Audit B [P1]: uniform_tail_verify clamps strictly to `min(daemon_kv_cap, dsa_daemon_ctx_cap)`!
+        // Review P3B Audit B [P1]: uniform_tail_verify clamps strictly to `min(daemon_kv_cap, dsa_daemon_ctx_cap)`!
         const bool tail_cap_ok =
             compute_uniform_tail_verify_cap_k(true, 4u, 8u, 1u, 8u, true, 16383u, 65536u, 16384u, 4096u) == 0u &&
             compute_uniform_tail_verify_cap_k(true, 4u, 8u, 1u, 8u, true, 16380u, 65536u, 16384u, 4096u) == 3u &&
@@ -13280,7 +12280,7 @@ inline bool run_p6_glm_cpu_selftests(uint32_t& passed,
             compute_uniform_tail_verify_cap_k(true, 1u, 8u, 1u, 8u, false, 100u, 65536u, 16384u, 4096u) == 0u &&
             compute_uniform_tail_verify_cap_k(false, 4u, 8u, 1u, 8u, true, 100u, 65536u, 16384u, 4096u) == 0u &&
             compute_uniform_tail_verify_cap_k(true, 4u, 8u, 1u, 8u, true, 100u, 65536u, 0u, 4096u) == 0u;
-        // Opus #2A [P1-2, P2-2] & Opus #2B #5 checks:
+        // Review #2A [P1-2, P2-2] & Review #2B #5 checks:
         const bool p12_ok =
             classify_dsa_admission(4096u, 262144u, 0u, 262144u, false, false, 0u, 4096u) == DsaAdmitAction::Ready &&
             classify_dsa_admission(4097u, 262144u, 0u, 262144u, false, false, 0u, 4096u) == DsaAdmitAction::RejectTooLarge;
@@ -13749,7 +12749,7 @@ inline bool run_p6_glm_cpu_selftests(uint32_t& passed,
             bm_ok &= build_dsa_bitmask_row_from_pools(p8, 4u, 9000u, 9000u, 512u, 8u, true, 2176u, 320u, fp.data());
             bm_ok &= (fp == ref);
         }
-        // Opus Vet W6 [P1-2] OOB & signed-overflow canary tests (`seq_len > t_kv`, `u + 3 >= t_kv`)
+        // Review Vet W6 [P1-2] OOB & signed-overflow canary tests (`seq_len > t_kv`, `u + 3 >= t_kv`)
         {
             constexpr uint32_t kCanary = 0xA5A55A5Au;
             // Exact regression case: t_kv=32, stride=1, indices [30, 31, 32, 33]
@@ -14003,7 +13003,7 @@ inline bool run_p6_glm_cpu_selftests(uint32_t& passed,
         }
     }
 
-    // 37. Wave 8 (W8-GLM-1/2/3 + Opus W7 P2-1/P2-2): mhc_sink_norm_f8, WY f32_io, batch16 q_abs/o_abs, TP ELF parity
+    // 37. Wave 8 (W8-GLM-1/2/3 + Review W7 P2-1/P2-2): mhc_sink_norm_f8, WY f32_io, batch16 q_abs/o_abs, TP ELF parity
     {
         std::string w8err;
         // (a) W8-GLM-1: make_mhc_sink_norm_f8_params + validate_mhc_sink_norm_f8_host (pos + neg + P2-2 + N2/N3)
@@ -14012,7 +13012,7 @@ inline bool run_p6_glm_cpu_selftests(uint32_t& passed,
             0x9000ULL, 0xABCDULL, 0x10000ULL, 0x20000ULL, 0x30000ULL, 16u /*mix_stride*/,
             0x40000ULL, 0x50000ULL, 0x60000ULL, 0x70000ULL, 0x80000ULL, 0x90000ULL,
             0xA0000ULL, 0xB0000ULL, 0xC0000ULL, 16u /*out_stride*/, 0xD0000ULL,
-            4096u, 8u, 20u, 1e-5f, 1e-5f /*Opus W8 P2-2: kRmsEps!*/, 1e-6f, 2.0f, false, mp, &w8err);
+            4096u, 8u, 20u, 1e-5f, 1e-5f /*Review W8 P2-2: kRmsEps!*/, 1e-6f, 2.0f, false, mp, &w8err);
         ge::TpcLaunchParams mp_blk128{};
         const bool mp_b128 = make_mhc_sink_norm_f8_params(
             0x9000ULL, 0xABCDULL, 0x10000ULL, 0x20000ULL, 0x30000ULL, 128u,
@@ -14022,7 +13022,7 @@ inline bool run_p6_glm_cpu_selftests(uint32_t& passed,
         auto mp_svlm = mp; mp_svlm.small_vlm = true;
         auto mp_flg  = mp; mp_flg.srfs[1] |= 1u; // unknown bit 0
         auto mp_pre  = mp; mp_pre.srfs[1] = kMsnfFlagEmitPreOnly;
-        auto mp_it65 = mp; mp_it65.srfs[2] = 65u; // exceeds Opus N2 cap 64
+        auto mp_it65 = mp; mp_it65.srfs[2] = 65u; // exceeds Review N2 cap 64
         auto mp_nege = mp; mp_nege.srfs[5] = f32_to_u32(-1e-5f);
         auto mp_nane = mp; mp_nane.srfs[3] = 0x7FC00000u;
         auto mp_grid = mp; mp_grid.grid_size[0] = 4u; // partial grid illegal w/ emit_sinkhorn
@@ -14047,7 +13047,7 @@ inline bool run_p6_glm_cpu_selftests(uint32_t& passed,
             !validate_mhc_sink_norm_f8_host(mp_wbig, false, &w8err) &&
             !validate_mhc_sink_norm_f8_host(mp_t11, false, &w8err);
 
-        // (b) W8-GLM-2: WY f32_io scratch sizing, ELF min-text guard, Mode 4/6 dtype guard (Opus W8 P2-3), JSON lock
+        // (b) W8-GLM-2: WY f32_io scratch sizing, ELF min-text guard, Mode 4/6 dtype guard (Review W8 P2-3), JSON lock
         banz_wy::WyConfig w_hi{};
         w_hi.model = banz_wy::ModelKind::kKdaPerK; w_hi.num_k_heads = 16u; w_hi.num_v_heads = 16u;
         w_hi.chunk_size = 16u; w_hi.dh_fp32 = true; w_hi.use_sram_state = true;
@@ -14115,7 +13115,7 @@ inline bool run_p6_glm_cpu_selftests(uint32_t& passed,
                         qb16_8, ob16_8, qb16_128, ob16_128, qb12_16, qb8_16);
         }
 
-        // (d) Opus W7 P2-1 & P2-2: drafter ring append trim + all-rank optional ELF parity check
+        // (d) Review W7 P2-1 & P2-2: drafter ring append trim + all-rank optional ELF parity check
         const auto tr_ok = trim_draft_append_to_ring(2048u, 2304u);
         const auto tr_ov = trim_draft_append_to_ring(4096u, 2304u);
         std::array<TpRankOptionalElfState, 4u> es{};
@@ -14965,7 +13965,7 @@ inline bool allowlist_pool_contract_ok() {
 
 } // namespace w24_selftest_detail
 
-// Opus B R2: `kda_mega` ABI contract (kernel source: 15 tensors, 10 SRFs, grid {1, H, b_stride}).
+// Review B R2: `kda_mega` ABI contract (kernel source: 15 tensors, 10 SRFs, grid {1, H, b_stride}).
 inline bool kda_mega_abi_contract_ok() {
     Glm53KdaMegaConfig c{};
     c.k_va = 0x1000ULL; c.k_hash = 7ULL;
@@ -15015,7 +14015,7 @@ inline bool kda_mega_abi_contract_ok() {
 inline bool run_w24_opus_glm_cpu_selftests(uint32_t& passed) {
     auto chk = [&](bool cond, const char* name) -> bool {
         if (!cond) {
-            std::fprintf(stderr, "  [FAIL] W24 Opus GLM selftest: %s\n", name);
+            std::fprintf(stderr, "  [FAIL] W24 Review GLM selftest: %s\n", name);
             return false;
         }
         ++passed;
@@ -15053,7 +14053,7 @@ inline bool run_w24_opus_glm_cpu_selftests(uint32_t& passed) {
              lossless_logit_json(-std::numeric_limits<float>::infinity()) == "null" &&
              lossless_logit_json(13.75f) == "13.75000", "r2_lossless_diagnostic_logits_valid_json")) return false;
     if (!chk(kda_mega_abi_contract_ok(), "r2_kda_mega_abi_15t_10srf_meta_cow")) return false;
-    std::printf("  [OK] Wave-24 Opus GLM CPU selftests ALL PASSED (9 checks: roce_min_bytes exact-plan B=1..32, "
+    std::printf("  [OK] Wave-24 Review GLM CPU selftests ALL PASSED (9 checks: roce_min_bytes exact-plan B=1..32, "
                 "overlap_ar_dequant window, in-chain src/bytes guard, auto_sram allow-list pool, "
                 "mhc_24tpc T=1 guard, R2 spec exactness guards, R2 kda_mega ABI)\n");
     return true;

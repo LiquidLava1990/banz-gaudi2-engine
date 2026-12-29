@@ -126,10 +126,10 @@ void test_plan_and_forge_kernels_have_layouts() {
     const auto& reg = kb::LayoutRegistry::builtin();
     for (const char* n : names) check(reg.find(n) != nullptr, std::string("layout exists for ") + n);
     check(reg.find("rms_norm_bf16.o") != nullptr, "find accepts the ELF file name");
-    const auto* gu = reg.find("banz_moe_device_gu");
-    check(gu && gu->tensor_count() == 7u, "variant ELF banz_moe_device_gu gets the REPAIR_MASK tensor t6");
-    const auto* ops = reg.find("banz_moe_mme_ops_bf16");
-    check(ops && ops->tensor_count() == 6u, "base banz_moe_mme_ops_bf16 has 6 tensors");
+    const auto* mixed = reg.find("banz_expert_column_repair_nxk");
+    check(mixed && mixed->tensor_count() == 7u, "variant ELF banz_expert_column_repair_nxk gets the MIX_REPAIR tensors");
+    const auto* plain = reg.find("banz_expert_column_repair");
+    check(plain && plain->tensor_count() == 5u, "base banz_expert_column_repair has 5 tensors");
 }
 
 kb::ArgTable rms_args() {

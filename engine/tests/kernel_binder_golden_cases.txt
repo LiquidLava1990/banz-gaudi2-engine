@@ -246,8 +246,8 @@ binder = gold::bind(gold::node_of(gold::recur(geom.kda_heads, 128u, 4u)), "kda_r
 [qwen_res_rms]
 runner = qwen
 kernel = residual_add_rms_norm_bf16
-start = make_tpc_params\(\s*k_res_rmsnorm,
-call = k_res_rmsnorm
+in = tools/banz_qwen4_drafter.hpp
+shared = p_df2_res_rmsnorm(delta, res, gamma, res_out, norm_out, rows)
 env = uint64_t delta = 0x8000000000ull;
 env = uint64_t res = 0x8001000000ull;
 env = uint64_t gamma = 0x8002000000ull;
@@ -259,8 +259,8 @@ binder = gold::bind(gold::node_of(gold::norm(kHidden, kRmsEps, true, false)), "r
 [qwen_rms_qk]
 runner = qwen
 kernel = rms_norm_bf16
-start = make_tpc_params\(\s*k_rmsnorm,\s*\{make_tpc_2d_strided\(qh_va
-call = k_rmsnorm
+shared = p_idx_norm(0u, iw.q_layernorm, rows)
+env = struct { uint64_t s_qk_proj = 0x8100000000ull; } idx_arena;
 env = uint64_t qh_va = 0x8100000000ull;
 env = struct { uint64_t q_layernorm = 0x8101000000ull; } iw;
 env = uint32_t rows = 4u;
@@ -270,51 +270,39 @@ binder = gold::bind(gold::node_of(gold::norm(128u, idx_cfg.rms_eps, false, true)
 [qwen_embed_b3]
 runner = qwen
 kernel = embedding_lookup_bf16
-start = choose_boxes_2d\(B \* 2u, 1u, b0, b1, 24u\);
-call = k_embed
-env = uint32_t b0 = 1u;
-env = uint32_t b1 = 1u;
+shared = p_embed(s_tok_ids, s_mtp_emb, B, 2u)
 env = uint64_t embed_w = 0x8200000000ull;
 env = uint64_t s_tok_ids = 0x8201000000ull;
 env = uint64_t s_mtp_emb = 0x8202000000ull;
 env = uint32_t B = 3u;
-binder = gold::bind(gold::node_of(gold::embed(kHidden, kVocabSize)), "embedding_lookup_bf16", B, B, gold::kQwen, gold::Table().va("emb_table", embed_w).va("token_ids", s_tok_ids).va("out", s_mtp_emb), img(k_embed), res_, err_)
+binder = gold::bind(gold::node_of(gold::embed(kHidden, kVocabGlobal)), "embedding_lookup_bf16", B, B, gold::kQwen, gold::Table().va("emb_table", embed_w).va("token_ids", s_tok_ids).va("out", s_mtp_emb), img(k_embed), res_, err_)
 
 [qwen_embed_b40]
 runner = qwen
 kernel = embedding_lookup_bf16
-start = choose_boxes_2d\(B \* 2u, 1u, b0, b1, 24u\);
-call = k_embed
-env = uint32_t b0 = 1u;
-env = uint32_t b1 = 1u;
+shared = p_embed(s_tok_ids, s_mtp_emb, B, 2u)
 env = uint64_t embed_w = 0x8200000000ull;
 env = uint64_t s_tok_ids = 0x8201000000ull;
 env = uint64_t s_mtp_emb = 0x8202000000ull;
 env = uint32_t B = 40u;
-binder = gold::bind(gold::node_of(gold::embed(kHidden, kVocabSize)), "embedding_lookup_bf16", B, B, gold::kQwen, gold::Table().va("emb_table", embed_w).va("token_ids", s_tok_ids).va("out", s_mtp_emb), img(k_embed), res_, err_)
+binder = gold::bind(gold::node_of(gold::embed(kHidden, kVocabGlobal)), "embedding_lookup_bf16", B, B, gold::kQwen, gold::Table().va("emb_table", embed_w).va("token_ids", s_tok_ids).va("out", s_mtp_emb), img(k_embed), res_, err_)
 
 [qwen_swiglu]
 runner = qwen
 kernel = swiglu_bf16
-start = choose_boxes_2d\(4u, nr, b0, b1, 24u\);
-call = k_swiglu
-env = uint32_t b0 = 1u;
-env = uint32_t b1 = 1u;
+shared = p_swiglu_routed(nr)
 env = uint64_t s_exp_gu = 0x8300000000ull;
 env = uint64_t s_exp_act = 0x8301000000ull;
 env = uint32_t nr = 19u;
-binder = gold::bind(gold::node_of(gold::moe(256u, 8u, kMoeInter)), "swiglu_bf16", nr, 1u, gold::kQwen, gold::Table().va("gate_up", s_exp_gu).va("output", s_exp_act), img(k_swiglu), res_, err_)
+binder = gold::bind(gold::node_of(gold::moe(256u, 8u, kMoeInterGlobal)), "swiglu_bf16", nr, 1u, gold::kQwen, gold::Table().va("gate_up", s_exp_gu).va("output", s_exp_act), img(k_swiglu), res_, err_)
 
 [qwen_attn]
 runner = qwen
 kernel = mla_dsa_attn_decode_bf16
-start = make_tpc_params\(\s*k_attn,\s*\{make_tpc_3d\(s_qsa_q
-call = k_attn
+shared = p_qsa_attn({0x8401000000ull, 0x8402000000ull, 6u}, s_qsa_bt_prefill, max_blocks_per_seq, 1u, 1u, 1u, b)
 env = uint64_t s_qsa_q = 0x8400000000ull;
-env = gold::gb::TensorArg kc_arg = gold::gb::tensor_4d(0x8401000000ull, ge::kTpcDtBf16, 256u, 128u, 2u, 6u);
-env = gold::gb::TensorArg vc_arg = gold::gb::tensor_4d(0x8402000000ull, ge::kTpcDtBf16, 256u, 128u, 2u, 6u);
-env = ge::BlockTpcTensor kc = gold::gb::to_block(kc_arg);
-env = ge::BlockTpcTensor vc = gold::gb::to_block(vc_arg);
+env = gold::gb::TensorArg kc_arg = gold::gb::tensor_4d_strided(0x8401000000ull, ge::kTpcDtBf16, 256u, 128u, 2u, 6u, 512u, 256u, 128u * 512u);
+env = gold::gb::TensorArg vc_arg = gold::gb::tensor_4d_strided(0x8402000000ull, ge::kTpcDtBf16, 256u, 128u, 2u, 6u, 512u, 256u, 128u * 512u);
 env = uint64_t s_qsa_bt_prefill = 0x8403000000ull;
 env = uint32_t max_blocks_per_seq = 6u;
 env = uint64_t s_qsa_meta = 0x8404000000ull;
@@ -327,7 +315,7 @@ binder = gold::bind(gold::node_of(gold::attn(ge::AttentionMaskMode::Causal, 16u,
 [qwen_kv_quant]
 runner = qwen
 kernel = banz_int4_kv_quant_bf16
-start = uint32_t n_rows = 1u, uint32_t dst_row_stride_rows = 1u\) \{
+start = uint32_t n_rows, uint32_t dst_row_stride_rows\) \{
 call = k_kv_quant
 env = uint64_t src_va = 0x8500000000ull;
 env = uint64_t dst_i4 = 0x8501000000ull;
@@ -340,7 +328,7 @@ binder = gold::bind(gold::node_of(gold::attn(ge::AttentionMaskMode::Causal, 16u,
 [qwen_kv_quant_linear]
 runner = qwen
 kernel = banz_int4_kv_quant_bf16
-start = uint32_t n_rows = 1u, uint32_t dst_row_stride_rows = 1u\) \{
+start = uint32_t n_rows, uint32_t dst_row_stride_rows\) \{
 call = k_kv_quant
 env = uint64_t src_va = 0x8500000000ull;
 env = uint64_t dst_i4 = 0x8501000000ull;
@@ -353,22 +341,19 @@ binder = gold::bind(gold::node_of(gold::attn(ge::AttentionMaskMode::Causal, 16u,
 [qwen_kv_deq]
 runner = qwen
 kernel = banz_int4_kv_dequant_bf16
-start = uint64_t dst_bf,\s*uint32_t n_rows = 1u\) \{
-call = k_kv_deq
+shared = p_kv_dequant(src_i4, src_sc, dst_bf, n_rows)
 env = uint64_t src_i4 = 0x8600000000ull;
 env = uint64_t src_sc = 0x8601000000ull;
 env = uint64_t dst_bf = 0x8602000000ull;
 env = uint32_t n_rows = 37u;
 env = bool int4_kv_swizzled = true;
+env = bool kv_codes_swizzled() const { return int4_kv_swizzled; }
 binder = gold::bind(gold::node_of(gold::attn(ge::AttentionMaskMode::Causal, 16u, 2u, 512u, 0u)), "banz_int4_kv_dequant_bf16", n_rows, 1u, gold::kQwen, gold::Table().va("in_packed", src_i4).va("in_scales", src_sc).va("out_bf16", dst_bf), img(k_kv_deq), res_, err_, gold::Opt{.kv_width = 512u})
 
 [qwen_sigmul]
 runner = qwen
 kernel = sigmoid_mul_bf16
-start = choose_boxes_2d\(32u, B, b0, b1, 24u\);
-call = k_sigmul
-env = uint32_t b0 = 1u;
-env = uint32_t b1 = 1u;
+shared = p_qsa_gate(B)
 env = uint64_t s_qsa_out = 0x8700000000ull;
 env = uint64_t s_qsa_qg = 0x8701000000ull;
 env = uint32_t B = 3u;
@@ -389,14 +374,10 @@ binder = gold::bind(gold::node_of(gold::recur(32u, 128u, 4u)), "gdn_recurrent", 
 [qwen_topk]
 runner = qwen
 kernel = dsa_kpool_topk_bf16
-start = const uint64_t tk_sc_dst = use_df2_lm_fp8 \? s_df2_tk_sc_raw : s_df2_tk_sc;
-call = k_topk
-env = bool use_df2_lm_fp8 = false;
-env = uint64_t s_df2_tk_sc_raw = 0x8800000000ull;
-env = uint64_t s_df2_tk_sc = 0x8801000000ull;
-env = uint64_t s_df2_logits = 0x8802000000ull;
-env = uint64_t s_df2_tk_lim = 0x8803000000ull;
-env = uint64_t s_df2_tk_ids = 0x8804000000ull;
+in = tools/banz_qwen4_drafter.hpp
+setup = s_df2_tk_sc = 0x8801000000ull; s_df2_logits = 0x8802000000ull;
+setup = s_df2_tk_lim = 0x8803000000ull; s_df2_tk_ids = 0x8804000000ull;
+shared = df2_topk_params(M_lm, V_df2, s_df2_tk_sc)
 env = uint32_t V_df2 = 4096u;
 env = uint32_t M_lm = 30u;
 binder = gold::bind(gold::node_of(gold::attn(ge::AttentionMaskMode::DSASparse, 16u, 1u, 256u, kDf2TopkIn)), "dsa_kpool_topk_bf16", 1u, M_lm, gold::kQwen, gold::Table().view("in_primary", gold::gb::tensor_2d(s_df2_logits, ge::kTpcDtBf16, V_df2, M_lm)).va("limits", s_df2_tk_lim).va("out_primary", s_df2_tk_ids).va("out_topk_scores", s_df2_tk_sc), img(k_topk), res_, err_)

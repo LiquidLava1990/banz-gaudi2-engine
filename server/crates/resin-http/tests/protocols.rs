@@ -306,7 +306,7 @@ async fn cache_salts_are_typed_and_forwarded_by_every_protocol() {
         }
         for salt in [json!(1), json!(true), json!([]), json!({})] {
             let response = test_router().oneshot(request(salt)).await.unwrap();
-            assert_eq!(response.status(), StatusCode::UNPROCESSABLE_ENTITY);
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST);
         }
     }
 }
@@ -1387,11 +1387,11 @@ async fn priorities_are_opt_in_typed_and_separate_from_recipe_extras() {
             (false, None, StatusCode::OK),
             (false, Some(json!(null)), StatusCode::OK),
             (true, Some(json!(-5)), StatusCode::OK),
-            (true, Some(json!(true)), StatusCode::UNPROCESSABLE_ENTITY),
+            (true, Some(json!(true)), StatusCode::BAD_REQUEST),
             (
                 true,
                 Some(json!(2147483648u64)),
-                StatusCode::UNPROCESSABLE_ENTITY,
+                StatusCode::BAD_REQUEST,
             ),
         ] {
             let (jobs, mut receiver) = mpsc::channel(1);

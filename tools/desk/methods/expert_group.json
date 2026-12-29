@@ -1,0 +1,381 @@
+{
+ "name": "expert_group",
+ "says": "Every row of a prompt piece goes through the experts it was routed to: packed weights are unpacked, the expert's rows go through two products with a gate between. One layer on one card.",
+ "kind": "list",
+ "job": {
+  "writes.banz_dsv4_mxfp4_unpack_sram_f8_slut_lu": "out_sram_f8,out_sram_f8_w3",
+  "writes.banz_moe_mme_ops_kperm_bf16": "t3,t4",
+  "control.us": "first",
+  "control.percent": "5",
+  "runs": "20"
+ },
+ "facts": {
+  "rows": [
+   1,
+   363,
+   95,
+   2,
+   21,
+   43,
+   2,
+   1,
+   38,
+   17,
+   1,
+   12,
+   28,
+   2,
+   1,
+   2,
+   23,
+   1,
+   1,
+   1,
+   4,
+   74,
+   39,
+   96,
+   22,
+   1,
+   34,
+   53,
+   42,
+   548,
+   5,
+   1,
+   1,
+   1,
+   7,
+   1,
+   2,
+   8,
+   98,
+   2,
+   13,
+   8,
+   2,
+   6,
+   2,
+   166,
+   39,
+   6,
+   8,
+   175,
+   417,
+   1,
+   7,
+   2,
+   2
+  ],
+  "rows_from": "recorded router counts route_count_47, window 0, prompt, layer 20, every fourth expert, scaled to 2,048 rows (D)",
+  "wide": 5120,
+  "mid": 2304,
+  "packs": 8,
+  "kept_most": 0
+ },
+ "choices": {
+  "order": {
+   "values": [
+    "given",
+    "large",
+    "small"
+   ]
+  },
+  "rows_most": {
+   "values": [
+    64,
+    96,
+    128,
+    192,
+    256,
+    1024
+   ]
+  },
+  "unpack": {
+   "values": [
+    "together",
+    "apart"
+   ]
+  },
+  "up_level": {
+   "values": [
+    "chip",
+    "card"
+   ]
+  },
+  "up_banks": {
+   "values": [
+    1,
+    2,
+    3
+   ],
+   "when": "up_level == 'chip'"
+  },
+  "down_level": {
+   "values": [
+    "chip",
+    "card"
+   ]
+  },
+  "down_banks": {
+   "values": [
+    1,
+    2,
+    3,
+    4
+   ],
+   "when": "down_level == 'chip'"
+  },
+  "middle": {
+   "values": [
+    "each",
+    "all"
+   ]
+  },
+  "middle_level": {
+   "values": [
+    "chip",
+    "card"
+   ]
+  },
+  "middle_banks": {
+   "values": [
+    1,
+    2,
+    3,
+    4
+   ],
+   "when": "middle == 'each' and middle_level == 'chip'"
+  },
+  "up_lead": {
+   "values": [
+    0,
+    1,
+    2,
+    4
+   ]
+  },
+  "down_lead": {
+   "values": [
+    0,
+    1,
+    2,
+    4
+   ]
+  },
+  "kept": {
+   "values": [
+    0
+   ]
+  }
+ },
+ "control": {
+  "order": "given",
+  "rows_most": 128,
+  "unpack": "together",
+  "up_level": "chip",
+  "up_banks": 1,
+  "down_level": "chip",
+  "down_banks": 2,
+  "middle": "each",
+  "middle_level": "chip",
+  "middle_banks": 2,
+  "up_lead": 0,
+  "down_lead": 1,
+  "kept": 0
+ },
+ "rules": [
+  [
+   "no more experts lie unpacked in card memory than there is room for",
+   "kept <= kept_most"
+  ],
+  [
+   "a middle for all rows at once does not fit on chip beside the banks",
+   "middle == 'each' or middle_level == 'card'"
+  ]
+ ],
+ "list": {
+  "let": {
+   "w": "wide * mid",
+   "banked": "middle == 'each' and middle_level == 'chip'",
+   "gu_rows": "middle_banks * widest if banked else all_rows"
+  },
+  "unit": {
+   "p": "group % packs",
+   "uo": "(n % up_banks if up_level == 'chip' else n) * 2 * w",
+   "do": "(n % down_banks if down_level == 'chip' else n) * w",
+   "at": "i % middle_banks * widest if banked else first",
+   "go": "at * mid * 4",
+   "ao": "at * mid"
+  },
+  "whole": {
+   "rows": "all_rows",
+   "first": "0",
+   "go": "0",
+   "ao": "0"
+  },
+  "buffers": [
+   [
+    "x",
+    "all_rows * wide",
+    "card",
+    "noise"
+   ],
+   [
+    "y",
+    "all_rows * wide * 2",
+    "card"
+   ],
+   [
+    "packed",
+    "packs * 3 * w // 2",
+    "card",
+    "noise"
+   ],
+   [
+    "scales",
+    "packs * 3 * w // 32",
+    "card"
+   ],
+   [
+    "codes",
+    "wide",
+    "card"
+   ],
+   [
+    "zero",
+    "1 << 16",
+    "card"
+   ],
+   [
+    "scale",
+    "all_rows * 8",
+    "card"
+   ],
+   [
+    "held",
+    "kept * 3 * w",
+    "card",
+    "noise"
+   ],
+   [
+    "up",
+    "(min(up_banks, groups) if up_level == 'chip' else groups) * 2 * w if kept < groups else 0",
+    "{up_level}"
+   ],
+   [
+    "down",
+    "(min(down_banks, groups) if down_level == 'chip' else groups) * w if kept < groups else 0",
+    "{down_level}"
+   ],
+   [
+    "gu",
+    "gu_rows * mid * 4",
+    "{middle_level}"
+   ],
+   [
+    "act",
+    "gu_rows * mid",
+    "{middle_level}"
+   ]
+  ],
+  "phases": [
+   {
+    "when": "middle == 'each'",
+    "steps": [
+     {
+      "when": "unpack == 'together'",
+      "of": "part == 0 and rank >= kept",
+      "lead": "up_lead",
+      "line": "kernel banz_dsv4_mxfp4_unpack_sram_f8_slut_lu grid {wide//256},{2*mid} box {wide//256},{(2*mid+23)//24} in_packed_w=packed+{p*3*w//2}:u8:{wide//2}x{mid} in_scales=scales+{p*3*w//32}:u8:{wide//32}x{mid} out_sram_f8=up+{uo}:fp8:{wide}x{mid} t_c_code=codes:u8:{mid}x1 t_c_scale=zero:fp32:{mid}x1 in_packed_w3=packed+{p*3*w//2+w//2}:u8:{wide//2}x{mid} in_scales3=scales+{p*3*w//32+w//32}:u8:{wide//32}x{mid} out_sram_f8_w3=up+{uo+w}:fp8:{wide}x{mid} t_c_code3=codes:u8:{mid}x1 num_tiles_k={wide//256} num_cols_n={mid} mode=3",
+      "serves": "group"
+     },
+     {
+      "when": "unpack == 'apart'",
+      "of": "part == 0 and rank >= kept",
+      "lead": "up_lead",
+      "line": "kernel banz_dsv4_mxfp4_unpack_sram_f8_slut_lu grid {wide//256},{mid} box {wide//256},{(mid+23)//24} in_packed_w=packed+{p*3*w//2}:u8:{wide//2}x{mid} in_scales=scales+{p*3*w//32}:u8:{wide//32}x{mid} out_sram_f8=up+{uo}:fp8:{wide}x{mid} t_c_code=codes:u8:{mid}x1 t_c_scale=zero:fp32:{mid}x1 num_tiles_k={wide//256} num_cols_n={mid} mode=1",
+      "serves": "group"
+     },
+     {
+      "when": "unpack == 'apart'",
+      "of": "part == 0 and rank >= kept",
+      "lead": "up_lead",
+      "line": "kernel banz_dsv4_mxfp4_unpack_sram_f8_slut_lu grid {wide//256},{mid} box {wide//256},{(mid+23)//24} in_packed_w=packed+{p*3*w//2+w//2}:u8:{wide//2}x{mid} in_scales=scales+{p*3*w//32+w//32}:u8:{wide//32}x{mid} out_sram_f8=up+{uo+w}:fp8:{wide}x{mid} t_c_code=codes:u8:{mid}x1 t_c_scale=zero:fp32:{mid}x1 num_tiles_k={wide//256} num_cols_n={mid} mode=1",
+      "serves": "group"
+     },
+     {
+      "of": "part == 0 and rank >= kept",
+      "lead": "down_lead",
+      "line": "kernel banz_dsv4_mxfp4_unpack_sram_f8_slut_lu grid {mid//256},{wide} box {mid//256},{(wide+23)//24} in_packed_w=packed+{p*3*w//2+w}:u8:{mid//2}x{wide} in_scales=scales+{p*3*w//32+w//16}:u8:{mid//32}x{wide} out_sram_f8=down+{do}:fp8:{mid}x{wide} t_c_code=codes:u8:{wide}x1 t_c_scale=zero:fp32:{wide}x1 num_tiles_k={mid//256} num_cols_n={wide} mode=1",
+      "serves": "group"
+     },
+     {
+      "line": "matrix {rows}x{wide}x{2*mid} fp8t bf16 x+{first*wide} {'held' if rank < kept else 'up'}+{rank*3*w if rank < kept else uo} gu+{go}"
+     },
+     {
+      "line": "kernel banz_moe_mme_ops_kperm_bf16 grid {24 if rows >= 192 else rows} box {1 if rows >= 192 else (rows + min(rows, 24) - 1) // min(rows, 24)} t0=gu+{go}:bf16:{2*mid}x{rows} t1=zero:fp32:{2*mid}x1 t2=zero:i32:1x1 t3=act+{ao}:u8:{mid}x{rows} t4=scale+{first*8}:fp32:{rows}x2 t5=zero:fp32:{rows}x1 mode=6 dim0={mid} dim1={rows} dim2={24 if rows >= 192 else 0} flags={17 if rows >= 192 else 1} fparam=10"
+     },
+     {
+      "line": "matrix {rows}x{mid}x{wide} fp8t bf16 act+{ao} {'held' if rank < kept else 'down'}+{rank*3*w+2*w if rank < kept else do} y+{first*wide*2}"
+     }
+    ]
+   },
+   {
+    "when": "middle == 'all'",
+    "steps": [
+     {
+      "when": "unpack == 'together'",
+      "of": "part == 0 and rank >= kept",
+      "lead": "up_lead",
+      "line": "kernel banz_dsv4_mxfp4_unpack_sram_f8_slut_lu grid {wide//256},{2*mid} box {wide//256},{(2*mid+23)//24} in_packed_w=packed+{p*3*w//2}:u8:{wide//2}x{mid} in_scales=scales+{p*3*w//32}:u8:{wide//32}x{mid} out_sram_f8=up+{uo}:fp8:{wide}x{mid} t_c_code=codes:u8:{mid}x1 t_c_scale=zero:fp32:{mid}x1 in_packed_w3=packed+{p*3*w//2+w//2}:u8:{wide//2}x{mid} in_scales3=scales+{p*3*w//32+w//32}:u8:{wide//32}x{mid} out_sram_f8_w3=up+{uo+w}:fp8:{wide}x{mid} t_c_code3=codes:u8:{mid}x1 num_tiles_k={wide//256} num_cols_n={mid} mode=3",
+      "serves": "group"
+     },
+     {
+      "when": "unpack == 'apart'",
+      "of": "part == 0 and rank >= kept",
+      "lead": "up_lead",
+      "line": "kernel banz_dsv4_mxfp4_unpack_sram_f8_slut_lu grid {wide//256},{mid} box {wide//256},{(mid+23)//24} in_packed_w=packed+{p*3*w//2}:u8:{wide//2}x{mid} in_scales=scales+{p*3*w//32}:u8:{wide//32}x{mid} out_sram_f8=up+{uo}:fp8:{wide}x{mid} t_c_code=codes:u8:{mid}x1 t_c_scale=zero:fp32:{mid}x1 num_tiles_k={wide//256} num_cols_n={mid} mode=1",
+      "serves": "group"
+     },
+     {
+      "when": "unpack == 'apart'",
+      "of": "part == 0 and rank >= kept",
+      "lead": "up_lead",
+      "line": "kernel banz_dsv4_mxfp4_unpack_sram_f8_slut_lu grid {wide//256},{mid} box {wide//256},{(mid+23)//24} in_packed_w=packed+{p*3*w//2+w//2}:u8:{wide//2}x{mid} in_scales=scales+{p*3*w//32+w//32}:u8:{wide//32}x{mid} out_sram_f8=up+{uo+w}:fp8:{wide}x{mid} t_c_code=codes:u8:{mid}x1 t_c_scale=zero:fp32:{mid}x1 num_tiles_k={wide//256} num_cols_n={mid} mode=1",
+      "serves": "group"
+     },
+     {
+      "line": "matrix {rows}x{wide}x{2*mid} fp8t bf16 x+{first*wide} {'held' if rank < kept else 'up'}+{rank*3*w if rank < kept else uo} gu+{go}"
+     }
+    ]
+   },
+   {
+    "when": "middle == 'all'",
+    "steps": [
+     {
+      "once": true,
+      "line": "kernel banz_moe_mme_ops_kperm_bf16 grid {24 if rows >= 192 else rows} box {1 if rows >= 192 else (rows + min(rows, 24) - 1) // min(rows, 24)} t0=gu+{go}:bf16:{2*mid}x{rows} t1=zero:fp32:{2*mid}x1 t2=zero:i32:1x1 t3=act+{ao}:u8:{mid}x{rows} t4=scale+{first*8}:fp32:{rows}x2 t5=zero:fp32:{rows}x1 mode=6 dim0={mid} dim1={rows} dim2={24 if rows >= 192 else 0} flags={17 if rows >= 192 else 1} fparam=10"
+     }
+    ]
+   },
+   {
+    "when": "middle == 'all'",
+    "steps": [
+     {
+      "of": "part == 0 and rank >= kept",
+      "lead": "down_lead",
+      "line": "kernel banz_dsv4_mxfp4_unpack_sram_f8_slut_lu grid {mid//256},{wide} box {mid//256},{(wide+23)//24} in_packed_w=packed+{p*3*w//2+w}:u8:{mid//2}x{wide} in_scales=scales+{p*3*w//32+w//16}:u8:{mid//32}x{wide} out_sram_f8=down+{do}:fp8:{mid}x{wide} t_c_code=codes:u8:{wide}x1 t_c_scale=zero:fp32:{wide}x1 num_tiles_k={mid//256} num_cols_n={wide} mode=1",
+      "serves": "group"
+     },
+     {
+      "line": "matrix {rows}x{mid}x{wide} fp8t bf16 act+{ao} {'held' if rank < kept else 'down'}+{rank*3*w+2*w if rank < kept else do} y+{first*wide*2}"
+     }
+    ]
+   }
+  ]
+ },
+ "score": {
+  "card_ms": 1.0
+ }
+}

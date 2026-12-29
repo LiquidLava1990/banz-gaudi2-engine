@@ -8,6 +8,7 @@ pub mod inkling2;
 mod json;
 pub mod lfm2;
 pub mod media;
+pub mod muse;
 mod parser;
 mod prompt;
 mod provenance;
@@ -29,6 +30,7 @@ pub use lfm2::{Lfm2Parser, Lfm2Tokens};
 pub use prompt::{Encoder, Prompt, PromptSpan, TokenizerEncoder};
 pub use provenance::{AttributedEvent, AttributedText, TokenSpan};
 pub use qwen::{QwenParser, QwenTokens};
+pub use render::{schema_is_text, schema_takes_text, text_or_null};
 pub use recipe::{BlockKind, MessagePolicy, ReasoningEffort, Recipe, RecipeDefaults, ToolScope};
 pub use tokenizer::{TokenBytes, Tokenizer, TokenizerDecoder};
 

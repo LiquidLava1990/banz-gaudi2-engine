@@ -43,7 +43,7 @@ int main() {
     for (uint32_t i = 0; i < layers.size(); ++i) {
         auto& l = layers[i];
         l.attn_hc = l.mlp_hc = w.final_hc;
-        l.is_qsa = Qwen4Topology::is_qsa_layer(i);
+        l.is_qsa = is_qsa_layer(i);
         l.qsa_q_va = l.qsa_k_va = l.qsa_v_va = l.qsa_q_norm_va = l.qsa_k_norm_va = l.qsa_o_va = va;
         l.qsa_k_int4_va = l.qsa_v_int4_va = l.qsa_k_scale_va = l.qsa_v_scale_va = va;
         l.gdn_qkvz_va = l.gdn_ab_va = l.gdn_conv_w_va = l.gdn_a_log_va = l.gdn_dt_bias_va = va;

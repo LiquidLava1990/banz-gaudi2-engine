@@ -1,0 +1,62 @@
+# Case A: 4 cards, attention and dense split over 4, whole experts spread over 4 (spec deploy layout tp4, experts
+# on 4 cards). Figures from existing logs of the 12-22 session; M measured, E estimate.
+#   steps: ds3e run of 12-23 night, median ms by real rows (M, given by the coordinator 1:4x AM): 12 rows 38.8,
+#     18 rows 48.7, 30 rows 64.1, 36 rows 56.2, 42 rows 58.3, 48 rows 58.8; 5, 6 and 24 rows from speed4-orch
+#     runner_ds3d_all.log, exec medians after "ready" (M), decode steps only
+#   matrix engine attention from 24 rows: ds3e_mme24 run, buckets as today (M, coordinator 2:xx AM): 12 rows
+#     33.8 and 24 rows 44.1 in bucket 24, 30 rows 53.6 in bucket 32, 36 rows 55.6, 42 rows 59.0, 48 rows 58.1 in
+#     bucket 48; a point measured in both runs answers with the mean of the two
+#   parts at 48 rows: device trace classes of session 14 (M): experts 24.5, slowest card 3.6, attention 5.7,
+#     shared expert 1.7, small kernels 7.3, exchange 5.1, route trip + fixed work a layer + gaps 10.6
+#   attention on the TPC follows the bucket: box cost waves x (3 + 2 x box_h) on 24 TPCs at 0.254 ms a unit,
+#     set to the M figures at 24 rows (9.65) and 32 rows (14.4); 6, 16 from the box rule (E), 8 takes the 12 row
+#     box (E), 1, 4 and 48 up (E)
+#   matrix engine attention follows the real rows: M at 48 rows, E elsewhere; buckets up to 6 run the direct
+#     decode path with its own attention (DIRECT_DECODE_MAX_ROWS=6), so they have no matrix engine choice
+#   distinct experts a card (96 local of 384): M at 18, 30 and 48 rows (PROF_CM), E elsewhere
+#   exchange: 80 all-reduces a step, 5,120 BF16 values a row, 33.55 GB/s a link (M wire 7.3 us of 63.75 us an
+#     operation at 48 rows)
+#   draft loop: runner_ds1u_gap_off.log PROF_MTP draft_batch medians by slots (M 1 to 8, E above)
+#   tokens a step: 3.32 at 5 drafts (M, 4,957 verifies), 2.75 at 3 drafts (E)
+#   arenas: boot lines "planned the N row bucket" (M, 2,558,213 B a row a card up to 128 rows, then the listed
+#     prompt arenas); warm builds from the prewarm lines (M); other buckets 185 ms (E)
+#   large expert tile: 16 rows an expert above 96 rows (today), no prices for the other tile
+layout cards=4 dense=4 expert=4
+fixed ms=10.6
+part name=shared_dense follows=bucket scale=dense pts=6:1.5,48:1.7,96:1.9
+part name=small_kernels follows=bucket scale=copied pts=6:6.0,24:6.95,48:7.3,96:8.0
+attn path=tpc follows=bucket scale=dense pts=1:1.27,4:2.79,6:2.79,8:4.83,16:8.38,24:9.65,32:14.48,48:19.3,64:29.0,96:38.6
+attn path=mme follows=rows scale=dense pts=1:2.08,48:5.7,96:9.4 buckets=8,16,24,32,48,64,72,96,128,256,512,1024,2048,4096
+experts total=384 ms_per_expert=0.881 imbalance=0.147 distinct=1:1.5,6:4.5,12:8.0,18:11.7,24:16.7,30:21.7,48:27.8,64:32.2,72:34.1,96:38.7,128:43.2,192:51.0
+exchange per_step=80 bytes_per_row=10240 latency_us=56.4 link_gbps=33.55
+draft name=d5 rows=6 tokens=3.32 host=1:3.41,2:3.37,3:3.78,4:3.93,5:5.11,6:5.29,7:5.52,8:5.60,16:8.4,32:13.8
+draft name=d3 rows=4 tokens=2.75 host=1:3.0,8:4.9,16:7.2,32:11.8
+draft name=d0 rows=1 tokens=1 host=1:0.2,32:0.6
+memory arena_bytes_per_row=2558213 warm_ms=185
+bucket_cost bucket=6 warm_ms=23
+bucket_cost bucket=8 warm_ms=394
+bucket_cost bucket=24 warm_ms=182
+bucket_cost bucket=48 warm_ms=187
+bucket_cost bucket=64 warm_ms=2368
+bucket_cost bucket=96 warm_ms=204
+bucket_cost bucket=256 arena_bytes=291600000
+bucket_cost bucket=512 arena_bytes=583000000
+bucket_cost bucket=2048 arena_bytes=1224800000
+allowed buckets=1,4,5,6,8,16,24,32,48,64,72,96,128,256,512,1024,2048,4096
+fixed_buckets buckets=512,2048
+live buckets=1,5,6,8,24,32,48,64,96,128,256,512,2048 warm=6,8,24,48,64,96 attn_mme_min_rows=48 large_expert_tile_min_rows=128
+measured bucket=6 rows=6 attn=tpc ms=23.8
+measured bucket=5 rows=5 attn=tpc ms=46.4
+measured bucket=24 rows=12 attn=tpc ms=38.8
+measured bucket=24 rows=18 attn=tpc ms=48.7
+measured bucket=24 rows=24 attn=tpc ms=54.0
+measured bucket=32 rows=30 attn=tpc ms=64.1
+measured bucket=48 rows=36 attn=mme ms=56.2
+measured bucket=48 rows=42 attn=mme ms=58.3
+measured bucket=48 rows=48 attn=mme ms=58.8
+measured bucket=24 rows=12 attn=mme ms=33.8
+measured bucket=24 rows=24 attn=mme ms=44.1
+measured bucket=32 rows=30 attn=mme ms=53.6
+measured bucket=48 rows=36 attn=mme ms=55.6
+measured bucket=48 rows=42 attn=mme ms=59.0
+measured bucket=48 rows=48 attn=mme ms=58.1

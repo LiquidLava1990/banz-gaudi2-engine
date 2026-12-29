@@ -33,7 +33,7 @@ from typing import Any, Callable, Dict, FrozenSet, List, Optional, Sequence, Set
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 KERNEL_SRC_DIRS: Tuple[Path, ...] = (REPO_ROOT / "kernels" / "src", REPO_ROOT / "tpc_kernels")
-LIVE_ELF_DIR = Path("/mnt/fastmodels/banz-f1/build/tpc_elfs")
+LIVE_ELF_DIR = Path("/opt/banz-f1/build/tpc_elfs")
 E2_SCHEMA = "banz.engine_compile.v1"
 NO_REPORT_NOTE = ("no engine compile report: run test_plan_compile_all_specs (--plan-json) or "
                   "banz_unified_runner --engine-compile-json (--compile-json)")
@@ -198,10 +198,11 @@ def _registered_rules(engine_src: Path) -> Optional[Set[str]]:
 
 def binder_inventory(engine_src: Path) -> Dict[str, str]:
     """Kernel name -> binder file, from the `t["kernel"] = rule_fn;` registrations inside the register_*_rules
-    functions of engine/src/tpc_arg_bind*.cpp that rule_table() calls. Comments and other literals never count."""
+    functions of tpc_arg_bind*.cpp (engine/src and each addons/<model>/src) that rule_table() calls. Comments and other literals never count."""
     called = _registered_rules(engine_src)
     inventory: Dict[str, str] = {}
-    for path in sorted(engine_src.glob("tpc_arg_bind*.cpp")):
+    addons = engine_src.parents[1].glob("addons/*/src/tpc_arg_bind*.cpp") if engine_src.parts[-2:] == ("engine", "src") else ()
+    for path in [*sorted(engine_src.glob("tpc_arg_bind*.cpp")), *sorted(addons)]:
         code, blank = _strip_comments(path.read_text(encoding="utf-8", errors="replace"))
         for match in _REGISTER_DEF.finditer(blank):
             if called is not None and match.group(1) not in called:
@@ -255,7 +256,7 @@ SHARED_FEATURES: Tuple[Feature, ...] = (
     Feature("weight_upload", "load the pack into HBM and fill LiveStepBuffers::op_weight_vas per op",
             "engine/src/step_executor.cpp resolve_weight_va reads op_weight_vas", "B8 (landed 12-16)", 300,
             "judgement: pack reader + VA map + per-rank shard offsets",
-            ("engine/include/banz/weight_upload.hpp", r"\bbool\s+upload_rank\s*\(")),
+            ("engine/include/banz/load/weight_upload.hpp", r"\bbool\s+upload_rank\s*\(")),
     Feature("paged_kv", "paged KV pool, block tables and seq_meta for mla_dsa_attn_decode_bf16 "
             "(8 tensors, 8 scalars)", "kernels/src/mla_dsa_attn_decode_bf16.c:1237 main() signature",
             "GLM build agent (dsv41-tp4.md 4b item 3)", 250, "judgement: pool + block table + per-step meta upload"),

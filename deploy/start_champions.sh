@@ -14,7 +14,7 @@
 set -euo pipefail
 
 IMG="vault.habana.ai/gaudi-docker/1.24.2/ubuntu24.04/habanalabs/pytorch-installer-2.13.0:latest"
-BANZ_ROOT="/mnt/fastmodels/banz-f1"
+BANZ_ROOT="/opt/banz-f1"
 LOG_DIR="${BANZ_ROOT}/deploy/logs"
 SERVER_BIN="${BANZ_ROOT}/build/bin/banz-f1-server"
 # v1.10 (ledger R195): GLM runs its own server build (it adds --runner-slot-wait-timeout-secs); Qwen keeps SERVER_BIN.
@@ -508,7 +508,7 @@ start_glm_nodeb() {
     -e BANZ_ALLOWED_MODULES=0,1,2,3 \
     -e HABANA_VISIBLE_MODULES=0,1,2,3 \
     -e SCAL_DISABLE_HOST_WAIT_LOG=1 \
-    -e LD_LIBRARY_PATH="/mnt/fastmodels/banz-f1/build/cmake:/usr/lib/habanalabs" \
+    -e LD_LIBRARY_PATH="/opt/banz-f1/build/cmake:/usr/lib/habanalabs" \
     -e BANZ_GLM_DRAFTER="${BANZ_GLM_DRAFTER:-dflash2}" \
     -e BANZ_GLM_KV_TOKENS="${BANZ_GLM_KV_TOKENS:-2097152}" \
     -e BANZ_DAEMON_DSA_CTX="${BANZ_DAEMON_DSA_CTX:-524288}" \
@@ -517,7 +517,7 @@ start_glm_nodeb() {
     -e BANZ_PREFIX_CACHE_MIB="${BANZ_PREFIX_CACHE_MIB:-16384}" \
     -e BANZ_GLM_PREFILL_INTERLEAVE_SLICE="${BANZ_GLM_PREFILL_INTERLEAVE_SLICE:-1024}" \
     -e BANZ_HUGEPAGE_PREFIX_CACHE="${BANZ_HUGEPAGE_PREFIX_CACHE:-on}" \
-    -v /mnt/fastmodels:/mnt/fastmodels:ro \
+    -v /data/models:/data/models:ro \
     -v /mnt/data2/banz-packs:/mnt/data2/banz-packs:ro \
     -v "${LOG_DIR}:/var/log/banz-f1" \
     "${IMG}" \
@@ -530,7 +530,7 @@ start_glm_nodeb() {
       --model glm53_flash \
       --spec "${GLM_SPEC}" \
       --auto-profile-lookup "${LOOKUP_JSON}" \
-      --tokenizer /mnt/fastmodels/GLM-5.3-Flash-FP8/tokenizer.json \
+      --tokenizer /data/models/GLM-5.3-Flash-FP8/tokenizer.json \
       --weights /mnt/data2/banz-packs/glm53_flash_tp4_c2 \
       --tp 4 --rank 0 \
       --radix-prefix-max-entries 512 --radix-prefix-max-mib 32768 \
@@ -603,13 +603,13 @@ start_qwen4_nodea() {
       -e BANZ_ALLOWED_MODULES="${m}" \
       -e HABANA_VISIBLE_MODULES="${m}" \
       -e SCAL_DISABLE_HOST_WAIT_LOG=1 \
-      -e LD_LIBRARY_PATH="/mnt/fastmodels/banz-f1/build/cmake:/usr/lib/habanalabs" \
+      -e LD_LIBRARY_PATH="/opt/banz-f1/build/cmake:/usr/lib/habanalabs" \
       -e BANZ_QWEN4_MAX_SEQ="${BANZ_QWEN4_MAX_SEQ:-524288}" \
       -e BANZ_QWEN4_MAX_BATCH="${BANZ_QWEN4_MAX_BATCH:-8}" \
       -e BANZ_QWEN4_DRAFTER="${BANZ_QWEN4_DRAFTER:-dflash2}" \
       -e BANZ_HUGEPAGE_PREFIX_CACHE="${BANZ_HUGEPAGE_PREFIX_CACHE:-on}" \
       -e BANZ_QWEN4_HUGEPAGE_PREFIX_CACHE="${BANZ_QWEN4_HUGEPAGE_PREFIX_CACHE:-${BANZ_HUGEPAGE_PREFIX_CACHE:-on}}" \
-      -v /mnt/fastmodels:/mnt/fastmodels:ro \
+      -v /data/models:/data/models:ro \
       -v "${LOG_DIR}:/var/log/banz-f1" \
       "${IMG}" \
       bash -c 'set -euo pipefail; srv="$1"; rbin="$2"; shift 2; s_sha="$(sha256sum "$srv" | cut -d" " -f1)"; r_sha="$(sha256sum "$rbin" | cut -d" " -f1)"; printf "[provenance] container_start server=%s sha256=%s runner=%s sha256=%s\n" "$srv" "$s_sha" "$rbin" "$r_sha"; exec "$srv" "$@"' \
@@ -621,8 +621,8 @@ start_qwen4_nodea() {
         --model qwen4_35b_a3b \
         --spec "${QWEN_SPEC}" \
         --auto-profile-lookup "${LOOKUP_JSON}" \
-        --tokenizer /mnt/fastmodels/Qwen4-35B-A3B-FP8-Abliterated/tokenizer-compat/tokenizer.json \
-        --weights /mnt/fastmodels/banz-packs/qwen4_tp1_g2fp8_nfast_c2 \
+        --tokenizer /data/models/Qwen4-35B-A3B-FP8-Abliterated/tokenizer-compat/tokenizer.json \
+        --weights /data/banz-packs/qwen4_tp1_g2fp8_nfast_c2 \
         --tp 1 --rank 0 \
         --radix-prefix-max-entries 256 --radix-prefix-max-mib 32768 \
         --runner-bin "${QWEN_WRAP}" \
@@ -634,7 +634,7 @@ start_qwen4_nodea() {
         --preserve-thinking \
         --force-thinking reject \
         --max-context-tokens "${BANZ_QWEN4_MAX_SEQ:-524288}" \
-        --max-repeat-window 64 \
+        --max-repeat-window 512 \
         "${QWEN_SERVER_FLAGS[@]}"
   done
 }
@@ -660,7 +660,7 @@ start_qwen4_router() {
     --cpuset-cpus=68-71,140-143 \
     ${auth_env_args[@]+"${auth_env_args[@]}"} \
     -e PYTHONUNBUFFERED=1 \
-    -v /mnt/fastmodels:/mnt/fastmodels:ro \
+    -v /data/models:/data/models:ro \
     "${IMG}" \
     bash -c 'set -euo pipefail; rpy="$1"; shift; r_sha="$(sha256sum "$rpy" | cut -d" " -f1)"; printf "[provenance] container_start router=%s sha256=%s\n" "$rpy" "$r_sha"; exec python3 "$rpy" "$@"' \
       banz-f1-router-launch \

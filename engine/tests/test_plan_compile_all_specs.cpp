@@ -41,6 +41,7 @@ struct TpResult {
     uint32_t tp = 0u;
     bool listed = false;
     bool ok = true;
+    bool rope_refused = false;  // by the rope order rule alone: planned and counted here, never launched
     std::set<std::string> errors;
     pa::StepLaunchCount launches{};  // rank 0, rows 32
     uint32_t tpc_slots = 0u, mme_slots = 0u, ar_max_sob = 0u;
@@ -93,6 +94,15 @@ void compile_one(const ge::ModelGraphSpec& spec, uint32_t rank, uint32_t rows, T
     ge::CompileOptions opts = ge::CompileOptions::for_cpu_dry_run(t.tp, rank);
     opts.batch_rows = rows;
     opts.context_len = kContextLen;
+    banz::core::RopeOrderPlan order;
+    std::string why;
+    if (!ge::rope_order(spec, order, why)) {
+        ge::LayerGraph none;
+        ge::CompileVerificationReport refused;
+        const bool passed = ge::LayerGraph::compile(spec, opts, none, &refused);
+        check(!passed && refused.errors == std::vector<std::string>{why}, w, "the compile refuses the rope order: " + why);
+        t.rope_refused = opts.plan_only = true;
+    }
     ge::LayerGraph graph;
     ge::CompileVerificationReport rep;
     const bool ok = ge::LayerGraph::compile(spec, opts, graph, &rep) && rep.ok;
@@ -128,7 +138,7 @@ void run_tp(const ge::ModelGraphSpec& spec, uint32_t tp, SpecResult& s) {
 std::string tp_json(const TpResult& t) {
     std::ostringstream o;
     o << "{\"tp\":" << t.tp << ",\"listed\":" << (t.listed ? "true" : "false") << ",\"ok\":"
-      << (t.ok ? "true" : "false") << ",\"errors\":" << json_list(t.errors) << ",\"tpc_launches\":"
+      << (t.ok ? "true" : "false") << ",\"rope_refused\":" << (t.rope_refused ? "true" : "false") << ",\"errors\":" << json_list(t.errors) << ",\"tpc_launches\":"
       << t.launches.tpc_launches << ",\"mme_launches\":" << t.launches.mme_launches << ",\"collectives\":"
       << t.launches.collectives << ",\"tpc_sob_slots\":" << t.tpc_slots << ",\"mme_sob_slots\":" << t.mme_slots
       << ",\"ar_max_sob\":" << t.ar_max_sob << ",\"budget_problems\":" << json_list(t.budget_problems) << "}";
@@ -158,7 +168,7 @@ void check_e2_agrees(const SpecResult& s) {
     for (const auto& t : s.tps) {
         const auto it = s.e2.find(t.tp);
         const bool e2_ok = it != s.e2.end() && it->second.exit_code == 0;
-        check(e2_ok == (t.listed && t.ok), s.model_id + " tp" + std::to_string(t.tp),
+        check(e2_ok == (t.listed && t.ok && !t.rope_refused), s.model_id + " tp" + std::to_string(t.tp),
               "the E2 compile report gives the same verdict as the per-rank compile");
     }
 }
@@ -167,7 +177,7 @@ void print_row(const SpecResult& s) {
     for (const auto& t : s.tps) {
         if (!t.listed) continue;
         std::printf("%-28s tp%u %s  tpc %4u  mme %4u  ar %3u  sob slots %u/%u  ar sob peak %5u  unread keys %zu\n",
-                    s.model_id.c_str(), t.tp, t.ok ? "ok  " : "FAIL", t.launches.tpc_launches,
+                    s.model_id.c_str(), t.tp, !t.ok ? "FAIL" : t.rope_refused ? "rope" : "ok  ", t.launches.tpc_launches,
                     t.launches.mme_launches, t.launches.collectives, t.tpc_slots, t.mme_slots, t.ar_max_sob,
                     s.unhandled_keys.size());
     }

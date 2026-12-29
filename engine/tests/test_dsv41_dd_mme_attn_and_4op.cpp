@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // CPU test of the two Direct Decode drop-in chain builders for rows >= 24:
-//   tools/banz_dsv41_dd_4op_moe.hpp  (`Dd4OpDoubleBufMoe`, double-buffered contiguous w13 routed MoE)
-//   tools/banz_dsv41_dd_mme_attn.hpp (`DdBatchedMmeAttn`, batched MME paged attention)
+//   banz/core/direct/double_buffer_experts.hpp  (`Dd4OpDoubleBufMoe`, double-buffered contiguous w13 routed MoE)
+//   engine/include/banz/core/attention/dd_mme_attn.hpp (`DdBatchedMmeAttn`, batched MME paged attention)
 //
 // What it holds them to:
 //   1. SRAM: every layout under the 47 MiB cap with no overlapping region (EP4 and TP4 MoE at cap 8 and cap 32,
@@ -24,10 +24,10 @@
 //   5. Attention math: the MME pipeline against the paged TPC kernel's math (cosine and max difference).
 //   6. Fail closed: every missing kernel, MME shape, pack layout or SRAM byte blocks the builder with a reason.
 //
-// Build: g++ -std=c++20 -Wall -Wextra -Wpedantic -Werror -O2 -mno-ms-bitfields -Iengine/include -Itools
+// Build: g++ -std=c++20 -Wall -Wextra -Wpedantic -Werror -O2 -mno-ms-bitfields -Iengine/include -Itools -Iaddons/dsv41/include -Iaddons/dsv41/runner
 //            engine/tests/test_dsv41_dd_mme_attn_and_4op.cpp -o test_dsv41_dd_mme_attn_and_4op -pthread
 
-#include "../../tools/banz_dsv41_dd_mme_attn.hpp"
+#include "../../addons/dsv41/runner/banz_dsv41_direct_decode.hpp"
 
 #include <algorithm>
 #include <array>
@@ -81,7 +81,7 @@ struct SplitMix64 {
     }
     double unit() noexcept { return static_cast<double>(next_u64() >> 11u) * (1.0 / 9007199254740992.0); }
     float  bf16(float scale) noexcept {
-        return direct_bf16_to_f32(direct_f32_to_bf16_rtne(static_cast<float>((unit() * 2.0 - 1.0) * scale)));
+        return ::banz::core::scalar::bf16_to_f32(::banz::core::scalar::f32_to_bf16_keep_nan(static_cast<float>((unit() * 2.0 - 1.0) * scale)));
     }
 };
 
@@ -398,7 +398,7 @@ void model_moe_mme(const ::ge::ChainOpSpec& op, const MoeDims& d, SimOp& s) {
 
 void model_moe_tpc(const ::ge::ChainOpSpec& op, const MoeDims& d, int start_slot, SimOp& s) {
     const auto& t      = op.tpc.tensors;
-    const auto  va     = [&t](size_t i) { return dd_tensor_va(t[i]); };
+    const auto  va     = [&t](size_t i) { return tpc_tensor_va(t[i]); };
     const int   mode   = static_cast<int>(op.tpc.srfs[0]);
     const int   sw     = static_cast<int>(op.tpc.srfs[1]);
     const int   sc     = static_cast<int>(op.tpc.srfs[2]);
@@ -471,6 +471,7 @@ std::string moe_coverage(const std::vector<SimOp>& ops, const SimResult& r, uint
 struct MoeFixture {
     DirectDecodeDims            dims{};
     Dd4OpGeometry               geom{};
+    DirectDecodeRmwSramLayout   engine{};
     Dd4OpSramLayout             sram{};
     DirectDecodeKernelEntry     kernel = kernel_at(0x0000100020050000ULL);
     DirectDecodeWorkspaceVas    ws     = make_ws();
@@ -479,16 +480,15 @@ struct MoeFixture {
     Dd4OpKernelCaps             caps{};
     uint32_t                    cap = 0u;
 
-    static MoeFixture make(bool tp4, uint32_t cap) {
+    static MoeFixture make(uint32_t cap) {
         MoeFixture f{};
-        f.geom = tp4 ? Dd4OpGeometry::tp4(f.dims) : Dd4OpGeometry::ep4(f.dims);
+        f.geom = Dd4OpGeometry::route_set(f.dims);
         f.cap  = cap;
         f.w13  = moe_tmpl(cap, f.geom.hidden, 2u * f.geom.inter);
         f.w2   = moe_tmpl(cap, f.geom.inter, f.geom.hidden);
-        f.caps.mode1_inter_tail64 = tp4; // TP4 chains are built here as if the missing ELF and tables existed
-        f.caps.tp_channel_tables  = tp4;
         std::string err;
-        if (!Dd4OpSramLayout::build(kSramBase, kDirectDecodeG2TotalSramBytes, cap, f.geom, f.sram, &err)) {
+        if (!DirectDecodeRmwSramLayout::build(kSramBase, kDirectDecodeG2TotalSramBytes, cap, f.dims, f.engine, &err) ||
+            !Dd4OpSramLayout::from_rmw_layout(f.engine, f.geom, f.sram, &err)) {
             std::fprintf(stderr, "fixture SRAM layout failed: %s\n", err.c_str());
         }
         return f;
@@ -526,32 +526,24 @@ bool regions_disjoint_under_cap(const std::vector<SramRegion>& regions, uint64_t
     return !regions.empty();
 }
 
-void test_4op_sram_layouts_fit_47_mib() {
+void test_4op_banks_are_the_engine_slots() {
     for (uint32_t cap : {kDirectDecodeCapSmall, kDirectDecodeCapLarge}) {
-        const MoeFixture ep4 = MoeFixture::make(false, cap);
-        CHECK(ep4.sram.ready() && ep4.sram.w2_overlays_w13, "EP4 has room for two w13 banks only when w2 shares them");
-        CHECK(ep4.sram.total_bytes <= kDirectDecodeMaxSramBytes, "EP4 double-buffer layout must fit 47 MiB");
-        CHECK(regions_disjoint_under_cap(ep4.sram.regions, ep4.sram.base), "EP4 regions overlap or leave the cap");
-        CHECK(ep4.sram.w2_bank[0] == ep4.sram.w13_bank[0] && ep4.sram.w2_bank[1] == ep4.sram.w13_bank[1],
-              "EP4 w2 must sit on the first half of its w13 bank");
-
-        // The same bytes the engine already reserves: no SRAM is added on an EP4 pack.
-        DirectDecodeRmwSramLayout engine{};
-        std::string err;
-        CHECK(DirectDecodeRmwSramLayout::build(kSramBase, kDirectDecodeG2TotalSramBytes, cap, ep4.dims, engine, &err), err);
-        Dd4OpSramLayout view{};
-        CHECK(Dd4OpSramLayout::from_rmw_layout(engine, ep4.geom, view, &err), err);
-        CHECK(view.total_bytes == ep4.sram.total_bytes && view.w13_bank[0] == ep4.sram.w13_bank[0] &&
-              view.w13_bank[1] == ep4.sram.w13_bank[1] && view.out_raw[1] == ep4.sram.out_raw[1] &&
-              view.x_tile[0] == ep4.sram.x_tile[0] && view.gu_raw[1] == ep4.sram.gu_raw[1],
-              "EP4 layout must land on the engine's 4-slot layout");
-
-        const MoeFixture tp4 = MoeFixture::make(true, cap);
-        CHECK(tp4.sram.ready() && !tp4.sram.w2_overlays_w13, "TP4 has room for w2 banks of its own");
-        CHECK(tp4.sram.total_bytes <= kDirectDecodeMaxSramBytes, "TP4 double-buffer layout must fit 47 MiB");
-        CHECK(regions_disjoint_under_cap(tp4.sram.regions, tp4.sram.base), "TP4 regions overlap or leave the cap");
-        std::printf("  SRAM cap=%-2u  EP4 (inter 2304) %.2f MiB   TP4 (inter 576) %.2f MiB   limit 47.00 MiB\n", cap,
-                    static_cast<double>(ep4.sram.total_bytes) / kMiB, static_cast<double>(tp4.sram.total_bytes) / kMiB);
+        const MoeFixture f = MoeFixture::make(cap);
+        CHECK(f.sram.ready() && f.sram.cap_max == cap, "the engine's slots give two banks");
+        CHECK(f.engine.total_bytes <= kDirectDecodeMaxSramBytes, "the engine layout must fit 47 MiB");
+        CHECK(regions_disjoint_under_cap(f.engine.regions, f.engine.base), "regions overlap or leave the cap");
+        CHECK(f.sram.w13_bank[0] == f.engine.rmw_slot[0] && f.sram.w13_bank[1] == f.engine.rmw_slot[2] &&
+              f.sram.w13_bank[1] >= f.sram.w13_bank[0] + f.geom.w13_fp8_bytes(), "a bank is two slots");
+        for (uint32_t b = 0u; b < 2u; ++b) {
+            CHECK(f.sram.x_tile[b] == f.engine.x_tile[b] && f.sram.xs_tile[b] == f.engine.xs_tile[b] &&
+                  f.sram.hq_tile[b] == f.engine.hq_tile[b] && f.sram.hs_tile[b] == f.engine.hs_tile[b] &&
+                  f.sram.gu_raw[b] == f.engine.gu_raw[b] && f.sram.out_raw[b] == f.engine.out_raw[b],
+                  "the tiles are the engine's");
+        }
+        DirectDecodeRmwSramLayout torn = f.engine;
+        torn.rmw_slot[1] += 256u;
+        Dd4OpSramLayout none{};
+        CHECK(!Dd4OpSramLayout::from_rmw_layout(torn, f.geom, none) && !none.ready(), "slots with a gap are no bank");
     }
 }
 
@@ -572,7 +564,7 @@ bool same_tpc_op(const ::ge::ChainOpSpec& a, const ::ge::ChainOpSpec& b, int ski
 // One expert: the same five launches as the engine's chain, field for field. Only where w2 lands differs (the
 // first half of the w13 bank instead of `rmw_slot[2]`).
 void test_4op_single_expert_matches_engine_launches() {
-    const MoeFixture f = MoeFixture::make(false, kDirectDecodeCapSmall);
+    const MoeFixture f = MoeFixture::make(kDirectDecodeCapSmall);
     DirectDecodeRmwSramLayout engine{};
     DirectDecodeKernelBank    kb{};
     std::string               err;
@@ -597,7 +589,7 @@ void test_4op_single_expert_matches_engine_launches() {
                 CHECK(same_tpc_op(ref[i], got[i], i == 2u ? 3 : -1), "TPC launch " + std::to_string(i) + " differs");
             }
         }
-        CHECK(dd_tensor_va(got[2].tpc.tensors[3]) == engine.rmw_slot[0] && got[3].mme_addr_b == engine.rmw_slot[0],
+        CHECK(tpc_tensor_va(got[2].tpc.tensors[3]) == engine.rmw_slot[0] && got[3].mme_addr_b == engine.rmw_slot[0],
               "w2 is unpacked over the first half of its own w13 bank and read from there");
     }
 }
@@ -606,44 +598,33 @@ void check_moe_chunk(const MoeFixture& f, uint32_t k_exp, bool final_bf16, uint3
     Dd4OpChunk  chunk{};
     std::string err;
     CHECK(f.emit(k_exp, final_bf16, Dd4OpLayerVas::sentinels(), chunk, err), err);
-    const bool   overlay = f.sram.w2_overlays_w13;
-    const size_t tail    = (overlay && k_exp >= 2u && (k_exp % 2u) == 0u) ? 2u : 1u;
+    const size_t tail = (k_exp >= 2u && (k_exp % 2u) == 0u) ? 2u : 1u;
     CHECK(chunk.ops.size() == 4u * k_exp + tail && chunk.steps.size() == chunk.ops.size(),
           "four launches an expert plus the closing ones");
     CHECK(every_tpc_launch_fills_24_cores(chunk.ops), "every TPC launch must run on all 24 cores");
     const std::vector<SimOp> ops = model_moe(chunk.ops, f.model_dims(), 0);
     const SimResult r = run_trials(ops, trials, 0xD0E5ULL + k_exp * 131u + (final_bf16 ? 7u : 0u));
-    CHECK(r.ok, "K=" + std::to_string(k_exp) + (overlay ? " shared-w2: " : " own-w2: ") + r.err);
+    CHECK(r.ok, "K=" + std::to_string(k_exp) + ": " + r.err);
     const std::string gap = moe_coverage(ops, r, k_exp);
     CHECK(gap.empty(), "K=" + std::to_string(k_exp) + ": " + gap);
     CHECK(ops.back().role == (final_bf16 ? 'E' : 'S') && ops.back().signal_slot < 0, "closing launch kind");
 }
 
 void test_4op_ep4_chunks_are_hazard_free() {
-    const MoeFixture small = MoeFixture::make(false, kDirectDecodeCapSmall);
+    const MoeFixture small = MoeFixture::make(kDirectDecodeCapSmall);
     for (uint32_t k = 1u; k <= kDirectDecodeMaxExactKSmall; ++k) {
         for (bool fin : {true, false}) check_moe_chunk(small, k, fin, 24u);
     }
-    const MoeFixture large = MoeFixture::make(false, kDirectDecodeCapLarge);
+    const MoeFixture large = MoeFixture::make(kDirectDecodeCapLarge);
     for (uint32_t k = 1u; k <= kDirectDecodeMaxExactKLarge; ++k) {
         for (bool fin : {true, false}) check_moe_chunk(large, k, fin, 24u);
     }
     check_moe_chunk(small, 64u, true, 6u); // far past one slot period of both pools
 }
 
-void test_4op_tp4_chunks_are_hazard_free() {
-    for (uint32_t cap : {kDirectDecodeCapSmall, kDirectDecodeCapLarge}) {
-        const MoeFixture f = MoeFixture::make(true, cap);
-        for (uint32_t k = 1u; k <= kDirectDecodeMaxExactKSmall; ++k) {
-            for (bool fin : {true, false}) check_moe_chunk(f, k, fin, 16u);
-        }
-        check_moe_chunk(f, 64u, true, 6u);
-    }
-}
-
 // The model must also pass the chain the engine runs on silicon today, or it would be too strict to trust.
 void test_engine_single_buffer_chain_passes_the_model() {
-    const MoeFixture f = MoeFixture::make(false, kDirectDecodeCapSmall);
+    const MoeFixture f = MoeFixture::make(kDirectDecodeCapSmall);
     DirectDecodeRmwSramLayout engine{};
     DirectDecodeKernelBank    kb{};
     std::string               err;
@@ -685,18 +666,15 @@ OverlapCount count_unpack_overlap(const std::vector<::ge::ChainOpSpec>& chain, c
 }
 
 // Two fixed regimes, in model units that are not measurements. With quick TPC launches (the MME is the slower
-// engine) the next expert's unpack runs while the w13 MME of the one ahead still does: for every expert with w2
-// banks of their own, for every even expert when w2 shares the w13 bank (the odd ones wait for that bank). With
-// slow TPC launches the TPCs never idle. The engine's single-buffer chain never overlaps the two in either regime.
+// engine) the next expert's unpack runs while the w13 MME of the one ahead still does, for every even expert (the odd
+// ones wait for the bank). With slow TPC launches the TPCs never idle. The engine's single-buffer chain never overlaps the two in either regime.
 void test_4op_unpack_overlaps_the_w13_mme() {
     const uint32_t k_exp = 16u;
     const MoeCosts quick_tpc{6.0, 10.0, 5.0}, slow_tpc{13.0, 10.0, 10.0};
-    const MoeFixture ep4 = MoeFixture::make(false, kDirectDecodeCapSmall);
-    const MoeFixture tp4 = MoeFixture::make(true, kDirectDecodeCapSmall);
-    Dd4OpChunk  ep4_chunk{}, tp4_chunk{};
+    const MoeFixture ep4 = MoeFixture::make(kDirectDecodeCapSmall);
+    Dd4OpChunk  ep4_chunk{};
     std::string err;
     CHECK(ep4.emit(k_exp, true, Dd4OpLayerVas::sentinels(), ep4_chunk, err), err);
-    CHECK(tp4.emit(k_exp, true, Dd4OpLayerVas::sentinels(), tp4_chunk, err), err);
     DirectDecodeRmwSramLayout engine{};
     DirectDecodeKernelBank    kb{};
     kb.rmw_2op_f8 = ep4.kernel;
@@ -705,24 +683,22 @@ void test_4op_unpack_overlaps_the_w13_mme() {
                                                           &ep4.w13, &ep4.w2, ep4.ws);
     for (const MoeCosts& costs : {quick_tpc, slow_tpc}) {
         const OverlapCount e = count_unpack_overlap(ep4_chunk.ops, ep4.model_dims(costs), k_exp);
-        const OverlapCount t = count_unpack_overlap(tp4_chunk.ops, tp4.model_dims(costs), k_exp);
         const OverlapCount b = count_unpack_overlap(base, ep4.model_dims(costs), k_exp);
-        CHECK(e.ok && t.ok && b.ok, "the model must run all three chains");
+        CHECK(e.ok && b.ok, "the model must run both chains");
         CHECK(b.overlapped == 0u, "the engine's chain unpacks the next expert only after the w13 MME");
-        CHECK(e.per_expert < b.per_expert && t.per_expert < b.per_expert, "the double buffer must shorten the model");
+        CHECK(e.per_expert < b.per_expert, "the double buffer must shorten the model");
         if (costs.unpack_w13 < costs.mme) {
-            CHECK(e.overlapped == k_exp / 2u, "shared w2: unpack(k+1) overlaps the w13 MME of every even expert");
-            CHECK(t.overlapped == k_exp - 1u, "own w2 banks: unpack(k+1) overlaps the w13 MME of every expert");
+            CHECK(e.overlapped == k_exp / 2u, "unpack(k+1) overlaps the w13 MME of every even expert");
         }
-        std::printf("  model (unpack %.0f, MME %.0f, SwiGLU+w2 %.0f; unmeasured units) per expert: engine %.1f, EP4 "
-                    "double-buffer %.1f (%u/%u overlaps), TP4 double-buffer %.1f (%u/%u overlaps)\n",
+        std::printf("  model (unpack %.0f, MME %.0f, SwiGLU+w2 %.0f; unmeasured units) per expert: engine %.1f, "
+                    "double-buffer %.1f (%u/%u overlaps)\n",
                     costs.unpack_w13, costs.mme, costs.swiglu_w2, b.per_expert, e.per_expert, e.overlapped,
-                    k_exp - 1u, t.per_expert, t.overlapped, k_exp - 1u);
+                    k_exp - 1u);
     }
 }
 
 void test_4op_host_ecb_patch_zero_diff() {
-    const MoeFixture f = MoeFixture::make(false, kDirectDecodeCapSmall);
+    const MoeFixture f = MoeFixture::make(kDirectDecodeCapSmall);
     for (bool final_bf16 : {true, false}) {
         Dd4OpChunk  sent{}, direct{};
         std::string err;
@@ -733,7 +709,7 @@ void test_4op_host_ecb_patch_zero_diff() {
         for (const Dd4OpPatchSite& s : sent.patch_sites) {
             const auto& op = sent.ops[s.op_index];
             CHECK(op.engine_group == ::ge::kScalGroupTpc && s.tensor_index < op.tpc.tensors.size() &&
-                  dd_tensor_va(op.tpc.tensors[s.tensor_index]) == make_ecb_sentinel_va(s.tag),
+                  tpc_tensor_va(op.tpc.tensors[s.tensor_index]) == make_ecb_sentinel_va(s.tag),
                   "every listed site must hold the sentinel of its tag");
         }
         ::ge::CompiledChainImages img_sent{}, img_ref{};
@@ -768,7 +744,7 @@ void test_4op_host_ecb_patch_zero_diff() {
 }
 
 void test_4op_fails_closed() {
-    const MoeFixture f = MoeFixture::make(false, kDirectDecodeCapSmall);
+    const MoeFixture f = MoeFixture::make(kDirectDecodeCapSmall);
     const Dd4OpLayerVas va = Dd4OpLayerVas::sentinels();
     Dd4OpChunk  chunk{};
     std::string why;
@@ -802,22 +778,23 @@ void test_4op_fails_closed() {
     CHECK(blocked(good, f.geom, f.sram, f.kernel, &f.w13, &f.w13, f.caps, false), "wrong w2 MME shape");
     CHECK(blocked(good, f.geom, Dd4OpSramLayout{}, f.kernel, &f.w13, &f.w2, f.caps, false), "missing SRAM layout");
 
-    // TP4 with the ELF built from today's source: Mode 1 cannot take an intermediate of 576.
-    const MoeFixture tp4 = MoeFixture::make(true, kDirectDecodeCapSmall);
-    CHECK(blocked(tp4.request(4u, true), tp4.geom, tp4.sram, tp4.kernel, &tp4.w13, &tp4.w2, Dd4OpKernelCaps{}, false),
-          "TP4 needs the 64-wide tail ELF");
+    // A split pack: the kernel's 64 wide tail and the channel tables are both asked for.
+    Dd4OpGeometry split = f.geom;
+    split.inter      = f.geom.inter / 4u;
+    split.tp_sharded = true;
+    const ::ge::MmeDescriptorTemplate w13 = moe_tmpl(f.cap, split.hidden, 2u * split.inter);
+    const ::ge::MmeDescriptorTemplate w2  = moe_tmpl(f.cap, split.inter, split.hidden);
+    CHECK(blocked(good, split, f.sram, f.kernel, &w13, &w2, Dd4OpKernelCaps{}, false), "needs the 64-wide tail ELF");
     CHECK(why.find("tail") != std::string::npos, "the reason names the kernel limit");
-    Dd4OpKernelCaps tail_only{};
-    tail_only.mode1_inter_tail64 = true;
-    CHECK(blocked(tp4.request(4u, true), tp4.geom, tp4.sram, tp4.kernel, &tp4.w13, &tp4.w2, tail_only, false),
-          "TP4 also needs channel tables built for sharded experts");
+    CHECK(blocked(good, split, f.sram, f.kernel, &w13, &w2, Dd4OpKernelCaps{true, false}, false),
+          "also needs channel tables built for sharded experts");
     CHECK(why.find("channel") != std::string::npos, "the reason names the missing tables");
-    CHECK(!blocked(tp4.request(4u, true), tp4.geom, tp4.sram, tp4.kernel, &tp4.w13, &tp4.w2, tp4.caps, false),
-          "with both vouched for the TP4 chain builds");
+    CHECK(!blocked(good, split, f.sram, f.kernel, &w13, &w2, Dd4OpKernelCaps{true, true}, false),
+          "with both vouched for the chain builds");
 }
 
 void test_4op_drop_in_returns_nothing_when_blocked() {
-    const MoeFixture f = MoeFixture::make(false, kDirectDecodeCapSmall);
+    const MoeFixture f = MoeFixture::make(kDirectDecodeCapSmall);
     DirectDecodeRmwSramLayout engine{};
     DirectDecodeKernelBank    kb{};
     std::string               err;
@@ -831,16 +808,16 @@ void test_4op_drop_in_returns_nothing_when_blocked() {
 }
 
 void test_sob_planner_refuses_what_it_cannot_prove() {
-    using L = DdSobWaitPlanner::Launch;
-    DdSobWaitPlanner::Slots s{};
+    using L = SlotWaitPlanner::Launch;
+    SlotWaitPlanner::Slots s{};
     std::string             why;
     {   // Two TPC launches write one buffer in different splits with nothing between them.
-        DdSobWaitPlanner p(DdSobWaitPlanner::slot_range(0u, 16u), DdSobWaitPlanner::slot_range(0u, 8u));
+        SlotWaitPlanner p(SlotWaitPlanner::slot_range(0u, 16u), SlotWaitPlanner::slot_range(0u, 8u));
         CHECK(p.add(L{false, 0ULL, 1ULL, 0ULL, 0u, -1}, true, s, &why), why);
         CHECK(!p.add(L{false, 0ULL, 1ULL, 0ULL, 0u, -1}, true, s, &why), "unproven same-group conflict must be refused");
     }
     {   // The same pair is fine when both are lane-local, or when an MME launch in between orders them.
-        DdSobWaitPlanner p(DdSobWaitPlanner::slot_range(0u, 16u), DdSobWaitPlanner::slot_range(0u, 8u));
+        SlotWaitPlanner p(SlotWaitPlanner::slot_range(0u, 16u), SlotWaitPlanner::slot_range(0u, 8u));
         CHECK(p.add(L{false, 0ULL, 1ULL, 1ULL, 0u, -1}, true, s, &why), why);
         CHECK(p.add(L{false, 0ULL, 1ULL, 1ULL, 0u, -1}, true, s, &why), why);
         CHECK(p.add(L{true, 1ULL, 2ULL, 0ULL, 0u, -1}, true, s, &why) && s.wait_mask == detail_dag::tpc_sob_bit(1u), why);
@@ -850,7 +827,7 @@ void test_sob_planner_refuses_what_it_cannot_prove() {
         CHECK(!p.done_before(0u, 1u), "two lane-local launches are ordered per engine only");
     }
     {   // A wait whose slot has been reused in between is refused, never silently widened.
-        DdSobWaitPlanner p(DdSobWaitPlanner::slot_range(0u, 16u), DdSobWaitPlanner::slot_range(0u, 2u));
+        SlotWaitPlanner p(SlotWaitPlanner::slot_range(0u, 16u), SlotWaitPlanner::slot_range(0u, 2u));
         CHECK(p.add(L{true, 0ULL, 1ULL, 1ULL, 0u, -1}, true, s, &why), why);
         CHECK(p.add(L{true, 0ULL, 2ULL, 2ULL, 0u, -1}, true, s, &why), why);
         CHECK(p.add(L{true, 0ULL, 4ULL, 4ULL, 0u, -1}, true, s, &why), why);
@@ -861,6 +838,16 @@ void test_sob_planner_refuses_what_it_cannot_prove() {
 // ---------------------------------------------------------------------------------------------------------------
 // Batched MME attention
 // ---------------------------------------------------------------------------------------------------------------
+
+// The spec's attention on `tp` cards: 64 query heads over one 512 wide latent key head (MLA), read by the core's
+// spec reader, so the sizes under test are the ones a session gets.
+::banz::core::MmeAttnShape spec_attn(uint32_t tp) {
+    ::ge::AttentionSpec a{};
+    a.num_attention_heads = 64u;
+    a.num_key_value_heads = 1u;
+    a.kv_lora_rank        = 512u;
+    return ::banz::core::mme_attn_shape_from_spec(a, tp, kDdMmeAttnKeyStep);
+}
 
 struct AttnFixture {
     DirectDecodeDims            dims{};
@@ -873,13 +860,17 @@ struct AttnFixture {
     bool                        ok = false;
 
     static AttnFixture make(uint32_t rows, uint32_t keys, uint64_t free_cap = ~0ULL,
-                            uint32_t max_groups = kDdMmeAttnDefaultMaxGroups) {
+                            uint32_t max_groups = kDdMmeAttnDefaultMaxGroups, uint32_t tp = 4u) {
         AttnFixture f{};
+        f.dims.mme_attn        = spec_attn(tp);
+        f.dims.num_local_heads = f.dims.mme_attn.heads;
         if (!DirectDecodeAttnSramLayout::build(kSramBase, kDirectDecodeG2TotalSramBytes, rows, f.dims, f.attn, &f.err)) {
             return f;
         }
         const uint64_t free_bytes = std::min(free_cap, DdMmeAttnSramLayout::free_after(f.attn));
-        if (!DdMmeAttnShape::plan(rows, keys, free_bytes, f.plan.shape, &f.err, max_groups)) return f;
+        if (!DdMmeAttnShape::plan(f.dims.mme_attn, rows, keys, free_bytes, f.plan.shape, &f.err, max_groups)) {
+            return f;
+        }
         if (!DdMmeAttnSramLayout::build_after(f.attn, f.plan.shape, f.plan.sram, &f.err)) return f;
         f.plan.kernels.gather  = kernel_at(0x0000100020100000ULL);
         f.plan.kernels.softmax = kernel_at(0x0000100020110000ULL);
@@ -889,10 +880,11 @@ struct AttnFixture {
         f.plan.gather_pb_va    = 0x0000100400000000ULL;
         f.plan.gather_sl_va    = 0x0000100410000000ULL;
         f.plan.mask_va         = 0x0000100420000000ULL;
-        f.bind.k_cache   = dd_make_tpc_tensor_4d(0x0000100500000000ULL, ::ge::kTpcDtBf16, 512u, 128u, 1u, 64u);
-        f.bind.win_cache = dd_make_tpc_tensor_4d(0x0000100600000000ULL, ::ge::kTpcDtBf16, 512u, 128u, 1u, 96u);
-        f.bind.attn_sink = dd_make_tpc_tensor_1d(0x0000100700000000ULL, ::ge::kTpcDtFp32, 16u);
-        f.bind.out       = dd_make_tpc_tensor_3d(f.attn.mla_pv, ::ge::kTpcDtBf16, 512u, 16u, rows);
+        f.bind.k_cache   = tpc_tensor_4d(0x0000100500000000ULL, ::ge::kTpcDtBf16, 512u, 128u, 1u, 64u);
+        f.bind.win_cache = tpc_tensor_4d(0x0000100600000000ULL, ::ge::kTpcDtBf16, 512u, 128u, 1u, 96u);
+        const uint32_t heads = f.dims.mme_attn.heads;
+        f.bind.attn_sink = tpc_tensor_1d(0x0000100700000000ULL, ::ge::kTpcDtFp32, heads);
+        f.bind.out       = tpc_tensor_3d(f.attn.mla_pv, ::ge::kTpcDtBf16, 512u, heads, rows);
         f.bind.q_va         = f.attn.q_all;
         f.bind.gather_pb_va = f.plan.gather_pb_va;
         f.bind.gather_sl_va = f.plan.gather_sl_va;
@@ -921,7 +913,7 @@ void check_attn_sram(uint32_t rows, uint32_t keys, uint32_t max_groups) {
     std::vector<SramRegion> all = f.attn.regions;
     all.insert(all.end(), f.plan.sram.regions.begin(), f.plan.sram.regions.end());
     CHECK(regions_disjoint_under_cap(all, f.attn.base), "tiles overlap the attention scratch or leave the cap");
-    CHECK(sh.banks * DdMmeAttnShape::bank_bytes(sh.group_rows, keys) == f.plan.sram.total_bytes,
+    CHECK(sh.banks * sh.bank_bytes() == f.plan.sram.total_bytes,
           "planned and laid out bytes must agree");
     std::printf("  SRAM rows=%-2u keys=%-4u  %2u group(s) of %-2u rows, %u bank(s): scratch %.2f + tiles %.2f = "
                 "%.2f MiB\n", rows, keys, sh.groups(), sh.group_rows, sh.banks,
@@ -945,12 +937,16 @@ void test_attn_sram_fits_47_mib_for_every_bucket() {
         CHECK(!f.ok && !f.err.empty(), "2048 keys at 64, 72 and 96 rows must be refused at the default group cap");
     }
     CHECK(!AttnFixture::make(64u, 2048u, ~0ULL, 64u).ok, "64 rows of 2048 keys have no valid split");
-    CHECK(!DdMmeAttnShape::group_covers_all_cores(4u, 2048u) && !DdMmeAttnShape::group_covers_all_cores(8u, 2048u) &&
-          DdMmeAttnShape::group_covers_all_cores(16u, 640u) && DdMmeAttnShape::group_covers_all_cores(6u, 2048u),
+    CHECK(!DdMmeAttnShape::group_covers_all_cores(16u, 4u, 2048u) &&
+          !DdMmeAttnShape::group_covers_all_cores(16u, 8u, 2048u) &&
+          DdMmeAttnShape::group_covers_all_cores(16u, 16u, 640u) &&
+          DdMmeAttnShape::group_covers_all_cores(16u, 6u, 2048u),
           "64 and 128 query rows leave TPC cores without a box");
-    CHECK(!DdMmeAttnShape::plan(48u, 640u, 1024u * 1024u, none, &err) && !err.empty(), "1 MiB cannot hold a group");
-    CHECK(!DdMmeAttnShape::plan(40u, 640u, ~0ULL, none, &err), "40 rows is not a Direct Decode bucket");
-    CHECK(!DdMmeAttnShape::plan(48u, 600u, ~0ULL, none, &err), "keys must be a multiple of 128");
+    const ::banz::core::MmeAttnShape attn = spec_attn(4u);
+    CHECK(!DdMmeAttnShape::plan(attn, 48u, 640u, 1024u * 1024u, none, &err) && !err.empty(),
+          "1 MiB cannot hold a group");
+    CHECK(!DdMmeAttnShape::plan(attn, 40u, 640u, ~0ULL, none, &err), "40 rows is not a Direct Decode bucket");
+    CHECK(!DdMmeAttnShape::plan(attn, 48u, 600u, ~0ULL, none, &err), "keys must be a multiple of 128");
 }
 
 // One launch of the attention block as buffer touches; the row group of a gather or merge comes from its own
@@ -959,7 +955,7 @@ SimOp model_attn_launch(const AttnFixture& f, const ::ge::ChainOpSpec& op) {
     const DdMmeAttnShape& sh = f.plan.shape;
     const uint64_t q = sh.query_rows(), keys = sh.keys_per_row, g = sh.group_rows;
     const uint64_t k_bytes = g * keys * 512u * 2u, q_bytes = q * 512u * 2u;
-    const auto     va = [&op](size_t i) { return dd_tensor_va(op.tpc.tensors[i]); };
+    const auto     va = [&op](size_t i) { return tpc_tensor_va(op.tpc.tensors[i]); };
     SimOp          s  = sim_op_from(op);
     if (s.is_mme && op.mme_tmpl == &f.qk) {
         s.role = 'Q';
@@ -1015,8 +1011,8 @@ std::vector<SimOp> model_attn(const AttnFixture& f, const DdMmeAttnChain& chain,
 }
 
 void check_attn_chain(uint32_t rows, uint32_t keys, uint64_t free_cap, bool split,
-                      uint32_t max_groups = kDdMmeAttnDefaultMaxGroups) {
-    AttnFixture f = AttnFixture::make(rows, keys, free_cap, max_groups);
+                      uint32_t max_groups = kDdMmeAttnDefaultMaxGroups, uint32_t tp = 4u) {
+    AttnFixture f = AttnFixture::make(rows, keys, free_cap, max_groups, tp);
     CHECK(f.ok, f.err);
     DdMmeAttnChain chain{};
     std::string    why;
@@ -1087,10 +1083,10 @@ void test_attn_launch_abi() {
         if (st.kind == DdMmeAttnStepKind::kGather) {
             CHECK(op.tpc.tensors.size() == 5u && op.tpc.srfs == std::vector<uint32_t>({count, 0u}),
                   "gather: 5T, {count, mode 0}");
-            CHECK(dd_tensor_va(op.tpc.tensors[2]) == f.bind.gather_pb_va + uint64_t(row0) * 640u * 4u &&
-                  dd_tensor_va(op.tpc.tensors[3]) == f.bind.gather_sl_va + uint64_t(row0) * 640u * 4u &&
+            CHECK(tpc_tensor_va(op.tpc.tensors[2]) == f.bind.gather_pb_va + uint64_t(row0) * 640u * 4u &&
+                  tpc_tensor_va(op.tpc.tensors[3]) == f.bind.gather_sl_va + uint64_t(row0) * 640u * 4u &&
                   op.tpc.tensors[4].dim_0_size == 512u && op.tpc.tensors[4].dim_1_size == count &&
-                  dd_tensor_va(op.tpc.tensors[4]) == f.plan.sram.k_tile[b], "gather: lists of its rows into its bank");
+                  tpc_tensor_va(op.tpc.tensors[4]) == f.plan.sram.k_tile[b], "gather: lists of its rows into its bank");
         } else if (st.kind == DdMmeAttnStepKind::kMmeQk) {
             CHECK(op.mme_tmpl == &f.qk && op.mme_addr_a == f.bind.q_va + uint64_t(row0) * 16u * 512u * 2u &&
                   op.mme_addr_b == f.plan.sram.k_tile[b] && op.mme_addr_c == f.plan.sram.s_tile[b], "QK operands");
@@ -1099,7 +1095,7 @@ void test_attn_launch_abi() {
             CHECK(op.tpc.tensors.size() == 4u && op.tpc.srfs == want, "softmax: 4T and its nine scalars");
             CHECK(op.tpc.tensors[0].dim_0_size == 640u && op.tpc.tensors[0].dim_1_size == q &&
                   op.tpc.tensors[1].dim_0_size == 20u && op.tpc.tensors[1].dim_1_size == sh.group_rows &&
-                  dd_tensor_va(op.tpc.tensors[1]) == f.bind.mask_va + uint64_t(row0) * 20u * 4u &&
+                  tpc_tensor_va(op.tpc.tensors[1]) == f.bind.mask_va + uint64_t(row0) * 20u * 4u &&
                   op.tpc.tensors[3].dim_0_size == 4u, "softmax tensors");
         } else if (st.kind == DdMmeAttnStepKind::kMmePv) {
             CHECK(op.mme_tmpl == &f.pv && op.mme_addr_a == f.plan.sram.p_tile[b] &&
@@ -1108,8 +1104,8 @@ void test_attn_launch_abi() {
             const uint32_t flags = (1u << 10u) | (1u << 11u) | (1u << 16u);
             const std::vector<uint32_t> want = {3u, flags, 0u, 0u, 16u, row0, 0u, 96u, 0u, 0u, 0u, 0u, 0u};
             CHECK(op.tpc.tensors.size() == 8u && op.tpc.srfs == want, "merge: 8T, Mode 3 reset + finalize + sink");
-            CHECK(dd_tensor_va(op.tpc.tensors[4]) == f.attn.mla_pv &&
-                  dd_tensor_va(op.tpc.tensors[6]) == dd_tensor_va(f.bind.attn_sink),
+            CHECK(tpc_tensor_va(op.tpc.tensors[4]) == f.attn.mla_pv &&
+                  tpc_tensor_va(op.tpc.tensors[6]) == tpc_tensor_va(f.bind.attn_sink),
                   "merge writes the output with the sink");
         }
     }
@@ -1128,15 +1124,15 @@ void test_attn_patch_sites_carry_group_offsets() {
     CHECK(f.emit(chain, why), why);
     using R = DdMmeAttnPatchRole;
     const std::map<R, uint64_t> base = {
-        {R::kKCache, dd_tensor_va(f.bind.k_cache)}, {R::kWinCache, dd_tensor_va(f.bind.win_cache)},
+        {R::kKCache, tpc_tensor_va(f.bind.k_cache)}, {R::kWinCache, tpc_tensor_va(f.bind.win_cache)},
         {R::kGatherPb, f.bind.gather_pb_va},        {R::kGatherSl, f.bind.gather_sl_va},
         {R::kMask, f.bind.mask_va},                 {R::kQuery, f.bind.q_va},
-        {R::kOut, dd_tensor_va(f.bind.out)},        {R::kSink, dd_tensor_va(f.bind.attn_sink)}};
+        {R::kOut, tpc_tensor_va(f.bind.out)},        {R::kSink, tpc_tensor_va(f.bind.attn_sink)}};
     size_t moved = 0u;
     for (const DdMmeAttnPatchSite& s : chain.patch_sites) {
         const auto&    op   = chain.ops[s.op_index];
         const uint64_t held = (op.engine_group == ::ge::kScalGroupMme) ? op.mme_addr_a
-                                                                       : dd_tensor_va(op.tpc.tensors[s.index]);
+                                                                       : tpc_tensor_va(op.tpc.tensors[s.index]);
         CHECK(held == base.at(s.role) + s.offset, "a patch site must describe the address its launch holds");
         moved += (s.offset != 0ULL) ? 1u : 0u;
     }
@@ -1149,7 +1145,7 @@ void test_attn_host_ecb_patch_zero_diff() {
     AttnFixture sent = AttnFixture::make(48u, 640u);
     AttnFixture real = AttnFixture::make(48u, 640u);
     CHECK(sent.ok && real.ok, sent.err + real.err);
-    const uint64_t win_real = dd_tensor_va(real.bind.win_cache), comp_real = dd_tensor_va(real.bind.k_cache);
+    const uint64_t win_real = tpc_tensor_va(real.bind.win_cache), comp_real = tpc_tensor_va(real.bind.k_cache);
     auto rebase = [](::ge::BlockTpcTensor& t, uint64_t va) {
         t.base_addr_low  = static_cast<uint32_t>(va & 0xFFFFFFFFULL);
         t.base_addr_high = static_cast<uint32_t>(va >> 32u);
@@ -1232,19 +1228,20 @@ void test_attn_bindings_come_from_the_paged_launch() {
     DdMmeAttnChain chain{};
     std::string    why;
     ::ge::TpcLaunchParams mla{};
-    mla.tensors.assign(11u, dd_make_tpc_tensor_1d(0x0000100800000000ULL, ::ge::kTpcDtBf16, 4u));
-    mla.tensors[0] = dd_make_tpc_tensor_3d(0x0000100810000000ULL, ::ge::kTpcDtBf16, 512u, 16u, 48u);
-    mla.tensors[6] = dd_make_tpc_tensor_3d(0x0000100820000000ULL, ::ge::kTpcDtBf16, 512u, 16u, 48u);
+    mla.tensors.assign(11u, tpc_tensor_1d(0x0000100800000000ULL, ::ge::kTpcDtBf16, 4u));
+    mla.tensors[0] = tpc_tensor_3d(0x0000100810000000ULL, ::ge::kTpcDtBf16, 512u, 16u, 48u);
+    mla.tensors[6] = tpc_tensor_3d(0x0000100820000000ULL, ::ge::kTpcDtBf16, 512u, 16u, 48u);
     mla.srfs = {dd_f32_bits(f.dims.softmax_scale), 3u, 128u, 0u, 1u, 0u, 0u, 0u};
     DdMmeAttnBindings from{};
-    CHECK(DdMmeAttnBindings::from_paged_attn(mla, f.attn.q_all, f.attn.mla_pv, from, &why), why);
-    CHECK(from.scale_log2e_bits == f.bind.scale_log2e_bits && dd_tensor_va(from.out) == f.attn.mla_pv &&
+    CHECK(DdMmeAttnBindings::from_paged_attn(mla, f.plan.shape, f.attn.q_all, f.attn.mla_pv, from, &why), why);
+    CHECK(from.scale_log2e_bits == f.bind.scale_log2e_bits && tpc_tensor_va(from.out) == f.attn.mla_pv &&
           from.out.dim_1_size == 16u && from.q_va == f.attn.q_all, "scale, q and out come from the bound launch");
     CHECK(f.emit(chain, why), why);
     CHECK(DdBatchedMmeAttn::emit_batched_mme_attn(f.plan, mla, f.attn.q_all, f.attn.mla_pv,
                                                   DdMmeAttnChainSlots::paged(false), chain, &why), why);
     mla.srfs[1] = 0u;
-    CHECK(!DdMmeAttnBindings::from_paged_attn(mla, f.attn.q_all, f.attn.mla_pv, from, &why), "causal mask mode is refused");
+    CHECK(!DdMmeAttnBindings::from_paged_attn(mla, f.plan.shape, f.attn.q_all, f.attn.mla_pv, from, &why),
+          "causal mask mode is refused");
     CHECK(!DdBatchedMmeAttn::emit_batched_mme_attn(f.plan, mla, f.attn.q_all, f.attn.mla_pv,
                                                    DdMmeAttnChainSlots::paged(false), chain, &why) && chain.ops.empty(),
           "a refused binding emits nothing");
@@ -1268,7 +1265,7 @@ void test_attn_key_lists_follow_the_gather_abi() {
 // The model has to be able to fail. Chains broken on purpose: all waits dropped, the wait of each MME launch
 // dropped in turn, and a w13 MME pointed at the other bank.
 void test_card_model_catches_broken_chains() {
-    const MoeFixture f = MoeFixture::make(false, kDirectDecodeCapSmall);
+    const MoeFixture f = MoeFixture::make(kDirectDecodeCapSmall);
     Dd4OpChunk  chunk{};
     std::string err;
     CHECK(f.emit(6u, true, Dd4OpLayerVas::sentinels(), chunk, err), err);
@@ -1351,7 +1348,8 @@ struct AttnData {
                 if (live) d.mask[size_t(r) * (keys / 32u) + j / 32u] |= 1u << (j % 32u);
             }
         }
-        d.in = DdMmeAttnRefInput{rows, keys, d.q.data(), d.k.data(), d.mask.data(), d.sink.data(), 0.044194173824159216f};
+        d.in = DdMmeAttnRefInput{rows, keys, d.q.data(), d.k.data(), d.mask.data(), d.sink.data(),
+                                 0.044194173824159216f, 16u, 512u};
         return d;
     }
 };
@@ -1362,7 +1360,7 @@ void test_attn_math_matches_the_paged_kernel() {
         const AttnData d = AttnData::make(rows, keys, 0x5EEDULL + rows);
         // One group at 24 rows, several on the larger buckets (the math must not care how rows are grouped).
         const uint32_t       group = (rows == 24u) ? 24u : (rows == 64u) ? 16u : 6u;
-        const DdMmeAttnShape shape{rows, keys, group, rows == group ? 1u : 2u};
+        const DdMmeAttnShape shape{rows, keys, group, rows == group ? 1u : 2u, 16u, 512u};
         CHECK(shape.valid(), "the test's own grouping must be a valid shape");
         std::vector<float> ref_f32, ref_bf16, got_f32, got_bf16, got_poly, one_group;
         dd_mme_attn_reference_direct(d.in, false, ref_f32);
@@ -1380,7 +1378,7 @@ void test_attn_math_matches_the_paged_kernel() {
             CHECK(ref_bf16[i] == 0.0f && got_bf16[i] == 0.0f, "a row with no visible key outputs zeros");
         }
         // Grouping is only a schedule: one group of all rows gives the same bits.
-        const DdMmeAttnShape whole{rows, keys, rows, 1u};
+        const DdMmeAttnShape whole{rows, keys, rows, 1u, 16u, 512u};
         dd_mme_attn_reference_batched(d.in, whole, DdMmeAttnRefOptions{true, false}, one_group);
         CHECK(one_group == got_bf16, "the output must not depend on how rows are grouped");
         std::printf("  parity rows=%-2u keys=%-3u groups=%-2u  FP32 cos %.9f diff %.2e | BF16 cos %.9f diff %.2e | "
@@ -1389,15 +1387,204 @@ void test_attn_math_matches_the_paged_kernel() {
     }
 }
 
+// Buckets whose 640 key tiles fit beside the engine's scratch at `tp` cards (64 / tp heads a card); the others are
+// refused with a reason and keep the TPC attention.
+bool fits_640(uint32_t tp, uint32_t rows) {
+    switch (tp) {
+        case 1u: return rows <= 48u;
+        case 2u: return rows <= 72u;
+        case 8u: return rows != 64u;
+        default: return true;
+    }
+}
+
+// One bucket at `tp` cards: planned, laid out and emitted with the card's own heads in every shape, scalar and offset,
+// or refused with a reason when its tiles do not fit.
+void check_attn_sizes(uint32_t tp, uint32_t rows) {
+    const std::string label = "tp=" + std::to_string(tp) + " rows=" + std::to_string(rows) + ": ";
+    AttnFixture       f     = AttnFixture::make(rows, 640u, ~0ULL, kDdMmeAttnDefaultMaxGroups, tp);
+    if (!fits_640(tp, rows)) {
+        CHECK(!f.ok && !f.err.empty(), label + "tiles that do not fit must be refused with a reason");
+        return;
+    }
+    CHECK(f.ok, label + f.err);
+    check_attn_chain(rows, 640u, ~0ULL, false, kDdMmeAttnDefaultMaxGroups, tp);
+    const DdMmeAttnShape& sh    = f.plan.shape;
+    const uint32_t        heads = 64u / tp, q = sh.query_rows();
+    CHECK(sh.heads == heads && sh.head_dim == 512u && q == sh.group_rows * heads, label + "heads and width of the spec");
+    const ::ge::MmeShapeKey qk{heads, 512u, 640u, ::ge::MmeDType::BF16, 0u, 1u, ::ge::MmeDType::FP32, sh.group_rows};
+    const ::ge::MmeShapeKey pv{heads, 640u, 512u, ::ge::MmeDType::BF16, 0u, 0u, ::ge::MmeDType::FP32, sh.group_rows};
+    CHECK(sh.qk_key() == qk && sh.pv_key() == pv, label + "the BGEMM shapes carry the card's heads");
+    CHECK(sh.banks * sh.bank_bytes() == f.plan.sram.total_bytes, label + "planned and laid out bytes agree");
+    DdMmeAttnChain chain{};
+    std::string    why;
+    CHECK(f.emit(chain, why), label + why);
+    for (size_t i = 0u; i < chain.ops.size(); ++i) {
+        const ::ge::ChainOpSpec& op   = chain.ops[i];
+        const uint64_t           row0 = uint64_t(chain.steps[i].group) * sh.group_rows;
+        const DdMmeAttnStepKind  kind = chain.steps[i].kind;
+        CHECK(kind != DdMmeAttnStepKind::kGather || op.tpc.tensors[4].dim_0_size == 512u, label + "gather rows 512 wide");
+        CHECK(kind != DdMmeAttnStepKind::kMmeQk || op.mme_addr_a == f.bind.q_va + row0 * heads * 512u * 2u,
+              label + "QK reads its group's queries");
+        CHECK(kind != DdMmeAttnStepKind::kSoftmax || (op.tpc.srfs[6] == heads && op.tpc.tensors[0].dim_1_size == q),
+              label + "softmax: q_per_kv is the card's heads");
+        CHECK(kind != DdMmeAttnStepKind::kMerge || (op.tpc.srfs[4] == heads && op.tpc.tensors[0].dim_1_size == q),
+              label + "merge: the card's heads and query rows");
+    }
+}
+
+// The bound launch must be the planned heads and width: a 16 head q is refused by a plan of another card count.
+void check_attn_binding_heads(uint32_t tp) {
+    AttnFixture f = AttnFixture::make(48u, 640u, ~0ULL, kDdMmeAttnDefaultMaxGroups, tp);
+    CHECK(f.ok, f.err);
+    ::ge::TpcLaunchParams mla{};
+    mla.tensors.assign(11u, tpc_tensor_1d(0x0000100800000000ULL, ::ge::kTpcDtBf16, 4u));
+    mla.srfs = {dd_f32_bits(f.dims.softmax_scale), 3u, 128u, 0u, 1u, 0u, 0u, 0u};
+    DdMmeAttnBindings from{};
+    std::string       why;
+    for (uint32_t heads : {64u / tp, 16u}) {
+        mla.tensors[0] = tpc_tensor_3d(0x0000100810000000ULL, ::ge::kTpcDtBf16, 512u, heads, 48u);
+        const bool want = heads == f.plan.shape.heads;
+        CHECK(DdMmeAttnBindings::from_paged_attn(mla, f.plan.shape, f.attn.q_all, f.attn.mla_pv, from, &why) == want,
+              "tp=" + std::to_string(tp) + ": a q of " + std::to_string(heads) + " heads is " +
+                  (want ? "taken" : "refused"));
+    }
+}
+
+// Sizes come from the spec at 1, 2, 4 and 8 cards (64, 32, 16 and 8 query heads a card over the 512 wide latent):
+// every bucket that fits plans, binds and emits a hazard free chain sized by its card's heads (6, 8, 24 and 48 rows
+// at every count), the rest are refused; no spec shape, no plan.
+void test_attn_sizes_come_from_the_spec() {
+    for (uint32_t tp : {1u, 2u, 4u, 8u}) {
+        const ::banz::core::MmeAttnShape attn = spec_attn(tp);
+        CHECK(attn.heads == 64u / tp && attn.head_dim == 512u && attn.shared_kv, "the core spec reader's shape");
+        for (uint32_t rows : kDdMmeAttnAllBuckets) check_attn_sizes(tp, rows);
+        check_attn_binding_heads(tp);
+    }
+    DdMmeAttnShape             none{};
+    std::string                err;
+    ::banz::core::MmeAttnShape split = spec_attn(4u);
+    split.shared_kv = false;
+    CHECK(!DdMmeAttnShape::plan(::banz::core::MmeAttnShape{}, 48u, 640u, ~0ULL, none, &err) && !err.empty(),
+          "no spec shape, no plan");
+    CHECK(!DdMmeAttnShape::plan(split, 48u, 640u, ~0ULL, none, &err), "separate K and V rows are refused");
+}
+
+// FNV-1a over what a chain hands the card, field by field: each launch's engine, waits and signal, TPC kernel,
+// tensors, scalars and grid, the MME template's shape and the MME addresses, then the steps and the patch sites.
+class ChainDigest {
+public:
+    template <class T>
+    void put(const T& v) {
+        unsigned char b[sizeof(T)];
+        std::memcpy(b, &v, sizeof(T));
+        for (unsigned char c : b) h_ = (h_ ^ c) * 0x100000001B3ULL;
+    }
+    uint64_t value() const noexcept { return h_; }
+
+private:
+    uint64_t h_ = 0xCBF29CE484222325ULL;
+};
+
+void digest_key(ChainDigest& d, const ::ge::MmeShapeKey& k) {
+    d.put(k.m);
+    d.put(k.k);
+    d.put(k.n);
+    d.put(k.dtype);
+    d.put(k.trans_a);
+    d.put(k.trans_b);
+    d.put(k.out_dtype);
+    d.put(k.batch);
+    d.put(k.c_row_stride);
+}
+
+void digest_op(ChainDigest& d, const ::ge::ChainOpSpec& op) {
+    d.put(op.engine_group);
+    d.put(op.wait_before);
+    d.put(op.signal_after);
+    d.put(op.tpc_start_engine);
+    d.put(op.flags);
+    d.put(op.kind);
+    d.put(op.signal_sob_slot);
+    d.put(op.wait_sob_mask);
+    d.put(op.tpc.kernel_text_hbm_va);
+    d.put(op.tpc.code_hash);
+    d.put(op.tpc.small_vlm);
+    for (const ::ge::BlockTpcTensor& t : op.tpc.tensors) d.put(t);
+    for (uint32_t s : op.tpc.srfs) d.put(s);
+    d.put(op.tpc.base_cord);
+    d.put(op.tpc.grid_size);
+    d.put(op.tpc.box_size);
+    digest_key(d, op.mme_tmpl != nullptr ? op.mme_tmpl->key : ::ge::MmeShapeKey{});
+    d.put(op.mme_addr_a);
+    d.put(op.mme_addr_b);
+    d.put(op.mme_addr_c);
+    d.put(op.mme_addr_cout1);
+    d.put(op.mme_engine_mask);
+}
+
+uint64_t attn_chain_digest(const DdMmeAttnChain& chain) {
+    ChainDigest d;
+    for (const ::ge::ChainOpSpec& op : chain.ops) digest_op(d, op);
+    for (const DdMmeAttnStep& s : chain.steps) {
+        d.put(s.kind);
+        d.put(s.group);
+        d.put(s.wait_mask);
+        d.put(s.signal_slot);
+    }
+    for (const DdMmeAttnPatchSite& p : chain.patch_sites) {
+        d.put(p.op_index);
+        d.put(p.index);
+        d.put(p.role);
+        d.put(p.tag);
+        d.put(p.offset);
+    }
+    return d.value();
+}
+
+// The 4 card chains of every bucket at 256 and 640 keys, digested from the header of 3c0aecd plus the join (fixed 16
+// heads, 512 wide) before its sizes came from the spec: the same bytes now.
+struct AttnGolden {
+    uint32_t rows;
+    uint32_t keys;
+    uint64_t digest;
+};
+constexpr AttnGolden kAttn4CardGolden[] = {
+    {6u, 256u, 0x4C560B5A7B6BD473ULL},
+    {8u, 256u, 0x37F7E4C84B876E29ULL},
+    {24u, 256u, 0xC45999A94B044569ULL},
+    {48u, 256u, 0xC11F7A9960B79EC9ULL},
+    {64u, 256u, 0x2238CCCCE5EA739DULL},
+    {72u, 256u, 0x464DC25241138597ULL},
+    {96u, 256u, 0x3C831522212EF3F1ULL},
+    {6u, 640u, 0xADEC1E19924C5A3EULL},
+    {8u, 640u, 0xDE5679B2AD042651ULL},
+    {24u, 640u, 0x30FEA9A3B4AD6506ULL},
+    {48u, 640u, 0x807987DCFBAB9AAFULL},
+    {64u, 640u, 0x5275BF40FB5C10C9ULL},
+    {72u, 640u, 0xDDBCD4E5D7B37627ULL},
+    {96u, 640u, 0xED027B7D1DC96C08ULL},
+};
+
+void test_attn_4_card_chains_keep_their_bytes() {
+    for (const AttnGolden& g : kAttn4CardGolden) {
+        const std::string label = "rows=" + std::to_string(g.rows) + " keys=" + std::to_string(g.keys) + ": ";
+        AttnFixture       f     = AttnFixture::make(g.rows, g.keys, ~0ULL, kDdMmeAttnDefaultMaxGroups, 4u);
+        DdMmeAttnChain    chain{};
+        std::string       why;
+        CHECK(f.ok && f.emit(chain, why), label + f.err + why);
+        CHECK(attn_chain_digest(chain) == g.digest, label + "the 4 card chain is not the bytes it was");
+    }
+}
+
 } // namespace
 
 int main() {
-    RUN_TEST(test_4op_sram_layouts_fit_47_mib);
+    RUN_TEST(test_4op_banks_are_the_engine_slots);
     RUN_TEST(test_4op_single_expert_matches_engine_launches);
     RUN_TEST(test_sob_planner_refuses_what_it_cannot_prove);
     RUN_TEST(test_engine_single_buffer_chain_passes_the_model);
     RUN_TEST(test_4op_ep4_chunks_are_hazard_free);
-    RUN_TEST(test_4op_tp4_chunks_are_hazard_free);
     RUN_TEST(test_4op_unpack_overlaps_the_w13_mme);
     RUN_TEST(test_4op_host_ecb_patch_zero_diff);
     RUN_TEST(test_4op_fails_closed);
@@ -1412,6 +1599,8 @@ int main() {
     RUN_TEST(test_attn_key_lists_follow_the_gather_abi);
     RUN_TEST(test_card_model_catches_broken_chains);
     RUN_TEST(test_attn_math_matches_the_paged_kernel);
+    RUN_TEST(test_attn_sizes_come_from_the_spec);
+    RUN_TEST(test_attn_4_card_chains_keep_their_bytes);
     std::printf("\n%d passed, %d failed\n", g_passed, g_failed);
     return g_failed == 0 ? 0 : 1;
 }

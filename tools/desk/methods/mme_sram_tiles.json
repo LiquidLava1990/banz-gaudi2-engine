@@ -1,0 +1,11 @@
+{
+  "name": "mme_sram_tiles",
+  "kind": "mme_tile",
+  "says": "Native MME tile shape, even/odd dual-MME split, SRAM weight pin budget, and EDMA prefetch in TPC-only windows.",
+  "choices": {
+    "tile_m": [64, 128, 256],
+    "sram_pin_mib": [0, 8, 16, 28, 36],
+    "even_odd_split": [false, true],
+    "edma_tpc_window": [false, true]
+  }
+}

@@ -1,0 +1,180 @@
+{
+  "about": "Limits of the parts in forge_fit_jobs.json, read from the code. One entry a job: each check is a fact (a spec path, or a fact a card from banz_forge_ready.py), the limit (op, value), the gate = the line that holds the limit (or a word that is in no file of a folder), why, and what helps: set = a serving choice, build, unknown = look first. covers = the spec paths the check judges (default its fact). if_missing = what an absent value means. A gate that is gone turns the job UNKNOWN. Sizes in lines are E.",
+  "later": ["drafter body", "draft verify and accept", "picture input", "prefix reuse", "final logits softcap"],
+  "extra_jobs": [{"job": "model backend (the runner that wires the layers)", "phase": "both", "parts": [{"file": "tools/banz_engine_main.cpp", "anchor": "register_backends"}], "numbers": ["family"]}],
+  "plan_printers": ["tools/banz_unified_runner.cpp"],
+  "judged_elsewhere": {
+    "architecture\\.num_hidden_layers": "a count; every part loops over it",
+    "dimensions\\.ffn\\.dense_intermediate_size": "no dense layer in this model when the dense job does not apply (else judged there)",
+    "dimensions\\.ffn\\.moe\\.(low_row_streaming_max|sram_mme_min_rows|forbid_extra_weight_copies_r2)": "tuned switches of the loop, not model facts",
+    "dimensions\\.ffn\\.moe\\.separate_gate_up_weights": "how the pack stores gate and up; banz_pack.py merges them",
+    "dimensions\\.residual\\.(kind|hc_mult|hc_sinkhorn_iters)": "a plain residual is an add in the layer wiring; the mHC job judges the other kind",
+    "dimensions\\..*\\.enabled": "which jobs apply follows from it",
+    "dimensions\\.attention\\.kind": "follows from the latent, indexer and window keys; a key of a new kind would be refused",
+    "architecture\\.pad_token_id": "never fed to the model in serving"
+  },
+  "jobs": {
+    "weight load and card windows": {"checks": [
+      {"fact": "card.count", "op": "max", "value": 8, "gate": {"file": "engine/include/banz/contracts.hpp", "anchor": "kMaxWorldSize"}, "why": "at most 8 cards", "fix": "build", "covers": ["sharding.supported_tp"]},
+      {"fact": "sharding.ep_mode", "op": "in", "value": ["none", "tp_sharded_experts", "ep_local_experts"], "gate": {"file": "engine/src/layer_graph.cpp", "anchor": "sh.get(\"ep_mode\")"}, "why": "unknown way to place the experts", "fix": "build"},
+      {"fact": "family", "op": "listed", "value": "r\\.add\\(\\{\"([^\"]+)\"", "gate": {"file": "tools/banz_engine_main.cpp", "anchor": "register_backends"}, "why": "no served model has these tensor names yet, so nothing proves the pack writer places them; run tools/banz_pack.py --inspect", "fix": "unknown", "covers": []}
+    ]},
+    "token embedding and head": {"checks": [
+      {"fact": "architecture.vocab_size", "op": "any", "gate": {"file": "engine/include/banz/core/sampling/topk64.hpp", "anchor": "uint32_t vocab_shard"}, "why": "the part takes it as an argument", "fix": "build"},
+      {"fact": "architecture.hidden_size", "op": "any", "gate": {"file": "engine/src/layer_graph.cpp", "anchor": "arch->get(\"hidden_size\")"}, "why": "the part takes it as an argument", "fix": "build"},
+      {"fact": "architecture.tie_word_embeddings", "op": "any", "gate": {"file": "engine/src/layer_graph.cpp", "anchor": "if (spec_.tie_word_embeddings)"}, "why": "the graph reads one matrix for both when tied", "fix": "build"}
+    ]},
+    "norms and casts": {"checks": [
+      {"fact": "dimensions.norm.type", "op": "in", "value": ["RMSNorm", "GemmaRMSNorm"], "gate": {"file": "kernels/src/rms_norm_bf16.c", "anchor": "weight_offset == 0.0f"}, "why": "the RMS kernel does no other norm; a LayerNorm needs layer_norm_bf16.c wired", "fix": "build"},
+      {"fact": "dimensions.norm.eps", "op": "any", "gate": {"file": "kernels/src/rms_norm_bf16.c", "anchor": "float epsilon"}, "why": "the part takes it as an argument", "fix": "build"},
+      {"fact": "dimensions.norm.placement", "op": "in", "value": ["pre", "pre_and_post"], "gate": {"file": "engine/src/layer_graph.cpp", "anchor": "spec.norm.placement == \"pre_and_post\""}, "why": "the graph knows norms before, or before and after", "fix": "build"},
+      {"fact": "dimensions.norm.qk_norm_type", "op": "in", "value": ["none", "per_head"], "gate": {"file": "kernels/src/rms_norm_bf16.c", "anchor": "float epsilon"}, "why": "a norm over the whole query row is another shape", "fix": "build", "covers": ["dimensions.norm.qk_norm_type", "dimensions.norm.qk_norm"]}
+    ]},
+    "attention mechanics (matrix scores, gather, tile plan)": {"checks": [
+      {"fact": "kv.row_width", "op": "in", "value": [256, 512], "gate": {"file": "engine/include/banz/core/attention/mme_attn_dispatch.hpp", "anchor": "cfg.d_head != 256u && cfg.d_head != 512u"}, "why": "a key row must be 256 or 512 numbers wide (head width, or the latent width of compressed keys)", "fix": "build", "covers": ["dimensions.attention.head_dim", "dimensions.attention.kv_lora_rank"], "lines": 300},
+      {"fact": "card.queries_a_kv_head", "op": "min", "value": 1, "gate": {"file": "engine/include/banz/core/attention/mme_attn_dispatch.hpp", "anchor": "(cfg.h_q % cfg.h_kv) != 0u"}, "why": "query heads a card must be a whole multiple of the KV heads a card", "fix": "build", "covers": ["dimensions.attention.num_attention_heads", "dimensions.attention.num_key_value_heads"]},
+      {"fact": "layer_schedule.attention_layers", "op": "any", "gate": {"file": "engine/src/layer_graph.cpp", "anchor": "\"attention_layers\""}, "why": "the layer list is read from the spec", "fix": "build"},
+      {"fact": "dimensions.attention.kind", "op": "any", "gate": {"file": "engine/src/layer_graph.cpp", "anchor": "a.get(\"kind\")"}, "why": "picks the formula, judged in the next job", "fix": "build"}
+    ]},
+    "attention formula kernel": {"checks": [
+      {"fact": "kv.row_width", "op": "in", "value": [512], "gate": {"file": "kernels/src/banz_dsv4_dec_mla_pv_oq_bf16.c", "anchor": "[512, 16*R]"}, "why": "the latent formula works on rows of 512", "fix": "build", "when": {"path": "dimensions.attention.kind", "match": "^MLA"}, "covers": ["dimensions.attention.kv_lora_rank", "dimensions.attention.latent_kv", "dimensions.attention.q_lora_rank", "dimensions.attention.o_lora_rank", "dimensions.attention.kind"]},
+      {"fact": "dimensions.attention.head_dim", "op": "in", "value": [512], "gate": {"file": "kernels/src/banz_dsv4_dec_mla_pv_oq_bf16.c", "anchor": "[512, 16*R]"}, "why": "the latent formula works on rows of 512", "fix": "build", "when": {"path": "dimensions.attention.kind", "match": "^MLA"}},
+      {"fact": "dimensions.attention.v_head_dim", "op": "in", "value": [512], "gate": {"file": "kernels/src/banz_dsv4_dec_mla_pv_oq_bf16.c", "anchor": "[512, 16*R]"}, "why": "the latent formula works on rows of 512", "fix": "build", "when": {"path": "dimensions.attention.kind", "match": "^MLA"}},
+      {"fact": "dimensions.attention.qk_rope_head_dim", "op": "in", "value": [64], "gate": {"file": "kernels/src/banz_dsv4_dec_mla_pv_oq_bf16.c", "anchor": "SRF 1 (rope_dim)"}, "why": "64 rotated numbers a head", "fix": "build", "when": {"path": "dimensions.attention.kind", "match": "^MLA"}, "covers": ["dimensions.attention.qk_rope_head_dim", "dimensions.attention.qk_nope_head_dim"]},
+      {"fact": "card.query_heads", "op": "in", "value": [16], "gate": {"file": "kernels/src/banz_dsv4_dec_mla_pv_oq_bf16.c", "anchor": "[512, 16*R]"}, "why": "the latent formula takes 16 query heads a card", "fix": "build", "when": {"path": "dimensions.attention.kind", "match": "^MLA"}},
+      {"fact": "card.output_groups", "op": "in", "value": [2], "gate": {"file": "kernels/src/banz_dsv4_dec_mla_pv_oq_bf16.c", "anchor": "g = item & 1"}, "why": "the latent formula writes exactly 2 output groups a card", "fix": "build", "when": {"path": "dimensions.attention.kind", "match": "^MLA"}, "covers": ["dimensions.attention.o_groups"]},
+      {"fact": "card.count", "op": "in", "value": [4], "gate": {"file": "addons/dsv41/runner/banz_dsv41_direct_decode.hpp", "anchor": "kWorld           = kDirectDecodeWorldSize"}, "why": "the latent decode path runs on 4 cards only", "fix": "build", "when": {"path": "dimensions.attention.kind", "match": "^MLA"}, "covers": []},
+      {"fact": "dimensions.attention.o_act_quant.block_size", "op": "in", "value": [32], "gate": {"file": "kernels/src/banz_dsv4_dec_mla_pv_oq_bf16.c", "anchor": "PVOQ_FP8_MAX"}, "why": "the output rounding works in blocks of 32", "fix": "build", "when": {"path": "dimensions.attention.kind", "match": "^MLA"}, "if_missing": 32, "covers": ["dimensions.attention.o_act_quant", "dimensions.attention.kv_act_quant", "dimensions.attention.attn_sink"]},
+      {"fact": "dimensions.attention.rope.rotary_dim", "op": "in", "value": [64], "gate": {"file": "kernels/src/banz_dsv4_dec_mla_pv_oq_bf16.c", "anchor": "SRF 1 (rope_dim)"}, "why": "64 rotated numbers a head", "fix": "build", "when": {"path": "dimensions.attention.kind", "match": "^MLA"}, "covers": ["dimensions.attention.rope"]},
+      {"fact": "dimensions.attention.head_dim", "op": "in", "value": [256, 512], "gate": {"file": "kernels/src/banz_splitkv_int4_attn_bf16.c", "anchor": "d_head != 256 && d_head != 512"}, "why": "the split KV formula takes heads of 256 or 512", "fix": "build", "when": {"path": "dimensions.attention.kind", "match": "^(SparseGQA|GQA|MHA|Causal|Sliding)$"}, "lines": 300, "covers": ["dimensions.attention.head_dim", "dimensions.attention.kind"]},
+      {"fact": "kv.group", "op": "in", "value": [128, 256], "gate": {"file": "kernels/src/banz_splitkv_int4_attn_bf16.c", "anchor": "SKV_FLAG_ALLOW_SUB128_G"}, "why": "the KV format needs one scale per 128 or 256 values (kv_cache.dtype, int4_symmetric_group256)", "fix": "set", "when": {"path": "dimensions.attention.kind", "match": "^(SparseGQA|GQA|MHA|Causal|Sliding)$"}, "covers": ["kv_cache.dtype"]},
+      {"fact": "kv_cache.scale_dtype", "op": "in", "value": ["fp32"], "gate": {"file": "kernels/src/banz_splitkv_int4_attn_bf16.c", "anchor": "scale_kind >= 2"}, "why": "the split KV formula reads FP32 scales (kv_cache.scale_dtype)", "fix": "set", "when": {"path": "dimensions.attention.kind", "match": "^(SparseGQA|GQA|MHA|Causal|Sliding)$"}, "if_missing": "bf16"},
+      {"fact": "dimensions.attention.rope.rotary_dim", "op": "in", "value": [64], "gate": {"file": "kernels/src/rope_neox_head_bf16.c", "anchor": "rotary_dim != 64"}, "why": "the rope kernel rotates exactly 64 numbers a head and returns without a word else", "fix": "build", "when": {"path": "dimensions.attention.kind", "match": "^(SparseGQA|GQA|MHA|Causal|Sliding)$"}, "covers": ["dimensions.attention.rope"], "lines": 150},
+      {"fact": "dimensions.attention.attention_bias", "op": "absent", "gate": {"dir": "engine/include/banz/core/attention", "word": "attention_bias"}, "why": "no bias in the core attention", "fix": "build"},
+      {"fact": "dimensions.attention.attention_output_gate", "op": "any", "gate": {"file": "kernels/src/sigmoid_mul_bf16.c", "anchor": "gate_mode"}, "why": "the gate is its own job", "fix": "build", "if_missing": false},
+      {"fact": "dimensions.attention.attn_logit_softcap", "op": "absent", "gate": {"dir": "engine/include/banz/core/attention", "word": "attn_logit_softcap"}, "why": "only the prompt kernel has a softcap of the scores", "fix": "build", "if_missing": 0}
+    ]},
+    "key search (sparse indexer)": {"checks": [
+      {"fact": "dimensions.attention.sparse_indexer.kind", "op": "in", "value": ["dsa_lightning"], "gate": {"file": "engine/include/banz/core/key_search/mme_indexer.hpp", "anchor": ""}, "why": "the core search scores relu dot with learned head weights (dsa_lightning); this indexer has another key format and rule", "fix": "build", "lines": 756},
+      {"fact": "card.index_heads", "op": "max", "value": 32, "gate": {"file": "engine/include/banz/core/key_search/mme_idx.hpp", "anchor": "h_local > 32u"}, "why": "at most 32 index heads a card", "fix": "build", "covers": ["dimensions.attention.sparse_indexer.num_heads"]},
+      {"fact": "dimensions.attention.sparse_indexer.head_dim", "op": "in", "value": [128], "gate": {"file": "engine/include/banz/core/key_search/mme_idx.hpp", "anchor": "kMmeIdxDim             = 128u"}, "why": "index keys must be 128 wide", "fix": "build"},
+      {"fact": "dimensions.attention.sparse_indexer.topk_tokens", "op": "in", "value": [512], "gate": {"file": "engine/include/banz/core/key_search/idx_cand_check.hpp", "anchor": "kTopK       = 512u"}, "why": "the pick kernels are proved for 512 picks only", "fix": "build"},
+      {"fact": "dimensions.attention.sparse_indexer.num_kv_heads", "op": "in", "value": [1], "gate": {"file": "engine/include/banz/core/key_search/mme_idx.hpp", "anchor": "p.tensors[0].dim_0_size != kMmeIdxDim"}, "why": "one index key a token", "fix": "build", "if_missing": 1},
+      {"fact": "dimensions.attention.sparse_indexer.score_type", "op": "in", "value": ["relu_dot"], "gate": {"file": "engine/include/banz/core/key_search/mme_indexer.hpp", "anchor": ""}, "why": "another score", "fix": "build", "covers": ["dimensions.attention.sparse_indexer.score_type", "dimensions.attention.sparse_indexer.enabled", "dimensions.attention.sparse_indexer.kpool", "dimensions.attention.sparse_indexer.kpool_compress", "dimensions.attention.sparse_indexer.kpool_always_select_tail", "dimensions.attention.sparse_indexer.candidate_source_layer", "dimensions.attention.sparse_indexer.candidate_topk_blocks", "dimensions.attention.sparse_indexer.candidate_block_size", "layer_schedule.sparse_attention_layers"]}
+    ]},
+    "recurrent mixer": {"checks": [
+      {"fact": "dimensions.recurrent.head_dim", "op": "max", "value": 128, "gate": {"file": "kernels/src/gdn_recurrent_body.h", "anchor": "K > 128"}, "why": "keys up to 128 wide", "fix": "build"},
+      {"fact": "recurrent.values_a_key_head", "op": "min", "value": 1, "gate": {"file": "kernels/src/gdn_recurrent_body.h", "anchor": "(HV % H) != 0"}, "why": "value heads must be a whole multiple of the key heads", "fix": "build", "covers": ["dimensions.recurrent.num_heads", "dimensions.recurrent.num_key_heads"], "if_missing": 1},
+      {"fact": "card.key_heads", "op": "min", "value": 1, "gate": {"file": "kernels/src/gdn_recurrent_body.h", "anchor": "H <= 0"}, "why": "the key heads must split evenly over the cards", "fix": "build", "covers": [], "if_missing": 1},
+      {"fact": "dimensions.recurrent.value_head_dim", "op": "any", "gate": {"file": "kernels/src/gdn_recurrent_body.h", "anchor": "V <= 0"}, "why": "the part takes it as an argument", "fix": "build"},
+      {"fact": "dimensions.recurrent.short_conv_kernel_size", "op": "any", "gate": {"file": "kernels/src/causal_conv1d_bf16.c", "anchor": "get_dim_size(conv_state"}, "why": "the length comes from the tensor shapes", "fix": "build"},
+      {"fact": "dimensions.recurrent.kind", "op": "in", "value": ["GDN"], "gate": {"file": "kernels/src/gdn_recurrent_body.h", "anchor": "K > 128"}, "why": "these limits were read for GDN only: read the other kernel", "fix": "unknown", "covers": ["dimensions.recurrent.kind", "dimensions.recurrent.enabled", "dimensions.recurrent.state_dtype", "dimensions.recurrent.cow_state_slots_formula", "layer_schedule.recurrent_layers"]}
+    ]},
+    "router and expert pick": {"checks": [
+      {"fact": "dimensions.ffn.moe.n_routed_experts", "op": "max", "value": 512, "gate": {"file": "kernels/src/banz_moe_router_topk_fast_bf16.c", "anchor": "MRF_MAX_EXPERTS 512"}, "why": "at most 512 experts", "fix": "build"},
+      {"fact": "dimensions.ffn.moe.num_experts_per_tok", "op": "max", "value": 16, "gate": {"file": "kernels/src/banz_dsv4_router_f32.c", "anchor": "experts < 16 ? experts : 16"}, "why": "at most 16 picks a token", "fix": "build", "when": {"path": "dimensions.ffn.moe.scoring_func", "match": "sqrtsoftplus"}},
+      {"fact": "dimensions.ffn.moe.num_experts_per_tok", "op": "max", "value": 64, "gate": {"file": "kernels/src/banz_moe_router_topk_fast_bf16.c", "anchor": "top_k > 64"}, "why": "at most 64 picks a token", "fix": "build", "when": {"path": "dimensions.ffn.moe.scoring_func", "match": "^(softmax|sigmoid)$"}},
+      {"fact": "dimensions.ffn.moe.scoring_func", "op": "in", "value": ["softmax", "sigmoid", "sqrtsoftplus"], "gate": {"file": "kernels/src/banz_moe_router_topk_fast_bf16.c", "anchor": "SRF 1 scoring_mode"}, "why": "another router score", "fix": "build", "lines": 120},
+      {"fact": "dimensions.ffn.moe.routed_scaling_factor", "op": "any", "gate": {"file": "kernels/src/banz_moe_router_topk_fast_bf16.c", "anchor": "SRF 4 routed_scale"}, "why": "the part takes it as an argument", "fix": "build"},
+      {"fact": "dimensions.ffn.moe.norm_topk_prob", "op": "any", "gate": {"file": "kernels/src/banz_moe_router_topk_fast_bf16.c", "anchor": "SRF 2 renormalize"}, "why": "the part takes it as an argument", "fix": "build"},
+      {"fact": "dimensions.ffn.moe.use_routing_bias", "op": "any", "gate": {"file": "kernels/src/banz_moe_router_topk_fast_bf16.c", "anchor": "SRF 3 has_bias"}, "why": "the part takes it as an argument", "fix": "build"},
+      {"fact": "dimensions.ffn.moe.topk_method", "op": "in", "value": ["greedy", "noaux_tc"], "gate": {"file": "kernels/src/banz_moe_router_topk_fast_bf16.c", "anchor": "SRF 3 has_bias"}, "why": "another way to pick", "fix": "build", "if_missing": "greedy", "covers": ["dimensions.ffn.moe.topk_method", "dimensions.ffn.moe.router_dtype"]}
+    ]},
+    "routed experts loop (plan, slots, waves)": {"checks": [
+      {"fact": "card.experts", "op": "max", "value": 384, "gate": {"file": "engine/include/banz/core/experts/compact_owner.hpp", "anchor": "(384 x 576 at"}, "why": "at most 384 experts a card have run in this loop", "fix": "build", "covers": ["dimensions.ffn.moe.n_routed_experts"]},
+      {"fact": "card.expert_split", "op": "min", "value": 1, "gate": {"file": "engine/include/banz/core/experts/compact_loop.hpp", "anchor": "n_routed_experts % world"}, "why": "the experts must split evenly over the cards", "fix": "build", "covers": []},
+      {"fact": "dimensions.ffn.moe.num_experts_per_tok", "op": "max", "value": 16, "gate": {"file": "engine/include/banz/core/experts/few_rows_loop.hpp", "anchor": "top_k > 16u"}, "why": "at most 16 picks a token", "fix": "build"},
+      {"fact": "architecture.hidden_size", "op": "multiple_of", "value": 256, "gate": {"file": "engine/include/banz/core/experts/compact_owner.hpp", "anchor": "(hidden % 256u) == 0u"}, "why": "rows in whole 256 blocks", "fix": "build"},
+      {"fact": "card.expert_width", "op": "multiple_of", "value": 64, "gate": {"file": "engine/include/banz/core/experts/pack_layout.hpp", "anchor": "local_inter % 64 != 0"}, "why": "expert width a card in whole 64 blocks", "fix": "build", "covers": ["dimensions.ffn.moe.moe_intermediate_size"]},
+      {"fact": "sharding.ep_mode", "op": "in", "value": ["tp_sharded_experts", "ep_local_experts"], "gate": {"file": "engine/include/banz/core/experts/compact_loop.hpp", "anchor": "n_routed_experts % world"}, "why": "unknown way to place the experts", "fix": "set"},
+      {"fact": "dimensions.ffn.swiglu_limit", "op": "in", "value": [10.0], "gate": {"file": "engine/include/banz/core/experts/compact_loop.hpp", "anchor": "const float limit = 10.0f"}, "why": "the loop clamps the gate and up values at 10.0, fixed; make the clamp an argument of the loop and its kernels. core/experts/wave_loop.hpp has no clamp, but holds one model's sizes as constants", "fix": "build", "if_missing": "no clamp", "lines": 100},
+      {"fact": "dimensions.ffn.activation", "op": "in", "value": ["silu", "swiglu"], "gate": {"file": "engine/include/banz/core/experts/few_rows_loop.hpp", "anchor": "kVmoeSwigluLimit"}, "why": "the expert kernels do SiLU gates only", "fix": "build", "covers": ["dimensions.ffn.activation", "dimensions.ffn.moe.enabled", "layer_schedule.ffn_moe_layers"]}
+    ]},
+    "expert unpack (Q4 or FP8 in card memory)": {"checks": [
+      {"fact": "dimensions.ffn.moe.expert_weight_dtype", "op": "in", "value": ["FP4_E2M1"], "gate": {"file": "addons/dsv41/runner/banz_dsv41_unpack_form.hpp", "anchor": "mxfp4 swizzled or linear to FP8"}, "why": "the one registered unpack form reads MXFP4: pack the experts to it, or add a form", "fix": "build", "lines": 200},
+      {"fact": "dimensions.ffn.moe.weight_block_size", "op": "in", "value": [[1, 32]], "gate": {"file": "addons/dsv41/runner/banz_dsv41_unpack_form.hpp", "anchor": "mxfp4 swizzled or linear to FP8"}, "why": "scales by another block than MXFP4's 32 numbers", "fix": "build", "if_missing": [1, 32]}
+    ], "parsed_elsewhere": {"dimensions.ffn.moe.weight_block_size": "the pack"}},
+    "shared expert": {"checks": [
+      {"fact": "dimensions.ffn.moe.n_shared_experts", "op": "in", "value": [1], "gate": {"file": "engine/include/banz/core/direct/ffn_rows.hpp", "anchor": "with_shared_expert"}, "why": "one shared expert", "fix": "build"},
+      {"fact": "dimensions.ffn.moe.shared_intermediate_size", "op": "any", "gate": {"file": "engine/src/layer_graph.cpp", "anchor": "moe.get(\"shared_intermediate_size\")"}, "why": "the part takes it as an argument", "fix": "build"},
+      {"fact": "dimensions.ffn.moe.shared_expert_gate", "op": "absent", "gate": {"dir": "engine/include/banz/core/", "word": "shared_expert_gate"}, "why": "no core part multiplies the shared expert by its own gate", "fix": "build", "if_missing": false, "lines": 60},
+      {"fact": "dimensions.ffn.swiglu_limit", "op": "in", "value": [10.0], "gate": {"file": "engine/include/banz/core/experts/few_rows_loop.hpp", "anchor": "kVmoeSwigluLimit       = 10.0f"}, "why": "the kernels clamp at 10.0, fixed", "fix": "build", "if_missing": "no clamp", "covers": []}
+    ]},
+    "mHC residual streams": {"checks": [
+      {"fact": "dimensions.residual.hc_mult", "op": "in", "value": [4], "gate": {"file": "kernels/common/banz_dsv4_sinkhorn_inline.h", "anchor": "4-stream mHC Sinkhorn"}, "why": "4 streams, fixed", "fix": "build"},
+      {"fact": "dimensions.residual.hc_sinkhorn_iters", "op": "any", "gate": {"file": "kernels/common/banz_dsv4_sinkhorn_inline.h", "anchor": "int sinkhorn_iters"}, "why": "the part takes it as an argument", "fix": "build"},
+      {"fact": "dimensions.residual.hc_eps", "op": "any", "gate": {"file": "kernels/common/banz_dsv4_sinkhorn_inline.h", "anchor": "float hc_sinkhorn_eps"}, "why": "the part takes it as an argument", "fix": "build"},
+      {"fact": "dimensions.residual.hc_lowrank", "op": "absent", "gate": {"dir": "engine/include/banz/core/", "word": "hc_lowrank"}, "why": "the shared kernels do the Sinkhorn form; the low rank mixer lives in one runner's own kernels (kernels/src/qwen4_hc_ops_bf16.c), call those", "fix": "build", "if_missing": 0, "covers": ["dimensions.residual.hc_lowrank", "dimensions.residual.kind"], "lines": 400}
+    ]},
+    "host n-gram memory (engram)": {"checks": [
+      {"fact": "dimensions.engram_host_prefetch.max_ngram", "op": "any", "gate": {"file": "engine/include/banz/core/ngram_table.hpp", "anchor": "A model brings only its numbers"}, "why": "the part takes it as an argument", "fix": "build"},
+      {"fact": "dimensions.engram_host_prefetch.num_heads", "op": "any", "gate": {"file": "engine/include/banz/core/ngram_table.hpp", "anchor": "A model brings only its numbers"}, "why": "the part takes it as an argument", "fix": "build"},
+      {"fact": "dimensions.engram_host_prefetch.head_dim", "op": "any", "gate": {"file": "engine/include/banz/core/ngram_table.hpp", "anchor": "A model brings only its numbers"}, "why": "the part takes it as an argument", "fix": "build"},
+      {"fact": "dimensions.engram_host_prefetch.layers", "op": "any", "gate": {"file": "engine/src/layer_graph.cpp", "anchor": "\"engram_layers\""}, "why": "the layer list is read from the spec", "fix": "build", "covers": ["dimensions.engram_host_prefetch.layers", "dimensions.engram_host_prefetch.hf_ple_layer_ids_1indexed", "layer_schedule.engram_layers"]},
+      {"fact": "dimensions.engram_host_prefetch.enabled", "op": "absent", "gate": {"dir": "engine/include/banz/core/", "word": "kernels_.engram_gate"}, "why": "the step engine, which takes its kernels as kernels_.<name>, launches no gate kernel either", "fix": "build"},
+      {"fact": "dimensions.engram_host_prefetch.enabled", "op": "absent", "gate": {"dir": "engine/include/banz/core/", "word": "kb.engram_gate"}, "why": "core/ngram_table.hpp has the hash and the row walk, core/session/direct_start.hpp loads a gate kernel into its slot of core/direct/bank.hpp, which no core chain launches (a chain takes its kernels as kb.<name>); the fetch into the step and the gate are each runner's own (three gate kernels, one a model)", "fix": "build", "lines": 200, "covers": ["dimensions.engram_host_prefetch"]}
+    ]},
+    "dense FFN (gate, up, activation, down)": {"checks": [
+      {"fact": "architecture.hidden_size", "op": "multiple_of", "value": 128, "gate": {"file": "engine/include/banz/core/ffn/dense_stage.hpp", "anchor": "in.hidden % in.block != 0u"}, "why": "rows in whole 128 blocks", "fix": "build"},
+      {"fact": "dimensions.ffn.dense_intermediate_size", "op": "multiple_of", "value": 128, "gate": {"file": "engine/include/banz/core/ffn/dense_stage.hpp", "anchor": "in.ffn % in.block != 0u"}, "why": "FFN width in whole 128 blocks", "fix": "build"},
+      {"fact": "card.ffn_blocks", "op": "min", "value": 1, "gate": {"file": "engine/include/banz/core/ffn/dense_stage.hpp", "anchor": "in.ffn / in.block < in.cards"}, "why": "at least one 128 block a card", "fix": "build", "covers": []},
+      {"fact": "dimensions.ffn.activation", "op": "in", "value": ["silu", "swiglu", "gelu_pytorch_tanh", "geglu"], "gate": {"file": "engine/include/banz/core/ffn/dense_stage.hpp", "anchor": "act == \"silu\""}, "why": "another activation", "fix": "build", "covers": ["dimensions.ffn.activation", "layer_schedule.ffn_dense_layers"]}
+    ]},
+    "window attention (ring of keys)": {"checks": [
+      {"fact": "dimensions.attention.sliding_window_size", "op": "any", "gate": {"file": "engine/include/banz/core/attention/window_ring.hpp", "anchor": "struct WindowRing"}, "why": "the part takes it as an argument", "fix": "build"},
+      {"fact": "layer_schedule.sliding_attention_layers", "op": "any", "gate": {"file": "engine/src/layer_graph.cpp", "anchor": "\"sliding_attention_layers\""}, "why": "the layer list is read from the spec", "fix": "build"}
+    ]},
+    "position a layer (rope theta a layer, none on some)": {"checks": [
+      {"fact": "dimensions.attention.layer_rope_theta", "op": "any", "gate": {"file": "engine/include/banz/core/attention/layer_position_plan.hpp", "anchor": "struct LayerPosition"}, "why": "the part takes it as an argument", "fix": "build"},
+      {"fact": "dimensions.attention.rope.rotary_dim", "op": "in", "value": [64], "gate": {"file": "kernels/src/rope_neox_head_bf16.c", "anchor": "rotary_dim != 64"}, "why": "the rope kernel rotates exactly 64 numbers a head and returns without a word else", "fix": "build", "covers": ["dimensions.attention.rope"], "lines": 150}
+    ]},
+    "final logits softcap": {"checks": [
+      {"fact": "architecture.final_logit_softcap", "op": "any", "gate": {"file": "engine/include/banz/core/sampling/logit_softcap.hpp", "anchor": "logit_softcap"}, "why": "the part takes it as an argument", "fix": "build"}
+    ]},
+    "attention output gate": {"checks": [
+      {"fact": "dimensions.attention.output_gate_type", "op": "in", "value": ["sigmoid"], "gate": {"file": "kernels/src/sigmoid_mul_bf16.c", "anchor": "gate_mode"}, "why": "the gate kernel does a sigmoid", "fix": "build", "covers": ["dimensions.attention.output_gate_type", "dimensions.attention.attention_output_gate"]}
+    ]},
+    "card exchange (all-reduce)": {"checks": [
+      {"fact": "card.count", "op": "max", "value": 8, "gate": {"file": "engine/include/banz/contracts.hpp", "anchor": "kMaxWorldSize"}, "why": "at most 8 cards", "fix": "build", "covers": ["architecture.num_hidden_layers"]}
+    ]},
+    "step chain and launches": {"checks": []},
+    "sampling": {"checks": [
+      {"fact": "architecture.eos_token_ids", "op": "any", "gate": {"file": "engine/include/banz/core/serve/model_facts.hpp", "anchor": "std::vector<int32_t> end_tokens"}, "why": "the part takes it as an argument", "fix": "build"}
+    ]},
+    "draft verify and accept": {"checks": [
+      {"fact": "decode_loop.speculation.native_mtp_layers", "op": "any", "gate": {"file": "engine/include/banz/core/drafts/spec_verify.hpp", "anchor": "no model constants live here"}, "why": "the part takes it as an argument", "fix": "build"}
+    ]},
+    "drafter body": {"checks": []},
+    "chat memory (KV pages, floor)": {"checks": [
+      {"fact": "kv_cache.dtype", "op": "regex", "value": "int4_symmetric_group\\d+|fp8.*|bf16", "gate": {"file": "engine/include/banz/core/kv_token_bytes.hpp", "anchor": "kInt4 = \"int4_symmetric_group\""}, "why": "the byte count does not know this format", "fix": "set"},
+      {"fact": "kv_cache.scale_dtype", "op": "in", "value": ["fp32", "bf16"], "gate": {"file": "engine/include/banz/core/kv_token_bytes.hpp", "anchor": "scale_dtype == \"fp32\""}, "why": "scales of 4 or 2 bytes", "fix": "set", "if_missing": "bf16"},
+      {"fact": "kv_cache.block_tokens", "op": "any", "gate": {"file": "engine/include/banz/core/kv_pages.hpp", "anchor": "template <uint32_t PageTokens"}, "why": "the model's shape file sets it", "fix": "build"},
+      {"fact": "dimensions.attention.latent_kv", "op": "absent", "gate": {"dir": "engine/include/banz/core", "word": "latent_kv"}, "why": "the core counts K and V of heads x head width; compressed keys and window rings are another size, the runner's own arena must hold them", "fix": "build", "if_missing": false, "lines": 80, "covers": ["dimensions.attention.latent_kv", "layer_schedule.kv_source_layers", "layer_schedule.compress_ratios"]}
+    ]},
+    "serving, scheduler, stops": {"checks": [
+      {"fact": "architecture.eos_token_ids", "op": "any", "gate": {"file": "engine/include/banz/core/serve/model_facts.hpp", "anchor": "std::vector<int32_t> end_tokens"}, "why": "the part takes it as an argument", "fix": "build"},
+      {"fact": "architecture.bos_token_id", "op": "any", "gate": {"file": "engine/include/banz/core/serve/model_facts.hpp", "anchor": "struct ModelFacts"}, "why": "the tokenizer puts it in front, the engine never needs it", "fix": "build", "if_missing": "none", "covers": ["architecture.bos_token_id", "architecture.pad_token_id"]}
+    ], "parsed_elsewhere": {"architecture.bos_token_id": "the tokenizer"}},
+    "picture input": {"checks": [
+      {"fact": "hf_reference.multimodal_vision", "op": "absent", "gate": {"dir": "engine/include/banz/core", "word": "encode_patches"}, "why": "the core has only the interface (serve/picture_rows.hpp PictureTower) and the rows; the tower itself is each model's own", "fix": "build", "lines": 1500}
+    ]},
+    "prompt pass (pieces, ladder, read and write order)": {"checks": [
+      {"fact": "architecture.max_position_embeddings", "op": "any", "gate": {"file": "engine/src/layer_graph.cpp", "anchor": "arch->get(\"max_position_embeddings\")"}, "why": "the part takes it as an argument", "fix": "build"}
+    ]},
+    "prompt attention (matrix flash)": {"checks": [
+      {"fact": "kv.row_width", "op": "in", "value": [256, 512], "gate": {"file": "engine/include/banz/core/attention/prefill_flash_dispatch.hpp", "anchor": "cfg.d_head != 256u && cfg.d_head != 512u"}, "why": "a key row must be 256 or 512 numbers wide (head width, or the latent width of compressed keys)", "fix": "build", "covers": ["dimensions.attention.head_dim"], "lines": 300},
+      {"fact": "card.queries_a_kv_head", "op": "min", "value": 1, "gate": {"file": "engine/include/banz/core/attention/mme_attn_dispatch.hpp", "anchor": "(cfg.h_q % cfg.h_kv) != 0u"}, "why": "query heads a card must be a whole multiple of the KV heads a card", "fix": "build", "covers": ["dimensions.attention.num_attention_heads"]},
+      {"fact": "dimensions.attention.sliding_window_size", "op": "any", "gate": {"file": "engine/include/banz/core/attention/prefill_flash_dispatch.hpp", "anchor": "uint32_t window_size   = 0u"}, "why": "the part takes it as an argument", "fix": "build", "if_missing": 0},
+      {"fact": "kv.group", "op": "in", "value": [256], "gate": {"file": "engine/include/banz/core/attention/prefill_flash_dispatch.hpp", "anchor": "kInt4LinPaged  = 4, // UINT8"}, "why": "the prompt kernel reads one scale per 256 values (kv_cache.dtype, int4_symmetric_group256)", "fix": "set", "when": {"path": "dimensions.attention.kind", "match": "^(SparseGQA|GQA|MHA|Causal|Sliding)$"}, "covers": ["kv_cache.dtype"]},
+      {"fact": "kv_cache.scale_dtype", "op": "in", "value": ["fp32"], "gate": {"file": "engine/include/banz/core/attention/prefill_flash_dispatch.hpp", "anchor": "kInt4LinPaged  = 4, // UINT8"}, "why": "the prompt kernel reads FP32 scales (kv_cache.scale_dtype)", "fix": "set", "when": {"path": "dimensions.attention.kind", "match": "^(SparseGQA|GQA|MHA|Causal|Sliding)$"}, "if_missing": "bf16"}
+    ]},
+    "prefix reuse": {"checks": [
+      {"fact": "dimensions.recurrent.enabled", "op": "absent", "gate": {"dir": "engine/include/banz/core/serve", "word": "RecurrentStateOps"}, "why": "the store holds KV pages; a recurrent state needs the model's own PrefixStoreOps (serve/prefix_store.hpp)", "fix": "build", "if_missing": false, "lines": 200}
+    ]},
+    "last row and first token": {"checks": []},
+    "model backend (the runner that wires the layers)": {"checks": [
+      {"fact": "family", "op": "listed", "value": "r\\.add\\(\\{\"([^\"]+)\"", "gate": {"file": "tools/banz_engine_main.cpp", "anchor": "register_backends"}, "why": "no backend serves this family: the wiring of the layers is a runner of about 3,000 lines (E, OUTSIDE_CORE.md). When the model has the very shape of a served one, give that family with --set family=NAME", "fix": "build"},
+      {"fact": "card.count", "op": "in", "value": [1], "gate": {"file": "tools/banz_engine_main.cpp", "anchor": "libbanz_backend_qwen4.so\", \"\", {1u}"}, "why": "this backend runs on one card only", "fix": "build", "covers": [], "when": {"path": "family", "match": "^hybrid_gdn_qsa"}}
+    ]}
+  }
+}

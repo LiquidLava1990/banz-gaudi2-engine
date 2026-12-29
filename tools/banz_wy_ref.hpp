@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 //
 // Clean-room host FP64 reference model for the Intel Gaudi 2 parallel chunked WY KDA
-// prefill pipeline (`tools/banz_wy_prefill.hpp` + `banz_wy_prefill_ops_hilo_bf16.c`),
+// prefill pipeline (`core/attention/wy_prefill.hpp` + `banz_wy_prefill_ops_hilo_bf16.c`),
 // with independent per-stage BF16 RHNE rounding toggles (W10-WY P0 specification in
 // `W10_WY_PARITY_RCA_AND_SPEC.md`).
 

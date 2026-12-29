@@ -26,7 +26,7 @@
 //   within a single PreparedChain segment must not alias the same physical HBM/SRAM
 //   pages (dual-mapped PMMU aliases cannot be detected from virtual addresses alone).
 //   Every candidate schedule is verified at compile time by an exact 26-engine
-//   vector-clock happens-before + Gaudi 2 shared-SOB non-spoofing + Opus S5 P1-1
+//   vector-clock happens-before + Gaudi 2 shared-SOB non-spoofing + Review S5 P1-1
 //   tail-reset verifier; any unverified schedule fails closed to the baseline schedule.
 //
 // Opt-in `enable_epoch_snapshot` (default false -> 100% backward compatible):
@@ -331,12 +331,6 @@ struct ExpectedMonArm {
 
 inline constexpr bool is_single_bit(uint32_t m) noexcept {
     return m != 0u && (m & (m - 1u)) == 0u;
-}
-
-inline constexpr uint32_t first_set_bit(uint32_t m) noexcept {
-    uint32_t idx = 0u;
-    while (idx < 32u && ((m & (1u << idx)) == 0u)) ++idx;
-    return idx;
 }
 
 inline uint32_t choose_binning_aware_tpc_start(uint32_t eff_n_tpc,
@@ -1281,7 +1275,7 @@ inline uint32_t apply_mme_epoch_patches(ge::DirectScalCard& card,
 } // namespace detail
 
 // Exact 26-engine vector-clock happens-before + Gaudi 2 shared-SOB non-spoofing +
-// Opus S5 P1-1 tail-reset verifier.
+// Review S5 P1-1 tail-reset verifier.
 // Soundness theorem: because every `MON_ARM(slot, S)` targets `Before(slot, S)` consisting
 // strictly of ops with index < waiter, program order is a strict topological order (deadlock-free).
 // By strong induction on the chronologically earliest premature `MON_ARM` firing in any
@@ -1550,7 +1544,7 @@ inline VerifyResult verify_chain_schedule(const std::vector<ge::ChainOpSpec>& op
         }
     }
 
-    // Opus S5 P1-1 tail SOB reset safety: every engine executing ANY MON_ARM must happen-before reset.
+    // Review S5 P1-1 tail SOB reset safety: every engine executing ANY MON_ARM must happen-before reset.
     const bool any_sob_used =
         std::any_of(res.final_sob.begin(), res.final_sob.end(), [](uint16_t v) { return v > 0u; });
     if (in_chain_sob_reset && any_sob_used) {
@@ -2770,6 +2764,11 @@ public:
     void clear() noexcept { reg_.clear(); }
     size_t size() const noexcept { return reg_.size(); }
     bool is_registered(const ge::PreparedLaunch* k) const noexcept { return k && reg_.count(k) != 0u; }
+    // The registered chain op of one prepared launch, or nullptr.
+    const RegisteredOp* find(const ge::PreparedLaunch* k) const noexcept {
+        const auto it = (k != nullptr) ? reg_.find(k) : reg_.end();
+        return (it != reg_.end()) ? &it->second : nullptr;
+    }
 
     void register_tpc(const ge::PreparedLaunch* key, const ge::TpcLaunchParams& p,
                       uint32_t n_tpc = 24u,
@@ -4055,7 +4054,7 @@ private:
         }
         auto can_drop_signal = [&](size_t q) -> bool {
             const auto& op = dep.ops[q];
-            if (op.wait_before != ge::ChainBarrierMode::kNone) return false; // Opus S5 P1-1 requires signal
+            if (op.wait_before != ge::ChainBarrierMode::kNone) return false; // Review S5 P1-1 requires signal
             const bool is_mme = (op.engine_group == ge::kScalGroupMme);
             if ((is_mme && q == last_mme_op) || (!is_mme && q == last_tpc_op)) return false;
             const uint32_t need_mask = op_masks[q];
@@ -4073,7 +4072,7 @@ private:
             }
             return (need_mask & ~covered) == 0u;
         };
-        // Iterate backwards (Opus 5.5 P2-7) so `can_drop_signal(q)` sees final `signal_after`
+        // Iterate backwards (Review 5.5 P2-7) so `can_drop_signal(q)` sees final `signal_after`
         // state of all later ops `j > q` in one pass (avoids wasted repair iterations).
         for (size_t q = N; q-- > 0u; ) {
             if (can_drop_signal(q)) {
@@ -4226,7 +4225,7 @@ public:
             }
 
             // Ensure `chain_sync_` is initialized BEFORE planning segment 0 so `chain_num_tpc()` /
-            // `chain_num_mme()` return the exact SCAL `numEngines` used by `prepare_chain` (Opus 5.5 P1-1).
+            // `chain_num_mme()` return the exact SCAL `numEngines` used by `prepare_chain` (Review 5.5 P1-1).
             if (!card.init_chain_sync(err_msg)) { free_bundle(card, out_bundle); return false; }
             const uint32_t eff_n_tpc = card.chain_num_tpc();
             const uint32_t eff_n_mme = card.chain_num_mme();

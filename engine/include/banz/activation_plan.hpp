@@ -17,6 +17,7 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 namespace banz::act {
@@ -111,12 +112,23 @@ struct PlanInput {
     uint32_t                seqs     = 1u;      // OpBindInput::seqs
     uint32_t                hidden   = 0u;      // OpBindInput::hidden (mHC, engram, combine widths)
     bool                    require_complete = false;  // refuse unrouted records and gaps (a live step's plan)
+    bool                    hold_inplace_sends = true;  // in place all-reduce bytes held to the next all-reduce
+    // {record, until}, plan positions: what the record reads stays until `until` has run (a launch that stands for both).
+    std::vector<std::pair<uint32_t, uint32_t>> holds{};
 };
 
 // Builds the plan; false with the op, kernel and parameter named on: a route to a missing parameter, an input with no
 // earlier writer that is not StepIn, External or Gap, a read past its buffer, a binder refusal, or (require_complete)
 // an unrouted record or a gap.
 bool build_activation_plan(const PlanInput& in, ActivationPlan& out, std::string* err);
+
+// The transport's fact for one all-reduce of at least `payload_elems` elements: true when it may return before its
+// sends have read its in place bytes (OpDispatchRecord::returns_before_sent).
+using ReturnsBeforeSent = std::function<bool(const OpDispatchRecord& rec, uint64_t payload_elems)>;
+
+// Sets returns_before_sent on every all-reduce of `trace` from `fn`, the payload taken as its rows x `hidden` (never
+// more than the buffer it sends); an empty `fn` leaves every record as it is.
+void mark_returns_before_sent(StepExecTrace& trace, uint32_t hidden, const ReturnsBeforeSent& fn);
 
 // The binders' TensorProvider over a placed plan at `arena_va`: buffers by VA or view, weights from `weight_va`,
 // External params from `external`. Refuses unrouted records. The plan and callbacks must outlive the provider.

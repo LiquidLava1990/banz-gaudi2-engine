@@ -1,0 +1,12 @@
+{
+  "name": "tpc_fusion_codegen",
+  "kind": "tpc_chain",
+  "says": "Declarative TPC kernel fusion depth, core count, VLM tile cap, and tpc-clang optimization sweep.",
+  "choices": {
+    "fuse_depth": [1, 2, 3, 4],
+    "tpc_boxes": [12, 16, 20, 24],
+    "vlm_cache_elems": [2048, 4096, 8192],
+    "opt_level": ["O2", "O3"],
+    "unroll": [1, 2, 4]
+  }
+}

@@ -2,6 +2,7 @@
   "schema_version": 1,
   "model_id": "deepseek-v4.1-flash-1214",
   "family": "mla_dsa_mhc_engram_fp4_moe",
+  "thinking_efforts": ["none", "low", "high", "max"],
   "hf_reference": {
     "model_type": "deepseek_v41_text",
     "architectures": [
@@ -443,7 +444,8 @@
         "tp4_c8": 7,
         "tp8_c16": 7
       },
-      "draft_vocab_size": 129280
+      "draft_vocab_size": 129280,
+      "draft_walk_width": 64
     }
   },
   "levers": {

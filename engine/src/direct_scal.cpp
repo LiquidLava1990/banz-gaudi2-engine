@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "banz/direct_scal.hpp"
+#include "banz/core/cards_first.hpp"
+#include "banz/core/steer/steer_chats.hpp"
 #include "banz/fast_ar_shm.hpp"
+#include "banz/tpc_code_upload.hpp"
 
 #include <algorithm>
 #include <cerrno>
@@ -19,6 +22,49 @@
 #endif
 
 namespace ge {
+
+namespace edma_sram {
+
+bool issue_live_pair(DirectScalCard& card, LiveRun& run, size_t i, std::string* err) {
+    const auto fail = [&](const char* why) {
+        if (err) *err = why;
+        return false;
+    };
+    if (!edma_async_sram_from_env() || !run.ready || i != run.next || i >= run.mme.size() ||
+        run.copies.size() != run.mme.size() || card.kernel_epoch() != run.epoch ||
+        !card.is_open() || card.poisoned() || card.compute_busy())
+        return fail("EDMA pair: stale plan or busy card");
+
+    // Step zero reads B0 directly. Each later MME consumes the preceding
+    // copy. Joining both engines before returning also frees the old slot.
+    const uint8_t groups[] = {kScalGroupMme, kScalGroupTpc, kScalGroupEdma, kScalGroupRtr};
+    CommandStreamBuilder ccb;
+    ccb.set_command_alignment(card.compute_cmd_align());
+    ccb.emit_alloc_barrier_v2(static_cast<uint8_t>(card.compute_cg_index()),
+                              card.compute_barrier_target_all(), groups, 4, true, true, 1);
+    card.reset_recipe_base_trackers();
+    if (!card.enqueue_prepared(ccb, run.mme[i], err) ||
+        (i + 1 < run.copies.size() && !card.enqueue_prepared(ccb, run.copies[i + 1], err))) {
+        card.reset_recipe_base_trackers();
+        return false;
+    }
+    ccb.emit_dispatch_barrier(groups, 4);
+    ccb.pad_to_256();
+    if (ccb.has_error()) {
+        card.reset_recipe_base_trackers();
+        return fail("EDMA pair: CCB overflow");
+    }
+    uint64_t target = 0;
+    if (!card.submit_compute_ccb(ccb.bytes(), &target, nullptr, err) ||
+        !card.wait_compute_cg(target, 5000.0, err)) {
+        card.mark_poisoned();
+        return false;
+    }
+    ++run.next;
+    return true;
+}
+
+} // namespace edma_sram
 
 namespace {
 
@@ -64,10 +110,6 @@ bool validate_manifest_json_file(const std::filesystem::path& manifest_path, std
         return false;
     }
     return true;
-}
-
-inline uint64_t align_up_u64(uint64_t v, uint64_t a) noexcept {
-    return (a <= 1ull) ? v : ((v + a - 1ull) & ~(a - 1ull));
 }
 
 } // namespace
@@ -126,6 +168,15 @@ bool resolve_module_id_for_rank(uint32_t rank, uint32_t& out_module_id, std::str
     return true;
 }
 
+bool open_rank_cards_first(uint32_t world, std::string& err) {
+    if (!banz::core::cards_first_on()) return true;
+    std::vector<uint32_t> modules(world);
+    for (uint32_t r = 0u; r < world; ++r) {
+        if (!resolve_module_id_for_rank(r, modules[r], err)) return false;
+    }
+    return DirectScalCard::open_first(modules, &err);
+}
+
 namespace {
 
 std::string locate_tpc_elf_dir(const std::filesystem::path& bnzw_dir,
@@ -160,6 +211,24 @@ std::string locate_tpc_elf_dir(const std::filesystem::path& bnzw_dir,
 
 } // namespace
 
+namespace {
+
+// The registry's canonical kernels, then its image-only slots (kImageOnlyTpcKernels: the MTP and lean decode sinks),
+// in upload order: every loaded slot with a text (copies, since register_image rewrites the slots).
+std::vector<TpcKernelImage> registry_upload_list(const TpcKernelRegistry& reg) {
+    std::vector<TpcKernelImage> images;
+    const auto enqueue_slot = [&](const char* kname) {
+        const TpcKernelSlot* slot = reg.find(kname);
+        if (slot == nullptr || !slot->loaded || slot->image.text_bytes.empty()) return;
+        images.push_back(slot->image);
+    };
+    for (const char* kname : kCanonicalTpcKernels) enqueue_slot(kname);
+    for (const char* kname : kImageOnlyTpcKernels) enqueue_slot(kname);
+    return images;
+}
+
+}  // namespace
+
 bool upload_tpc_registry_to_hbm(DirectScalCard& card,
                                 TpcKernelRegistry& reg,
                                 HbmAlloc& out_arena,
@@ -173,64 +242,28 @@ bool upload_tpc_registry_to_hbm(DirectScalCard& card,
         if (err_msg) *err_msg = "DirectScalCard scratch staging buffer is unavailable";
         return false;
     }
-
-    struct PendingKernel {
-        TpcKernelImage image;
-        uint64_t       rel_off = 0ull;
-    };
-    std::vector<PendingKernel> pending;
-    uint64_t total_bytes = 0ull;
-    const auto enqueue_slot = [&](const char* kname) {
-        const TpcKernelSlot* slot = reg.find(kname);
-        if (slot != nullptr && slot->loaded && !slot->image.text_bytes.empty()) {
-            PendingKernel pk{};
-            pk.image   = slot->image;
-            pk.rel_off = total_bytes;
-            total_bytes = align_up_u64(total_bytes + pk.image.text_bytes.size(), 256ull);
-            pending.push_back(std::move(pk));
-        }
-    };
-    for (const char* kname : kCanonicalTpcKernels) {
-        enqueue_slot(kname);
-    }
-    enqueue_slot(kAttnDecodeSinkBf16MtpKernel);
-    if (pending.empty() || total_bytes == 0ull) {
-        return true;
-    }
-
-    HbmAlloc arena = card.alloc_hbm(total_bytes, err_msg);
-    if (!arena.valid()) {
+    const std::vector<TpcKernelImage> images = registry_upload_list(reg);
+    if (images.empty()) return true;
+    std::vector<std::string> names;  // the names BANZ_TPC_CODE_LOAD_SKIP / _ONLY match
+    std::vector<TpcCodeText> texts;
+    for (const TpcKernelImage& image : images) names.push_back(tpc_code_kernel_name(image.name));
+    for (size_t i = 0; i < images.size(); ++i) texts.push_back(TpcCodeText{names[i], images[i].text_bytes});
+    DirectScalCodeCard code_card(card);
+    TpcCodeArena       arena;
+    if (!upload_tpc_code_arena(code_card, TpcCodeUploadRequest{"registry", texts}, tpc_code_upload_setting_from_env(),
+                               arena, err_msg)) {
         return false;
     }
-
-    const uint64_t max_chunk = card.scratch_bytes();
-    for (const auto& pk : pending) {
-        const uint8_t* src = pk.image.text_bytes.data();
-        const uint64_t len = pk.image.text_bytes.size();
-        uint64_t off = 0ull;
-        while (off < len) {
-            const uint64_t chunk = std::min<uint64_t>(max_chunk, len - off);
-            std::memcpy(card.scratch_host_ptr(), src + off, static_cast<size_t>(chunk));
-            __atomic_thread_fence(__ATOMIC_RELEASE);
-            if (!card.memcpy_h2d(arena.dev_va + pk.rel_off + off,
-                                 card.scratch_dev_va(),
-                                 chunk,
-                                 nullptr,
-                                 err_msg)) {
-                card.free_hbm(arena);
-                return false;
-            }
-            off += chunk;
-        }
-        if (!reg.register_image(pk.image, arena.dev_va + pk.rel_off, err_msg, nullptr)) {
-            card.free_hbm(arena);
+    for (size_t i = 0; i < images.size(); ++i) {
+        if (!reg.register_image(images[i], arena.text_va[i], err_msg, nullptr)) {
+            card.free_hbm(arena.alloc);
             return false;
         }
     }
 
     // Bump `kernel_epoch` & force TPC I-cache invalidation across all 24 TPCs after upload.
     card.invalidate_tpc_icache();
-    out_arena = arena;
+    out_arena = arena.alloc;
     return true;
 }
 
@@ -348,7 +381,7 @@ GeStatus DirectScalRuntime::init() {
         return fail(GE_ERR_NO_DEVICE, "init: " + oerr);
     }
 
-    // Opus A P0-2: query live SRAM base AND usable size from the opened DirectScalCard.
+    // Review A P0-2: query live SRAM base AND usable size from the opened DirectScalCard.
     const std::optional<SramWindow> win = query_sram_window(*card);
     if (!win.has_value() || !win->valid() || win->bytes <= kSramReservedBottom) {
         card->close();
@@ -357,7 +390,7 @@ GeStatus DirectScalRuntime::init() {
                         std::to_string(module_id));
     }
 
-    // Opus A P0-4: wire cross-rank AbortCoordinator + background `scal_bg_workV2` poller (5 ms).
+    // Review A P0-4: wire cross-rank AbortCoordinator + background `scal_bg_workV2` poller (5 ms).
     auto ac = std::make_unique<AbortCoordinator>();
     const char* shm_env = std::getenv("BANZ_ABORT_SHM_NAME");
     if (cfg_.world_size > 1u && non_empty_cstr(shm_env)) {
@@ -406,6 +439,11 @@ GeStatus DirectScalRuntime::load_model(const char* bnzw_dir,
                                        const char* mme_cache_path,
                                        const char* spec_json_path) {
     clear_error();
+    std::string steer_err;
+    if (!::banz::core::steer::start_unsteered(::banz::core::steer::settings_path_from_env(), "the library runtime",
+                                               steer_err)) {
+        return fail(GE_ERR_INVALID_ARG, "load_model: " + steer_err);
+    }
     const bool has_bnzw = non_empty_cstr(bnzw_dir);
     const bool has_mme  = non_empty_cstr(mme_cache_path);
     const bool has_spec = non_empty_cstr(spec_json_path);

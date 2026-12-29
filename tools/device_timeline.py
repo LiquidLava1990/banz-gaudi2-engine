@@ -1,7 +1,9 @@
 """Convert two snapshots per card to a calibrated active-chain timeline.
 
 The engine writes one pair of 32-bit timestamps per operation on its first
-participating queue. Only slots rewritten between samples are considered.
+participating queue, and a mask of every queue the operation runs on (rows
+without it cover their stamped queue alone). Only slots rewritten between
+samples are considered.
 """
 import argparse
 import collections
@@ -19,12 +21,15 @@ def snapshot(path):
     ops = {}
     host = set()
     with path.open(newline="") as f:
-        for end, module, seg, index, name, lane, start, stop in csv.reader(f):
+        for row in csv.reader(f):
+            if len(row) not in (8, 9):
+                raise ValueError(f"{path}: expected 8 or 9 fields, got {len(row)}")
+            end, module, seg, index, name, lane, start, stop, *mask = row
             host.add(int(end))
             key = int(module), int(seg), int(index)
             if key in ops:
                 raise ValueError(f"duplicate {key}")
-            ops[key] = (name, int(lane), int(start), int(stop))
+            ops[key] = (name, int(lane), int(start), int(stop), int(mask[0], 16) if mask else 1 << int(lane))
     if len(host) != 1:
         raise ValueError(f"invalid host anchor {path}")
     return host.pop(), ops
@@ -40,8 +45,8 @@ def pair(first, symbols):
     rows = []
     origin = new[changed[0]][2]
     for key in changed:
-        name, lane, start, stop = new[key]
-        if (name, lane) != old[key][:2] or (start == stop == 0):
+        name, lane, start, stop, mask = new[key]
+        if (name, lane, mask) != (old[key][0], old[key][1], old[key][4]) or (start == stop == 0):
             raise ValueError(f"invalid sample {key}")
         delta = (stop-old[key][3]) & MASK
         if not delta:
@@ -53,7 +58,7 @@ def pair(first, symbols):
             raise ValueError(f"invalid interval {key}")
         engine = name[:3]
         label = symbols[key[0], name] if engine == "TPC" else name
-        rows.append([key[1], key[2], engine, lane, label, offset, duration, start, stop])
+        rows.append([key[1], key[2], engine, lane, label, offset, duration, start, stop, mask])
     lo = min(r[5] for r in rows)
     for r in rows:
         r[5] -= lo
@@ -250,7 +255,7 @@ canvas{width:100%;display:block;cursor:crosshair;margin:16px 0}#info{color:#ff98
 table{font:14px monospace;width:100%;text-align:right;border-collapse:collapse}td,th{padding:5px;border-bottom:1px solid #30415b}
 td:first-child,th:first-child{text-align:left}tr:hover{background:#384968}b{color:white}
 </style><h1>Gaudi 2 / Device operations</h1>
-<p>One participating queue per operation. Pink = TPC. Blue = MME. Markers add barriers. Queues overlap, so their durations cannot be added to predict savings. GLM uses synthetic decode. Each card has its own clock origin.</p>
+<p>Each operation is drawn on every queue it runs on (its queue mask); its timestamps come from the first of them. Pink = TPC. Blue = MME. Markers add barriers. Queues overlap, so their durations cannot be added to predict savings. GLM uses synthetic decode. Each card has its own clock origin.</p>
 <select id="pick"></select><input id="query" placeholder="Kernel name or shape"><button id="reset">Full step</button><button id="save">Export all CSV</button>
 <p id="stats"></p><p id="coverage"></p>
 <details id="hbm"><summary>Physical HBM controller events | 12 controllers</summary>
@@ -273,6 +278,7 @@ Candidate source from the selected checkout. Timing proves the operation ran. In
 <script>
 const data=DATA_HERE, el=id=>document.getElementById(id),pick=el('pick'),plot=el('chart'),ctx=plot.getContext('2d');
 const sources=SOURCE_HERE;
+const lanesOf=e=>{let o=[];for(let i=0,m=e[9]>>>0;m;i++,m>>>=1)if(m&1)o.push(e[2]+i);return o.length?o:[e[2]+e[3]]};
 function highlight(key){
  const s=sources[key];el('src').hidden=!key||!Object.keys(sources).length;
  el('where').textContent=key+' | '+(s?s[0]+':'+s[1]:'No source mapping');
@@ -306,20 +312,21 @@ function draw(){
  el('coverage').textContent='Full trace (ms) | TPC only '+c.tpc+' | MME only '+c.mme+
   ' | Both '+c.both+' | Unmarked within segments '+c.inside+' | Between segments '+c.between+
   ' | Unmarked time can include collectives and work on other queues.';
- let w=plot.width=plot.clientWidth,q=el('query').value.toLowerCase(),name=e=>e[2]+e[3];
- let lanes=[...new Set(d.rows.map(name))].sort((a,b)=>a.localeCompare(b,'en',{numeric:true}));
+ let w=plot.width=plot.clientWidth,q=el('query').value.toLowerCase(),shown=[];
+ let lanes=[...new Set(d.rows.flatMap(lanesOf))].sort((a,b)=>a.localeCompare(b,'en',{numeric:true}));
  plot.height=30+lanes.length*21;ctx.font='12px monospace';let x=t=>70+(t-left)*(w-75)/(right-left);hits=[];
  ctx.fillStyle='#c1cce2';lanes.forEach((n,i)=>ctx.fillText(n,0,37+i*21));
  for(let i=0;i<5;i++){let t=left+(right-left)*i/5;ctx.fillText((t*d.scale/1e6).toFixed(4)+' ms',x(t),13)}
  for(let e of d.rows){
  let t=e[5],u=t+e[6];if(t>=right||u<=left||!e[4].toLowerCase().includes(q))continue;
- let y=24+21*lanes.indexOf(name(e)),a=Math.max(70,x(t)),b=Math.max(a+1,Math.min(w,x(u)));
+ let a=Math.max(70,x(t)),b=Math.max(a+1,Math.min(w,x(u)));shown.push(e);
+ for(let n of lanesOf(e)){let y=24+21*lanes.indexOf(n);
  ctx.fillStyle=e[2]=='TPC'?'#ee519b':'#7cb5ff';ctx.fillRect(a,y,b-a,17);hits.push([a,b,y,e]);
- if(b-a>8*e[4].length+6){ctx.fillStyle='#071225';ctx.fillText(e[4],a+3,y+13)}
+ if(b-a>8*e[4].length+6){ctx.fillStyle='#071225';ctx.fillText(e[4],a+3,y+13)}}
  }
- el('stats').textContent=hits.length+' of '+d.rows.length+' operations | '+((right-left)*d.scale/1e6).toFixed(4)+' ms window | '+d.scale.toFixed(4)+' ns/tick estimated | duration GCD '+d.gcd+' ticks';
+ el('stats').textContent=shown.length+' of '+d.rows.length+' operations | '+((right-left)*d.scale/1e6).toFixed(4)+' ms window | '+d.scale.toFixed(4)+' ns/tick estimated | duration GCD '+d.gcd+' ticks';
  const groups=new Map();
- for(let [,,,e] of hits){
+ for(let e of shown){
   if(!groups.has(e[4]))groups.set(e[4],{dur:[],total:0,last:left});
   let g=groups.get(e[4]),end=Math.min(e[5]+e[6],right);
   g.dur.push(e[6]);g.total+=Math.max(0,end-Math.max(g.last,e[5]));g.last=Math.max(g.last,end)
@@ -332,16 +339,16 @@ function draw(){
   tr.onclick=()=>{el('query').value=kernel;highlight(kernel);draw()}
  }
  el('list').replaceChildren();
- for(let e of hits.map(h=>h[3]).sort((a,b)=>b[6]-a[6]).slice(0,100)){
- let tr=el('list').insertRow();for(let v of [e[4],name(e),e[0],e[1],(e[5]*d.scale/1000).toFixed(2),e[6],Math.round(e[6]*d.scale)])tr.insertCell().textContent=v;tr.onclick=()=>zoom(e)
+ for(let e of shown.slice().sort((a,b)=>b[6]-a[6]).slice(0,100)){
+ let tr=el('list').insertRow();for(let v of [e[4],lanesOf(e).join('+'),e[0],e[1],(e[5]*d.scale/1000).toFixed(2),e[6],Math.round(e[6]*d.scale)])tr.insertCell().textContent=v;tr.onclick=()=>zoom(e)
  }
 }
 function hit(ev){return hits.findLast(([a,b,y])=>a<=ev.offsetX&&b>=ev.offsetX&&y<=ev.offsetY&&y+17>=ev.offsetY)?.[3]}
 function zoom(e){if(e&&e[6]){highlight(e[4]);left=Math.max(0,e[5]-e[6]);right=Math.min(d.span,e[5]+2*e[6]);draw()}}
-plot.onmousemove=ev=>{let e=hit(ev);el('info').textContent=e?e[4]+' | '+e[2]+e[3]+' | '+e[7]+' to '+e[8]+' ticks | ~'+Math.round(e[6]*d.scale)+' ns':''};
+plot.onmousemove=ev=>{let e=hit(ev);el('info').textContent=e?e[4]+' | '+lanesOf(e).join('+')+' | '+e[7]+' to '+e[8]+' ticks | ~'+Math.round(e[6]*d.scale)+' ns':''};
 plot.onclick=ev=>zoom(hit(ev));pick.onchange=el('reset').onclick=reset;
 el('query').oninput=()=>{highlight(sources[el('query').value]?el('query').value:'');draw()};window.onresize=draw;
-el('save').onclick=()=>{let a=document.createElement('a');a.href=URL.createObjectURL(new Blob([['segment,index,engine,lane,name,offset_ticks,duration_ticks,raw_start,raw_end,estimated_ns',...d.rows.map(e=>[...e,Math.round(e[6]*d.scale)].join(','))].join('\\n')]));a.download=pick.value+'.csv';a.click();setTimeout(()=>URL.revokeObjectURL(a.href),1000)};reset()
+el('save').onclick=()=>{let a=document.createElement('a');a.href=URL.createObjectURL(new Blob([['segment,index,engine,lane,name,offset_ticks,duration_ticks,raw_start,raw_end,mask,estimated_ns',...d.rows.map(e=>[...e.slice(0,9),'0x'+(e[9]>>>0).toString(16),Math.round(e[6]*d.scale)].join(','))].join('\\n')]));a.download=pick.value+'.csv';a.click();setTimeout(()=>URL.revokeObjectURL(a.href),1000)};reset()
 </script>"""
 if __name__ == "__main__":
     main()

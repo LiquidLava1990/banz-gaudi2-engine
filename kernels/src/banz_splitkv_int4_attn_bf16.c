@@ -213,6 +213,10 @@ static volatile __local__ int g_cfg[CFG_COUNT];
 #define SKV_CFG_MODE    1
 #define SKV_CFG_SC_KIND 0
 #define SKV_CFG_SWZ     SKV_FLAG_SWIZZLED
+#elif defined(SKV_DENSE8)
+#define SKV_CFG_MODE    0
+#define SKV_CFG_SC_KIND 0
+#define SKV_CFG_SWZ     SKV_FLAG_SWIZZLED
 #else
 #define SKV_CFG_MODE    g_cfg[CFG_MODE]
 #define SKV_CFG_SC_KIND g_cfg[CFG_SC_KIND]
@@ -1105,6 +1109,10 @@ void main(tensor q,
   if (mode != 1 || (flags & SKV_FLAG_SWIZZLED) == 0 || SKV_DIM(q, 0) != 512 || (group_size != 256 && SKV_DIM(k_scales, 0) != 2)) {
     goto bad_cfg;
   }
+#elif defined(SKV_DENSE8)
+  if (mode != 0 || (flags & SKV_FLAG_SWIZZLED) == 0 || SKV_DIM(q, 0) != 256 || (group_size != 256 && SKV_DIM(k_scales, 0) != 1)) {
+    goto bad_cfg;
+  }
 #else
   if (mode != 0 && mode != 1) {
     goto bad_cfg;
@@ -1328,6 +1336,27 @@ void main(tensor q,
             if (cur_pos >= g_cfg[CFG_WORK_END]) {
               continue;
             }
+          }
+          const int ran_sparse_q4 = 0;
+#elif defined(SKV_DENSE8)
+          // The whole run of 8 key groups of this split at once; its sums start from zero, so only from the split's start,
+          // which lies on the 8 grid (the split rule above), as every block does.
+          if (cur_pos == g_cfg[CFG_WORK_ST] && (cur_pos & 7) == 0 && g_cfg[CFG_WORK_END] - cur_pos >= 8 &&
+              g_cfg[CFG_N_GRP] == 4 && g_cfg[CFG_EFF_KS] == 0 && g_cfg[CFG_POW2_BLK] != 0 && g_cfg[CFG_BLK_TOKS] >= 8) {
+            const int run_end = g_cfg[CFG_WORK_END] - ((g_cfg[CFG_WORK_END] - cur_pos) & 7);
+#if defined(SKV_DENSE8_FAULT)
+            const int read_end = run_end - 8;
+#else
+            const int read_end = run_end;
+#endif
+            const float128 ml_run = skv_fast_m0_d256_4h_swz_g256(
+                k_packed, k_scales, v_packed, v_scales, block_table, g_cfg[CFG_B_CUR], g_cfg[CFG_KV_H0], cur_pos, read_end,
+                g_cfg[CFG_BLK_TOKS], g_cfg[CFG_NUM_BLKS], g_cfg[CFG_MAX_BLKS], g_cfg[CFG_BLK_SH],
+                g_cfg[CFG_FLAGS] & SKV_FLAG_L0_CACHE, g_scale_s, lid, m4, m2, m1, m_st, l_st);
+            m_st = ml_run.v1;
+            l_st = ml_run.v2;
+            cur_pos = run_end;
+            continue;
           }
           const int ran_sparse_q4 = 0;
 #else

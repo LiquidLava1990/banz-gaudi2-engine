@@ -66,6 +66,37 @@ pub(crate) fn object_arguments(value: &Value) -> Result<Cow<'_, Map<String, Valu
     }
 }
 
+fn choices(schema: &Value) -> impl Iterator<Item = &Value> {
+    ["anyOf", "oneOf"].iter().flat_map(|key| list(&schema[key]))
+}
+
+/// Whether a tool's argument can only be text: by its type, by its named values, or in every choice.
+pub fn schema_is_text(schema: &Value) -> bool {
+    match &schema["type"] {
+        Value::String(kind) => kind == "string",
+        Value::Array(kinds) => kinds.len() == 1 && kinds[0] == "string",
+        _ => {
+            let named = list(&schema["enum"]).iter().chain(schema.get("const")).collect::<Vec<_>>();
+            let mut chosen = choices(schema).peekable();
+            (!named.is_empty() && named.iter().all(|v| v.is_string())) || (chosen.peek().is_some() && chosen.all(schema_is_text))
+        }
+    }
+}
+
+/// Whether text is among what an argument may be, beside nothing but null: such a value is never read as a number.
+pub fn schema_takes_text(schema: &Value) -> bool {
+    let null = |s: &Value| s["type"] == "null";
+    let kinds = list(&schema["type"]);
+    let by_type = kinds.iter().any(|k| k == "string") && kinds.iter().all(|k| k == "string" || k == "null");
+    let by_choice = choices(schema).any(schema_is_text) && choices(schema).all(|s| schema_is_text(s) || null(s));
+    schema_is_text(schema) || by_type || by_choice
+}
+
+/// The value of an argument that is text or null.
+pub fn text_or_null(raw: &str) -> Value {
+    if raw.trim() == "null" { Value::Null } else { Value::String(raw.to_owned()) }
+}
+
 /// Common text forms; each model decides how to handle other content blocks.
 pub(crate) fn text_content(
     value: &Value,

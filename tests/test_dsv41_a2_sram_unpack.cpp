@@ -376,6 +376,23 @@ static void test_flags_and_elfs() {
     ::unsetenv("BANZ_DSV41_FAST5_SWZ");
     ::unsetenv("BANZ_DSV41_FAST5_SWZ_EP4_ONLY");
 
+    // BANZ_DSV41_DEQ_SLUT: unset, empty or unknown keeps the live fast_swz unpack; only "1" and "2" switch.
+    ::unsetenv("BANZ_DSV41_DEQ_SLUT");
+    CHECK(banz::dsv41::deq_slut_mode() == 0, "BANZ_DSV41_DEQ_SLUT defaults OFF");
+    CHECK(std::strcmp(banz::dsv41::ep4_swz_deq_kernel(banz::dsv41::deq_slut_mode()),
+                      "banz_dsv4_mxfp4_deq_ep4_fast_swz_f8") == 0, "flag off keeps deq_ep4_fast_swz_f8");
+    for (const char* bad : {"", "0", "true", "3", "1 "}) {
+        ::setenv("BANZ_DSV41_DEQ_SLUT", bad, 1);
+        CHECK(banz::dsv41::deq_slut_mode() == 0, "BANZ_DSV41_DEQ_SLUT requires strict '1' or '2'");
+    }
+    ::setenv("BANZ_DSV41_DEQ_SLUT", "1", 1);
+    CHECK(std::strcmp(banz::dsv41::ep4_swz_deq_kernel(banz::dsv41::deq_slut_mode()),
+                      "banz_dsv4_mxfp4_deq_ep4_slut_f8") == 0, "BANZ_DSV41_DEQ_SLUT=1 picks deq_ep4_slut_f8");
+    ::setenv("BANZ_DSV41_DEQ_SLUT", "2", 1);
+    CHECK(std::strcmp(banz::dsv41::ep4_swz_deq_kernel(banz::dsv41::deq_slut_mode()),
+                      "banz_dsv4_mxfp4_deq_ep4_slut_half_f8") == 0, "BANZ_DSV41_DEQ_SLUT=2 picks deq_ep4_slut_half_f8");
+    ::unsetenv("BANZ_DSV41_DEQ_SLUT");
+
     // Verify tile_routes preserves SWZ-0x100 (mode=256.0) on MTP layers (layer 40..42) while
     // keeping backbone routed experts native linear under BANZ_DSV41_A2_SRAM_UNPACK=1.
     {
@@ -442,12 +459,13 @@ static void test_flags_and_elfs() {
 
     const char* elf_dir = std::getenv("BANZ_A2_UNPACK_ELF_DIR");
     if (elf_dir != nullptr && elf_dir[0] != '\0') {
-        const std::array<const char*, 5> elfs = {
+        const std::array<const char*, 6> elfs = {
             "banz_dsv4_mxfp4_deq_ep4_fast_f8.o",
             "banz_dsv4_mxfp4_unpack_sram_f8_fast.o",
             "banz_dsv4_mxfp4_deq_ep4_fast_swz_f8.o",
             "banz_dsv4_mxfp4_unpack_sram_f8_fast_swz.o",
-            "banz_dsv4_compact_b8_moe_f8.o",
+            "banz_dsv4_mxfp4_deq_ep4_slut_f8.o",
+            "banz_dsv4_mxfp4_deq_ep4_slut_half_f8.o",
         };
         for (const char* fn : elfs) {
             const std::string path = std::string(elf_dir) + "/" + fn;

@@ -375,43 +375,18 @@
     },
     {
       "path": "env:BANZ_DSV41_DENSE_MOE",
-      "reason": "Pre-existing DSv4.1 opt-in/tuning lever (engine/src/dsv41_driver.cpp); review for deploy/dsv41/best_config.env or forge tracking.",
+      "reason": "Pre-existing DSv4.1 opt-in/tuning lever (addons/dsv41/src/dsv41_driver.cpp); review for deploy/dsv41/best_config.env or forge tracking.",
       "expires": "2027-01-19"
     },
     {
       "path": "env:BANZ_DSV41_DUAL_MME",
-      "reason": "Pre-existing DSv4.1 opt-in/tuning lever (tools/banz_dsv41_fp8_mme.hpp); review for deploy/dsv41/best_config.env or forge tracking.",
+      "reason": "Pre-existing DSv4.1 opt-in/tuning lever (addons/dsv41/runner/banz_dsv41_fp8_mme.hpp); review for deploy/dsv41/best_config.env or forge tracking.",
       "expires": "2027-01-19"
     },
     {
       "path": "env:BANZ_DSV41_DUAL_STEP",
       "reason": "Pre-existing DSv4.1 opt-in/tuning lever (engine/src/step_executor.cpp); review for deploy/dsv41/best_config.env or forge tracking.",
       "expires": "2027-01-19"
-    },
-    {
-      "path": "env:BANZ_DSV41_EPLB",
-      "reason": "DSv4.1 EPLB opt-in lever wired live in compact_moe.hpp (default OFF for A/B toggle); pending deploy/dsv41/best_config.env or forge tracking.",
-      "expires": "2027-01-02"
-    },
-    {
-      "path": "env:BANZ_DSV41_EPLB_BUDGET_MIB",
-      "reason": "DSv4.1 EPLB opt-in lever wired live in compact_moe.hpp (default 512 MiB/rank); pending deploy/dsv41/best_config.env or forge tracking.",
-      "expires": "2027-01-02"
-    },
-    {
-      "path": "env:BANZ_DSV41_EPLB_HOT_RATIO",
-      "reason": "DSv4.1 EPLB opt-in lever wired live in compact_moe.hpp (default 1.5); pending deploy/dsv41/best_config.env or forge tracking.",
-      "expires": "2027-01-02"
-    },
-    {
-      "path": "env:BANZ_DSV41_EPLB_MAX_REPLICAS_PER_LAYER",
-      "reason": "DSv4.1 EPLB opt-in lever wired live in compact_moe.hpp (default 4); pending deploy/dsv41/best_config.env or forge tracking.",
-      "expires": "2027-01-02"
-    },
-    {
-      "path": "env:BANZ_DSV41_EPLB_MIN_TOKENS",
-      "reason": "DSv4.1 EPLB opt-in lever wired live in compact_moe.hpp (default 256); pending deploy/dsv41/best_config.env or forge tracking.",
-      "expires": "2027-01-02"
     },
     {
       "path": "env:BANZ_DSV41_FADVISE_MIN_FREE_GIB",
@@ -425,17 +400,17 @@
     },
     {
       "path": "env:BANZ_DSV41_HC_MIXES_MME",
-      "reason": "Pre-existing DSv4.1 opt-in/tuning lever (tools/banz_dsv41_hc_mixes_mme.hpp); review for deploy/dsv41/best_config.env or forge tracking.",
+      "reason": "Pre-existing DSv4.1 opt-in/tuning lever (addons/dsv41/runner/banz_dsv41_hc_mixes_mme.hpp); review for deploy/dsv41/best_config.env or forge tracking.",
       "expires": "2027-01-19"
     },
     {
       "path": "env:BANZ_DSV41_HC_MIXES_MME_MIN_ROWS",
-      "reason": "Pre-existing DSv4.1 opt-in/tuning lever (tools/banz_dsv41_hc_mixes_mme.hpp); review for deploy/dsv41/best_config.env or forge tracking.",
+      "reason": "Pre-existing DSv4.1 opt-in/tuning lever (addons/dsv41/runner/banz_dsv41_hc_mixes_mme.hpp); review for deploy/dsv41/best_config.env or forge tracking.",
       "expires": "2027-01-19"
     },
     {
       "path": "env:BANZ_DSV41_K3_MOE",
-      "reason": "Pre-existing DSv4.1 opt-in/tuning lever (engine/src/dsv41_driver.cpp); review for deploy/dsv41/best_config.env or forge tracking.",
+      "reason": "Pre-existing DSv4.1 opt-in/tuning lever (addons/dsv41/src/dsv41_driver.cpp); review for deploy/dsv41/best_config.env or forge tracking.",
       "expires": "2027-01-19"
     },
     {
@@ -465,7 +440,7 @@
     },
     {
       "path": "env:BANZ_DSV41_MTP_DENSE",
-      "reason": "Pre-existing DSv4.1 opt-in/tuning lever (engine/src/dsv41_driver.cpp); review for deploy/dsv41/best_config.env or forge tracking.",
+      "reason": "Pre-existing DSv4.1 opt-in/tuning lever (addons/dsv41/src/dsv41_driver.cpp); review for deploy/dsv41/best_config.env or forge tracking.",
       "expires": "2027-01-19"
     },
     {
@@ -474,13 +449,8 @@
       "expires": "2027-01-19"
     },
     {
-      "path": "env:BANZ_DSV41_PER_STEP_BITMASK",
-      "reason": "Pre-existing DSv4.1 opt-in/tuning lever (tools/banz_dsv41_runner.cpp); review for deploy/dsv41/best_config.env or forge tracking.",
-      "expires": "2027-01-19"
-    },
-    {
       "path": "env:BANZ_DSV41_PREPARED",
-      "reason": "Pre-existing DSv4.1 opt-in/tuning lever (engine/src/dsv41_driver.cpp); review for deploy/dsv41/best_config.env or forge tracking.",
+      "reason": "Pre-existing DSv4.1 opt-in/tuning lever (addons/dsv41/src/dsv41_driver.cpp); review for deploy/dsv41/best_config.env or forge tracking.",
       "expires": "2027-01-19"
     },
     {
@@ -505,22 +475,22 @@
     },
     {
       "path": "env:BANZ_DSV41_ROCE_KSOB_ASYNC",
-      "reason": "Pre-existing DSv4.1 opt-in/tuning lever (tools/banz_dsv41_roce_ksob.hpp); review for deploy/dsv41/best_config.env or forge tracking.",
+      "reason": "Pre-existing DSv4.1 opt-in/tuning lever (engine/include/banz/core/exchange_ksob.hpp); review for deploy/dsv41/best_config.env or forge tracking.",
       "expires": "2027-01-19"
     },
     {
       "path": "env:BANZ_DSV41_ROCE_KSOB_SLOT_MIB",
-      "reason": "Pre-existing DSv4.1 opt-in/tuning lever (tools/banz_dsv41_roce_ksob.hpp); review for deploy/dsv41/best_config.env or forge tracking.",
+      "reason": "Pre-existing DSv4.1 opt-in/tuning lever (engine/include/banz/core/exchange_ksob.hpp); review for deploy/dsv41/best_config.env or forge tracking.",
       "expires": "2027-01-19"
     },
     {
       "path": "env:BANZ_DSV41_ROCE_KSOB_TX_SYNC",
-      "reason": "Pre-existing DSv4.1 opt-in/tuning lever (tools/banz_dsv41_roce_ksob.hpp); review for deploy/dsv41/best_config.env or forge tracking.",
+      "reason": "Pre-existing DSv4.1 opt-in/tuning lever (engine/include/banz/core/exchange_ksob.hpp); review for deploy/dsv41/best_config.env or forge tracking.",
       "expires": "2027-01-19"
     },
     {
       "path": "env:BANZ_DSV41_TRACE_BATCH_DIFF",
-      "reason": "Pre-existing diagnostic/trace/profiling env flag (engine/src/dsv41_driver.cpp); intentionally off in production deploy configs.",
+      "reason": "Pre-existing diagnostic/trace/profiling env flag (addons/dsv41/src/dsv41_driver.cpp); intentionally off in production deploy configs.",
       "expires": "2027-01-19"
     },
     {
@@ -820,11 +790,6 @@
     },
     {
       "path": "env:BANZ_MEGA_POST_F8",
-      "reason": "Pre-existing legacy/ablation opt-in lever (tools/banz_qwen4_runner.cpp); review for forge/deploy promotion or removal.",
-      "expires": "2027-01-19"
-    },
-    {
-      "path": "env:BANZ_MEGA_POST_FUSE_MOE_SUM",
       "reason": "Pre-existing legacy/ablation opt-in lever (tools/banz_qwen4_runner.cpp); review for forge/deploy promotion or removal.",
       "expires": "2027-01-19"
     },

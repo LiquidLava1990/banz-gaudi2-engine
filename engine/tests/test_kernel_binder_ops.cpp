@@ -10,12 +10,16 @@
 #include <cmath>
 #include <cstdlib>
 #include <cstdio>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <map>
 #include <set>
 #include <string>
 #include <vector>
+
+#include <sys/wait.h>
+#include <unistd.h>
 
 namespace gb = banz::binders;
 
@@ -605,6 +609,38 @@ void test_rope_tail_aliasing() {
     check(bind_rope(o, o, {}, p, &err), "rope_tail still takes the identical view in place: " + err);
 }
 
+// BANZ_ROPE_TAIL_SKIP_PREFIX=1: an in-place launch on the identical view carries grouped bit 2 (4), the mark
+// rope_tail_bf16_v2 reads to skip storing the unrotated head prefix back; out of place and unset keep 0 and 1.
+void check_rope_tail_skip_prefix(const char* text) {
+    const bool on = std::strcmp(text, "1") == 0;
+    setenv("BANZ_ROPE_TAIL_SKIP_PREFIX", text, 1);
+    ge::TpcLaunchParams p;
+    std::string         err;
+    const auto grouped = [&] { return p.srfs.size() == 3u ? int(p.srfs[1]) : -1; };
+    const auto o       = gb::tensor_4d(0x1000000ull, ge::kTpcDtBf16, 512u, 16u, 1u, 2048u);
+    const auto same    = gb::tensor_4d(0x9000000ull, ge::kTpcDtBf16, 512u, 16u, 1u, 2048u);
+    const auto o2      = gb::tensor_4d(0x1000000ull, ge::kTpcDtBf16, 512u, 8u, 2u, 16u);
+    const auto swapped = gb::tensor_4d(0x5000000ull, ge::kTpcDtBf16, 512u, 8u, 16u, 2u);
+    check(bind_rope(o, o, {}, p, &err) && grouped() == (on ? 4 : 0), "skip prefix: in place carries the mark 4 when on " + err);
+    check(bind_rope(o, same, {}, p, &err) && grouped() == 0, "skip prefix: out of place stays 0 " + err);
+    check(bind_rope(o2, swapped, {}, p, &err) && grouped() == 1, "skip prefix: the swapped layout stays 1 " + err);
+}
+
+// The switch is read once a process, so each setting is tried in a child made before this process bound anything.
+void test_rope_tail_skip_prefix() {
+    for (const char* text : {"1", "0", ""}) {
+        std::fflush(stdout);
+        const pid_t kid = fork();
+        if (kid == 0) {
+            check_rope_tail_skip_prefix(text);
+            std::fflush(stdout);
+            _exit(g_failures == 0 ? 0 : 1);
+        }
+        int state = -1;
+        check(kid > 0 && waitpid(kid, &state, 0) == kid && state == 0, std::string("skip prefix set to '") + text + "'");
+    }
+}
+
 void test_refusals() {
     ge::OpNormPayload np;
     np.hidden_size = 4096u;
@@ -825,6 +861,7 @@ void cover_spec(const std::string& path, std::ofstream& tsv) {
     for (const uint32_t tp : tps) {
         ge::CompileOptions opts = ge::CompileOptions::for_cpu_dry_run(tp, 0u);
         opts.batch_rows         = kRows;
+        opts.plan_only          = true;  // binder coverage of every model, whatever its rope order
         ge::LayerGraph                graph;
         ge::CompileVerificationReport rep;
         if (!ge::LayerGraph::compile(spec, opts, graph, &rep)) {
@@ -873,6 +910,7 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "use: test_kernel_binder_ops <tree root> [extra spec.json ...]\n");
         return 2;
     }
+    test_rope_tail_skip_prefix();
     test_mxfp4_and_argmax();
     test_engram_and_diffusion();
     test_view_driven_kernels();

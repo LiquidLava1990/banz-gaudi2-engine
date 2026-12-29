@@ -1,0 +1,2171 @@
+{
+  "general": [
+    {
+      "source": "root SPEED_LEVERS.md@7355618:21, confirmed in engine/src/speed_levers.cpp (BANZ_LEVERS, BANZ_LEVER_, model_spec, runtime_api)",
+      "text": "Lever values resolve lowest to highest: built-in default, model spec `levers`, env (`BANZ_LEVERS` bulk list, then `BANZ_LEVER_<NAME>`), CLI `--lever`/`--levers`, runtime API; each source is tracked per lever."
+    },
+    {
+      "source": "root SPEED_LEVERS.md@7355618:21, confirmed in engine/src/speed_levers.cpp, server/src/speed_levers.rs (rollback)",
+      "text": "A batch of lever changes applies atomically: any error rolls the whole batch back."
+    },
+    {
+      "source": "root SPEED_LEVERS.md@7355618:29, confirmed in engine/src/speed_levers.cpp",
+      "text": "Booleans accept on, true, 1, yes, enable, enabled and off, false, 0, no, disable, disabled."
+    },
+    {
+      "source": "root SPEED_LEVERS.md@7355618:38, confirmed in engine/src/speed_levers.cpp, server/src/speed_levers.rs (Experimental, HwFaultGated)",
+      "text": "Experimental levers stay off unless --allow-experimental; a hw_fault_gated lever is always refused when set on, with no bypass."
+    },
+    {
+      "source": "root SPEED_LEVERS.md@7355618:44, confirmed in engine/src/speed_levers.cpp:193, :1212",
+      "text": "enforce_4bit_kv_policy keeps the KV cache at 4.0 bits an element or less and refuses wider KV types."
+    },
+    {
+      "source": "git aad60bb; levers/judgements.json before round 15 (GW_QWEN4_DGU_WAVES_WRONG_TEXT)",
+      "text": "BANZ_MOE_DGU_WAVES (Qwen4 prompt experts in waves, values 0, 2, 3, 4) and BANZ_MOE_DGU_W0 were removed at aad60bb with the arrival of BANZ_MOE_WINDOWS: wave 2 changed the text in 3 of 3 prompts, gave two texts for one prompt and was slower (76.0 against 59.7 ms), because the jobs were sorted by size but split by the unsorted index and read experts not yet expanded. Do not bring the wave split back without that fix (web GW_QWEN4_DGU_WAVES_WRONG_TEXT)."
+    }
+  ],
+  "keys": {
+    "adaptive_curve_k": [
+      {
+        "source": "root SPEED_LEVERS.md@7355618:129",
+        "text": "Server/engine online `CurveK` estimator adapting draft width `K(B)`."
+      }
+    ],
+    "adaptive_spec_depth": [
+      {
+        "source": "root SPEED_LEVERS.md@7355618:132",
+        "text": "Auto-select draft block by batch `B` (`8->4->2->off`). OFF on GLM TP4 (`540` fixed vs `289 t/s` adaptive @ `C=16`)."
+      }
+    ],
+    "allow_experimental": [
+      {
+        "source": "root SPEED_LEVERS.md@7355618:253",
+        "text": "CLI-flag-only (`--allow-experimental`; rejected via `--lever`/runtime in Wave 9)."
+      }
+    ],
+    "ar_deq_overlap": [
+      {
+        "source": "root SPEED_LEVERS.md@7355618:254",
+        "text": "KEEP OFF (`W9-07`): exact & 1,000-step soak clean, but `+42` outer `bars` (`5,788->5,830` at `C=16 q=8`) and stacked HTTP `W78` regressed `-3.1%..-7.8%` (Sec 5)."
+      },
+      {
+        "source": "root SPEED_LEVERS.md@7355618:428",
+        "text": "Keep off (`false`): Exact & 1,000-step `B=1` + 100-step `B=16` soak clean (`0` hangs), but added `+42` outer `bars` (`5,788->5,830` at `C=16 q=8`) and stacked HTTP `W78` regressed `-3.1%..-7.8%` (`fib 135.15->127.92`, `post-11K 152.60->140.77`, `11.9K 9,356->9,860 ms`). Receipt: `W9_GLM53_NODEB_SILICON_RECEIPT.md`."
+      }
+    ],
+    "async_cached_ccb": [
+      {
+        "source": "root SPEED_LEVERS.md@7355618:58",
+        "text": "Single-doorbell cached host-ECB/CCB submission on the compute stream."
+      }
+    ],
+    "b2b_no_fence": [
+      {
+        "source": "root SPEED_LEVERS.md@7355618:61",
+        "text": "Set `ALLOC_BARRIER_V2` bit 25 (`b2b_exec_with_no_fence`) between back-to-back ECBs."
+      }
+    ],
+    "barrier_collapse": [
+      {
+        "source": "root SPEED_LEVERS.md@7355618:60",
+        "text": "Collapse serial barriers into smart `{MME/TPC}` overlap barrier groups."
+      }
+    ],
+    "batch16_qabs_oabs_mme": [
+      {
+        "source": "root SPEED_LEVERS.md@7355618:255",
+        "text": "Batched `B=16` `q_abs/o_abs` MME (`p7.bzf1`): `-330` MME descriptors/step, `+5.1%` SS fib `134.36`, `+4.0%` code `123.53`, `-388.5 ms` @ `11.9K` / `-501.4 ms` @ `23.1K` DSA, `0` diffs, `+0.08 GiB` (`5.98 GiB` free)!"
+      }
+    ],
+    "batch_mla_absorb": [
+      {
+        "source": "root SPEED_LEVERS.md@7355618:256",
+        "text": "Batch `16*T` `M=1` absorbed MLA `q_abs/o_abs` into 16 `(T,256,512)` MMEs."
+      }
+    ],
+    "batch_prefill_serve": [
+      {
+        "source": "root SPEED_LEVERS.md@7355618:257",
+        "text": "Batch concurrent prefill scheduling in `--serve-stdio`."
+      }
+    ],
+    "batched_drafter_oncard": [
+      {
+        "source": "root SPEED_LEVERS.md@7355618:131",
+        "text": "Batched multi-user drafting + on-card `mtp_verify_advance` rollback."
+      }
+    ],
+    "batched_dsa_indexer_mme": [
+      {
+        "source": "root SPEED_LEVERS.md@7355618:106",
+        "text": "Batched multi-user DSA / QSA sparse indexer projections & scoring on MME."
+      }
+    ],
+    "c5_causal_ver_suf": [
+      {
+        "source": "root SPEED_LEVERS.md@7355618:323",
+        "text": "`SharedM64` Stage-2 causal verify suffix (`0x40000`, `8x` fewer ops): `-11.9 MiB` ECB, `128K` `93.1 t/s` (`+14.1%`), `260K` `66.9 t/s` (`+10.3%`)."
+      }
+    ],
+    "c5_fast_f8_interior": [
+      {
+        "source": "root SPEED_LEVERS.md@7355618:324",
+        "text": "KEEP OFF: experimental `banz_mme_attn_tile_fast_f8.o` interior tile (Sec 5)."
+      },
+      {
+        "source": "root SPEED_LEVERS.md@7355618:411",
+        "text": "Keep off (`false`): Experimental fast-FP8 interior tile (`banz_mme_attn_tile_fast_f8.o`); no benefit over exact full FP8 (`81.55 / 60.63 t/s` warm; `95.94 t/s` W5). `mme_attn_fast_f8` is rejected in `set_kv`. Receipt: `P23_R4_QWEN4_CARD4_FINALE_RECEIPT.md` & `AUDIT_VET_P7_QWEN4.md`."
+      }
+    ],
+    "c5_shared_m64_verify": [
+      {
+        "source": "root SPEED_LEVERS.md@7355618:325",
+        "text": "4-bit 256K `SharedM64` causal verify (`10/10` resident, `0 B` shadow, `11.78x` vs std `K=0` @ `128K`)."
+      }
+    ],
+    "c5_tok_major_vec_sc": [
+      {
+        "source": "root SPEED_LEVERS.md@7355618:225",
+        "text": "32-float 2D `[256, nb]` vector scale load (`MAT_FLAG_TOK_MAJOR_H2_SC=0x80000`) for `h_kv=2` `128K/260K` Card-5 attn."
+      }
+    ],
+    "cache_drafter_batch": [
+      {
+        "source": "root SPEED_LEVERS.md@7355618:258",
+        "text": "Cache batched DFlash2 drafter `PreparedChain` plans across steps."
+      }
+    ],
+    "cache_roce_det_launch": [
+      {
+        "source": "root SPEED_LEVERS.md@7355618:259",
+        "text": "Cache deterministic RoCEv2 FP32 reduce TPC launch descriptors."
+      }
+    ],
+    "cached_ccb": [
+      {
+        "source": "root SPEED_LEVERS.md@7355618:189",
+        "text": "Static CCB byte replay mirror of `async_cached_ccb`. Receipt: P2/P3."
+      }
+    ],
+    "cascade_attn_fp8": [
+      {
+        "source": "root SPEED_LEVERS.md@7355618:366",
+        "text": "BF16 (`2.127 ms/L` @ `16K`) beats FP8 (`2.280 ms/L`) on cascade attn."
+      }
+    ],
+    "cascade_prefix_attn": [
+      {
+        "source": "root SPEED_LEVERS.md@7355618:142",
+        "text": "Two-stage shared-prefix cascade KV attention (kept `off` in Qwen4 TP1 wrapper)."
+      }
+    ],
+    "cascade_prefix_len": [
+      {
+        "source": "root SPEED_LEVERS.md@7355618:367",
+        "text": "Explicit shared prefix token count (`0` = auto/none)."
+      }
+    ],
+    "chained_step_ecb": [
+      {
+        "source": "root SPEED_LEVERS.md@7355618:67",
+        "text": "Whole-step single-doorbell chained ARC ECB image (pending N-2 ordinal gate)."
+      }
+    ],
+    "clear_thinking": [
+      {
+        "source": "root SPEED_LEVERS.md@7355618:260",
+        "text": "Refused (`0.14 ms`) if set `true`; enforces always-thinking ON."
+      }
+    ],
+    "cross_layer_mme_tpc_overlap": [
+      {
+        "source": "root SPEED_LEVERS.md@7355618:261",
+        "text": "Overlap FP8 dequant with `mHC`/`kv_b`/`sh_gu` MME (`-0.24..-0.29 ms`)."
+      }
+    ],
+    "decode_compact_elfs": [
+      {
+        "source": "root SPEED_LEVERS.md@7355618:85",
+        "text": "Load `<27 KiB` decode-only specialized ELFs (`banz_decode_slim_kda_bf16.o`) for L1 I-cache."
+      }
+    ],
+    "dense_fp8_143": [
+      {
+        "source": "root SPEED_LEVERS.md@7355618:97",
+        "text": "Run dense linear projections on MME in native `FP8_143`."
+      }
+    ],
+    "depth2_enqueue": [
+      {
+        "source": "root SPEED_LEVERS.md@7355618:326",
+        "text": "Runner mirror of `depth2_enqueue_ahead` (tight next-batch H2D enqueue)."
+      }
+    ],
+    "depth2_enqueue_ahead": [
+      {
+        "source": "root SPEED_LEVERS.md@7355618:65",
+        "text": "Double-buffered `flight_slot 0/1` Depth-2 async enqueue-ahead host pipeline."
+      }
+    ],
+    "det_roce_ar": [
+      {
+        "source": "root SPEED_LEVERS.md@7355618:262",
+        "text": "Deterministic fixed-order FP32 RNE RoCEv2 reduce (`banz_roce_reduce_bf16.o`, `0` rank diffs, `80.3%` wire roof)."
+      }
+    ],
+    "device_route_sort": [
+      {
+        "source": "root SPEED_LEVERS.md@7355618:263",
+        "text": "Keep `false` for `19/19` `128/128` exact DFlash2 parity (`true` adds 1-ULP tie `fd=61/122`; opt-in pure `K=0`)."
+      }
+    ],
+    "device_route_sort_dn": [
+      {
+        "source": "root SPEED_LEVERS.md@7355618:264",
+        "text": "Also set `flags=0x20` on `down_proj` when `device_route_sort=on`."
+      }
+    ],
+    "df2_draft_fused_kernel": [
+      {
+        "source": "root SPEED_LEVERS.md@7355618:208",
+        "text": "`banz_df2_draft_fused_bf16.o` (#74): Qwen4 TP1 `-20` bars, `-35` launches, `-0.100 ms/draft`, `362.40 t/s`; GLM-5.3 TP4 `-35` bars `B=1` / `-20` `C=16`, `-18.3%` draft ms, `132.6 / 148.4` SS, `475.0 / 480.6` `C=16`, `0` diffs! Receipt: W6 (Q1) / W7 (GLM)."
+      }
+    ],
+    "df2_draft_fused_norm": [
+      {
+        "source": "root SPEED_LEVERS.md@7355618:327",
+        "text": "KEEP OFF: `-10.53%` (`361.97 -> 323.86 t/s`, draft `2.204 -> 4.445 ms = 2.02x` slower; Sec 5)."
+      },
+      {
+        "source": "root SPEED_LEVERS.md@7355618:405",
+        "text": "Keep off (`false`): `-10.53%` end-to-end (`361.97 -> 323.86 t/s`), draft latency `2.204 -> 4.445 ms` (`+2.24 ms`, `2.02x` slower!). Superseded by Wave-6 `df2_draft_fused_kernel=on` (`-0.100 ms/draft`). Receipt: `W5_QWEN4_CARD4_SILICON_RECEIPT.md` (Cut #3)."
+      }
+    ],
+    "df2_early_ov_fused": [
+      {
+        "source": "root SPEED_LEVERS.md@7355618:328",
+        "text": "PROMOTED ON: 0-ULP Mode-0 `SKIP_Q` fusion in verify L38/L39 `early_ov`: `-15` TPC ops off `tag=verify` (`680->665`), `3,584/3,584` exact, W8 peaks `311.1` math / `324.6` `py_128` / `269.8` sampled / `657.9` `B=16`!"
+      }
+    ],
+    "df2_fast_draft": [
+      {
+        "source": "root SPEED_LEVERS.md@7355618:329",
+        "text": "Coalesced H2D slab + 21-TPC 3-way split top-k + cached rollback (`-0.96 ms` draft, `331.3 -> 347.8 t/s`, `0` diff)."
+      }
+    ],
+    "df2_topk_merge_oncard": [
+      {
+        "source": "root SPEED_LEVERS.md@7355618:330",
+        "text": "KEEP OFF: `banz_df2_topk_merge_sel_bf16.o` (`0`-ULP exact `1,536/1,536`, but `+0.123..+0.131 ms`/draft slower on single-TPC serial scan; Sec 5)."
+      },
+      {
+        "source": "root SPEED_LEVERS.md@7355618:424",
+        "text": "Keep off (`false`): `100%` `0`-ULP exact (`1,536/1,536` tokens), but `+0.123..+0.131 ms`/draft slower (`+4.9%..+6.0%`) on single-TPC serial scan (`-0.56%..-0.78%` greedy, `-0.93%..-0.95%` sampled). Receipt: `W8_QWEN4_CARD4_SILICON_RECEIPT.md` (Part B)."
+      }
+    ],
+    "dflash2_early_tap_overlap": [
+      {
+        "source": "root SPEED_LEVERS.md@7355618:128",
+        "text": "Overlap DFlash2 context ingest behind target tail layers (`L36..L39` on Qwen4)."
+      }
+    ],
+    "dflash2_tap": [
+      {
+        "source": "root SPEED_LEVERS.md@7355618:331",
+        "text": "Target hidden tap point (`next_attn_hc` / `mean_out`)."
+      }
+    ],
+    "diag_k_scale_eq": [
+      {
+        "source": "root SPEED_LEVERS.md@7355618:110",
+        "text": "Diagonal per-K-block scale equalization experimental path."
+      }
+    ],
+    "direct_scaleup_nic": [
+      {
+        "source": "root SPEED_LEVERS.md@7355618:155",
+        "text": "Direct 2.1 Tbps RoCEv2 scale-up NIC (`900G` on TP4; promoted `safe` in W9)."
+      }
+    ],
+    "down_split": [
+      {
+        "source": "root SPEED_LEVERS.md@7355618:226",
+        "text": "24-TPC split `down_proj` MoE GEMV vs 8-TPC accum."
+      }
+    ],
+    "drafter_mode": [
+      {
+        "source": "root SPEED_LEVERS.md@7355618:127",
+        "text": "Speculative drafter backend (`dflash2` block 8 promoted on both production nodes)."
+      }
+    ],
+    "dsa_cache_macro": [
+      {
+        "source": "root SPEED_LEVERS.md@7355618:265",
+        "text": "Macro-chunk DSA plan caching: `-572.6 ms` `attn_ms` (`-5.2%`), `-652.3 ms` `11.9K` prefill (`+3.9%`), `64/64` bit-exact."
+      }
+    ],
+    "dsa_dbl_buf": [
+      {
+        "source": "root SPEED_LEVERS.md@7355618:266",
+        "text": "Double-buffered SRAM `MME//TPC` overlap in 11-layer DSA indexer."
+      }
+    ],
+    "dsa_mme_prefill": [
+      {
+        "source": "root SPEED_LEVERS.md@7355618:267",
+        "text": "`banz_mme_dsa_softmax_bf16.o` bitmask-sparse MME DSA prefill: `11.9K` `17.00 -> 9.92 s` (`1.71x`), `attn_ms 3.29x` faster (`4.89x` ch1), `100%` exact `T1`."
+      }
+    ],
+    "dsa_mme_skip_empty": [
+      {
+        "source": "root SPEED_LEVERS.md@7355618:268",
+        "text": "KEEP OFF `<= 36K`: `0.0%` empty tiles across 5 prompts (`4K..35.9K`), `+4.1%` (`+1,914 ms`) scan overhead at `35.9K` (Sec 5)."
+      },
+      {
+        "source": "root SPEED_LEVERS.md@7355618:416",
+        "text": "Keep off (`false`): `0.0%` empty tiles (`mme_skip=0`) across all 5 real prompts (`4K, 11.9K, 23.1K, 27.0K, 35.9K`, incl. 20-domain diverse archive); adds `+4.1%` (`+1,914 ms`) host scan/stride overhead at `35.9K` (`414/414` bit-exact vs `off`). Revisit only for `bk=128` or `seq >= 64K`. Receipt: `W6_GLM53_NODEB_SILICON_RECEIPT.md`."
+      }
+    ],
+    "dsa_sram_bf16_attn": [
+      {
+        "source": "root SPEED_LEVERS.md@7355618:269",
+        "text": "Keep DSA sparse attention BF16 working tiles resident in 48 MiB SRAM."
+      }
+    ],
+    "dsa_sram_indexer": [
+      {
+        "source": "root SPEED_LEVERS.md@7355618:270",
+        "text": "Keep DSA indexer scoring tiles resident in SRAM."
+      }
+    ],
+    "dynamic_edma_wd_ctxt": [
+      {
+        "source": "root SPEED_LEVERS.md@7355618:120",
+        "text": "Hard-refused on Gaudi 2 (`EDMA0..2_CORE HBW RRESP/BRESP` fault, Gate C-WD)."
+      },
+      {
+        "source": "root SPEED_LEVERS.md@7355618:403",
+        "text": "Keep off (`false`): Triggers `EDMA0..2_CORE HBW Read RRESP / Write BRESP` hardware faults due to missing companion Static QMAN `SRC/DST_BASE` setup. Receipt: `SILICON_GATES_PASS3_RECEIPT.md` (Gate C-WD)."
+      }
+    ],
+    "ecb_cmd_sfg": [
+      {
+        "source": "root SPEED_LEVERS.md@7355618:62",
+        "text": "Emit `ECB_CMD_SFG` mid-layer external signals for zero-host-wait chaining."
+      }
+    ],
+    "edma5_sram_prefetch": [
+      {
+        "source": "root SPEED_LEVERS.md@7355618:121",
+        "text": "Async `static_qman_5edma` HBM->SRAM prefetch overlapped with MME/TPC."
+      }
+    ],
+    "edma_sram_prefetch": [
+      {
+        "source": "root SPEED_LEVERS.md@7355618:550",
+        "text": "NO-GO: NO-GO."
+      }
+    ],
+    "enable_epoch_snapshot": [
+      {
+        "source": "root SPEED_LEVERS.md@7355618:227",
+        "text": "`PreparedChain` barrier-epoch snapshot (`-0.16..-0.25 ms/step`; named `epoch_snapshot` on GLM)."
+      }
+    ],
+    "enforce_4bit_kv_policy": [
+      {
+        "source": "root SPEED_LEVERS.md@7355618:141",
+        "text": "Permanent lock: rejects any KV mode or spec `kv_cache.dtype > 4.0 b/elem`."
+      }
+    ],
+    "epoch_snapshot": [
+      {
+        "source": "root SPEED_LEVERS.md@7355618:271",
+        "text": "`PreparedChain` barrier-epoch snapshot (`-0.16..-0.25 ms/step`; `parse_kv` alias `enable_epoch_snapshot`)."
+      }
+    ],
+    "expert_parallel_moe": [
+      {
+        "source": "root SPEED_LEVERS.md@7355618:156",
+        "text": "Shard MoE experts across ranks via EP all-to-all (pending multi-card EP receipt)."
+      }
+    ],
+    "fast_ar_shm": [
+      {
+        "source": "root SPEED_LEVERS.md@7355618:152",
+        "text": "PCIe-SHM AVX-512 FP32-RNE `FastArShm` AllReduce below `roce_min_bytes`."
+      }
+    ],
+    "fast_conv_commit": [
+      {
+        "source": "root SPEED_LEVERS.md@7355618:272",
+        "text": "Single-launch 2D-strided TPC `conv1d` CoW commit + cached draft ctx."
+      }
+    ],
+    "fast_fp8_deq_mode1": [
+      {
+        "source": "root SPEED_LEVERS.md@7355618:273",
+        "text": "Mode 1 fast FP8->BF16 dequant (`4.83x`)."
+      }
+    ],
+    "fast_fp8_dequant": [
+      {
+        "source": "root SPEED_LEVERS.md@7355618:228",
+        "text": "Mode 1 fast FP8->BF16 dequant (`4.83x`, `443/886 GB/s`)."
+      }
+    ],
+    "flash_exp2_mode": [
+      {
+        "source": "root SPEED_LEVERS.md@7355618:274",
+        "text": "FlashAttn `exp2` polynomial (`deg5` 0-ULP default / `deg4` / `deg3_estrin`)."
+      }
+    ],
+    "flash_exp2_poly": [
+      {
+        "source": "root SPEED_LEVERS.md@7355618:229",
+        "text": "Exact Deg-5 minimax Horner `exp2` (`set_kv` rejects lossy override on Qwen4 per `AUDIT_VET_P7_QWEN4.md`)."
+      }
+    ],
+    "fold_moe_sh_gu_deq": [
+      {
+        "source": "root SPEED_LEVERS.md@7355618:275",
+        "text": "Fold shared-expert gate+up FP8 dequant into MoE overlap barrier."
+      }
+    ],
+    "force_mme_moe_oracle": [
+      {
+        "source": "root SPEED_LEVERS.md@7355618:332",
+        "text": "Diagnostic: bypass `min_T` crossover for 40L `T=5` MME MoE oracle."
+      }
+    ],
+    "fp6_weight_unpack": [
+      {
+        "source": "root SPEED_LEVERS.md@7355618:111",
+        "text": "Policy-locked OFF under permanent full-FP8 weight rule (`banz_fp6_unpack_bf16.o`)."
+      }
+    ],
+    "fp8_hw": [
+      {
+        "source": "root SPEED_LEVERS.md@7355618:230",
+        "text": "Hardware FP8_143 MoE activation mirror of `prmoe_fp8_act`."
+      }
+    ],
+    "fused_gdn_norm_sig": [
+      {
+        "source": "root SPEED_LEVERS.md@7355618:231",
+        "text": "`qwen4_hc_pre_fused_bf16.o` mode=1 (`-30` launches/barriers across 30 GDN layers)."
+      }
+    ],
+    "fused_hc_post_norm": [
+      {
+        "source": "root SPEED_LEVERS.md@7355618:80",
+        "text": "Fuse 4-stream HC post-mix with RMSNorm (`qwen4_hc_post_norm_fused_bf16.o`, `-79` bars)."
+      }
+    ],
+    "fused_hc_pre_mix": [
+      {
+        "source": "root SPEED_LEVERS.md@7355618:81",
+        "text": "Fused HC pre-mix mode 4 (default flipped `false` in Wave 9; 1-ULP tie flips vs `T>=2` MME on Qwen4)."
+      },
+      {
+        "source": "root SPEED_LEVERS.md@7355618:413",
+        "text": "Keep off (`false`): Introduces `T==1` TPC vs `T>=2` MME 1-ULP tie flips breaking strict `0`-diff parity across `B=1 <-> T=8 <-> B=16` (and aborts if `w_up_T==0` on TP runner). Receipt: `P23_R4_QWEN4_CARD4_FINALE_RECEIPT.md`."
+      }
+    ],
+    "fused_kda_onorm": [
+      {
+        "source": "root SPEED_LEVERS.md@7355618:276",
+        "text": "Fused `RMSNorm(128)*sigmoid(g2)` across 34 KDA layers (`glm53_mhc_kda_fused_bf16.o`)."
+      }
+    ],
+    "fused_kvq_scatter": [
+      {
+        "source": "root SPEED_LEVERS.md@7355618:277",
+        "text": "Single-launch cached paged scattered INT4 KV quant (`-11` syncs)."
+      }
+    ],
+    "fused_mhc_post_ms": [
+      {
+        "source": "root SPEED_LEVERS.md@7355618:278",
+        "text": "Mode-3 6-tensor fused mHC post + mean-square (`B=8 +1.4% -0.49 ms`, `B=16 +1.0% -0.55 ms`)."
+      }
+    ],
+    "fused_mla_tr": [
+      {
+        "source": "root SPEED_LEVERS.md@7355618:279",
+        "text": "Single-launch 3D BF16 transpose inside `batch_mla_absorb`."
+      }
+    ],
+    "fused_moe_epilogue": [
+      {
+        "source": "root SPEED_LEVERS.md@7355618:333",
+        "text": "`qwen4_hc_pre_fused_bf16.o` mode=0 (`-119` launches/barriers)."
+      }
+    ],
+    "fused_qsa_norm_rope": [
+      {
+        "source": "root SPEED_LEVERS.md@7355618:232",
+        "text": "`qwen4_hc_pre_fused_bf16.o` mode=2 (`-20` launches/barriers across 10 QSA layers)."
+      }
+    ],
+    "fused_swiglu_f8": [
+      {
+        "source": "root SPEED_LEVERS.md@7355618:209",
+        "text": "`banz_swiglu_f8quant_bf16.o` fused SwiGLU -> dynamic FP8_143 (`1.49x` faster; fallback when `gu_swiglu` inactive). Receipt: P3/P5."
+      }
+    ],
+    "fwht_k_fp8_mme": [
+      {
+        "source": "root SPEED_LEVERS.md@7355618:109",
+        "text": "K-Hadamard rotated single-scale FP8 MME experimental path."
+      }
+    ],
+    "fwht_kv": [
+      {
+        "source": "root SPEED_LEVERS.md@7355618:190",
+        "text": "TurboQuant FWHT-128 orthogonal rotation on MLA/GQA INT4 KV (`+0.003` cos on TP). Receipt: P3/P5."
+      }
+    ],
+    "gdn_diag_inv16": [
+      {
+        "source": "root SPEED_LEVERS.md@7355618:82",
+        "text": "16x16 strict lower-triangular WY diagonal block inverse for GDN prefill."
+      }
+    ],
+    "gdn_slim_split_v2": [
+      {
+        "source": "root SPEED_LEVERS.md@7355618:233",
+        "text": "`SLIM_FLAG_SPLIT_V2=2` (`grid={2,32,1}`, gated strictly `b_stride==1u`!): `+0.89%` (`362.08 t/s`, `0` diffs, `B=8` regression eliminated)."
+      }
+    ],
+    "gen_dsa_sparse": [
+      {
+        "source": "root SPEED_LEVERS.md@7355618:280",
+        "text": "Live sparse top-2048 DSA MLA for `kv_tot > 4096` (`15/15` exact cold needles `4K..32K`)."
+      }
+    ],
+    "glm_down_24box": [
+      {
+        "source": "root SPEED_LEVERS.md@7355618:281",
+        "text": "24-TPC balanced box scheduling on MoE `down_proj` decode."
+      }
+    ],
+    "glm_down_24box_verify": [
+      {
+        "source": "root SPEED_LEVERS.md@7355618:282",
+        "text": "24-TPC `down_proj` on `T=8` verify: `-2.16 ms` MoE (`-9.8%`), SS code `+21.2%`, `11.9K T2 +13.8%`."
+      }
+    ],
+    "gpu_sampler": [
+      {
+        "source": "root SPEED_LEVERS.md@7355618:234",
+        "text": "On-card greedy argmax / top-64 raw BF16 score D2H."
+      }
+    ],
+    "h2d_coalesce": [
+      {
+        "source": "root SPEED_LEVERS.md@7355618:283",
+        "text": "Coalesce per-step metadata H2D copies into 1 PDMA transfer."
+      }
+    ],
+    "hc_pre_mix_t1_fp8": [
+      {
+        "source": "root SPEED_LEVERS.md@7355618:554",
+        "text": "NO-GO: NO-GO."
+      }
+    ],
+    "hc_pre_mix_t8": [
+      {
+        "source": "root SPEED_LEVERS.md@7355618:334",
+        "text": "KEEP OFF: `banz_qwen4_hc_pre_mix_t8_bf16.o` (`+2.67%` @ `T==1`, but `-15%..-24%` slower at `T>=8` + shifts `fnv64` vs MME; Sec 5)."
+      },
+      {
+        "source": "root SPEED_LEVERS.md@7355618:423",
+        "text": "Keep off (`false`): `+2.67%` (`118.99 -> 122.17 t/s`) at `T==1`, but `-15%..-24%` slower at `T >= 8` (`+3.67 ms` `T=8`, `+8.01 ms` `T=16`, `B=8 -18.07%`, `B=16 -24.41%`, sampled DF2 `-18%..-39%`) AND shifts `fnv64` (`0x335a... -> 0x5679...`) vs MME. Receipt: `W8_QWEN4_CARD4_SILICON_RECEIPT.md` (Part A)."
+      }
+    ],
+    "high_priority_stream": [
+      {
+        "source": "root SPEED_LEVERS.md@7355618:63",
+        "text": "Route decode compute stream submissions to the high-priority ARC queue."
+      }
+    ],
+    "horiz_gemm_fusion": [
+      {
+        "source": "root SPEED_LEVERS.md@7355618:550",
+        "text": "NO-GO: NO-GO: +0.215 ms B=1."
+      }
+    ],
+    "hugepages_dma": [
+      {
+        "source": "root SPEED_LEVERS.md@7355618:166",
+        "text": "Opt-in `MADV_HUGEPAGE` / `MAP_HUGETLB` (zero-sysctl THP fallback)."
+      }
+    ],
+    "incr_kv_deq": [
+      {
+        "source": "root SPEED_LEVERS.md@7355618:335",
+        "text": "Per-layer incremental BF16 KV dequant (drops `kv_bkt` full-history churn)."
+      }
+    ],
+    "index_share_for_mtp": [
+      {
+        "source": "root SPEED_LEVERS.md@7355618:284",
+        "text": "Draft-only native MTP L45 sparse index sharing (lossless; alias `index_share_for_mtp_iteration`)."
+      }
+    ],
+    "index_share_for_mtp_iteration": [
+      {
+        "source": "root SPEED_LEVERS.md@7355618:235",
+        "text": "Reuse L39 sparse top-2048 index table across native MTP `K` steps."
+      }
+    ],
+    "index_share_verify": [
+      {
+        "source": "root SPEED_LEVERS.md@7355618:285",
+        "text": "Experimental verify-step index sharing (requires `allow_experimental=on`)."
+      }
+    ],
+    "inner_layer_fusion": [
+      {
+        "source": "root SPEED_LEVERS.md@7355618:86",
+        "text": "Fused inner-layer norm/quant/residual kernels + `PreparedChain` epoch snapshots."
+      }
+    ],
+    "int4_kv_swizzled": [
+      {
+        "source": "root SPEED_LEVERS.md@7355618:236",
+        "text": "`-T` split-halves SWZ INT4 KV fast layout."
+      }
+    ],
+    "kda_prefill_causal": [
+      {
+        "source": "root SPEED_LEVERS.md@7355618:83",
+        "text": "Parallel WY KDA prefill (`wyoff` beats `wyon` at `T>=1K` until W7 `hilo+shared_tmpl`)."
+      }
+    ],
+    "kda_slim_split_v2": [
+      {
+        "source": "root SPEED_LEVERS.md@7355618:286",
+        "text": "KEEP OFF: slower everywhere (`B=1 -1.2%`, `q=1 +3.0%`, `q=8 +4.9%`, `spec -1.4%`; Sec 5)."
+      },
+      {
+        "source": "root SPEED_LEVERS.md@7355618:410",
+        "text": "Keep off (`false`): Bit-exact `128/128`, but slower everywhere: `B=1 +0.22 ms (-1.2%)`, `kda_34l q=1 +3.0%`, `q=8 +4.9%`, `C=1 spec -1.4%`. *(Contrast: GDN `gdn_slim_split_v2=on` gated to `b_stride==1u` IS a `+0.89%` win on Qwen4!) Receipt: `W4_GLM53_NODEB_SILICON_RECEIPT.md`."
+      }
+    ],
+    "kda_vlm_fast": [
+      {
+        "source": "root SPEED_LEVERS.md@7355618:287",
+        "text": "VLM-hoisted 16-tok chunked KDA recurrence (`3.0x`, `32x` fewer `exp/rsqrt`)."
+      }
+    ],
+    "kda_wy_delta_hilo": [
+      {
+        "source": "root SPEED_LEVERS.md@7355618:288",
+        "text": "`banz_wy_prefill_ops_hilo_bf16.o` `flags/=32` (`kWyFlagDeltaHilo`, requires `kda_wy_f32_aux=on`, `.text>=40,064 B`): BF16 hi+lo split of WY `Delta` with FP32 `dH_lo` and `O_intra_lo` residual passes (pending Node B silicon proof)."
+      }
+    ],
+    "kda_wy_f32_aux": [
+      {
+        "source": "root SPEED_LEVERS.md@7355618:289",
+        "text": "`banz_wy_prefill_ops_hilo_bf16.o` `flags/=16` (`kWyFlagF32Aux`, requires `kda_wy_f32_io=on`): keeps WY `U`, `O_intra` (and `O_intra_lo`) in FP32 using `{C,C,128,BF16,0,0,FP32}` BGEMMs (pending Node B silicon proof)."
+      }
+    ],
+    "kda_wy_f32_io": [
+      {
+        "source": "root SPEED_LEVERS.md@7355618:290",
+        "text": ">` question (Sec 5). Receipt: Native `BF16->FP32` WY MME (`p7.bzf1`): `4/4` HTTP needles exact (`+16.4%` `11.9K`), HOLD because CLI `23.1K` unsplit tail missed `<."
+      },
+      {
+        "source": "root SPEED_LEVERS.md@7355618:422",
+        "text": "Keep off (`false`): Native `BF16->FP32` WY MME (`p7.bzf1`): `4/4` HTTP needles exact (`+16.4%` `11.9K`, `3,554 t/s` pure), HOLD because CLI `23.1K` unsplit tail missed `< Receipt: `W8_GLM53_NODEB_SILICON_RECEIPT.md` (Part C)."
+      }
+    ],
+    "kda_wy_hilo_fp32": [
+      {
+        "source": "root SPEED_LEVERS.md@7355618:291",
+        "text": "`banz_wy_prefill_ops_hilo_bf16.o` (#75): paired w/ `shared_tmpl=on` hits `3,582.5 t/s` pure prefill & `5/5` needles (`wy_bld 5,340->13.1 ms`), held OFF due to greedy divergence vs sequential KDA."
+      },
+      {
+        "source": "root SPEED_LEVERS.md@7355618:418",
+        "text": "Keep off (`false` *(W7)): Fixes digit drop (`5/5` exact `FABLE-749281`) and cuts non-DSA `compute_ms` `-31.4%` (`4,130 -> 2,832 ms` @ `11.9K`), BUT wall is `1.76-1.88x` slower (`9.27 -> 17.42 s`, `wy_hits=0/204`, `+5,340 ms` rebuild) while `kda_wy_shared_tmpl=off`. Receipt: `W6_GLM53_NODEB_SILICON_RECEIPT.md`."
+      }
+    ],
+    "kda_wy_shared_tmpl": [
+      {
+        "source": "root SPEED_LEVERS.md@7355618:292",
+        "text": "Refused while `kda_wy_hilo_fp32=off` (W4 single-BF16 dropped `FABLE-74821`; Wave-7 permits pairing strictly with `kda_wy_hilo_fp32=on`, or explicit `BANZ_ALLOW_UNVERIFIED_WY_SHARED`)."
+      },
+      {
+        "source": "root SPEED_LEVERS.md@7355618:417",
+        "text": "Keep off (`false`): Wave-4 BF16 dropped needle digits (`FABLE-74821` vs `FABLE-749281`!) at `11.9K` and slashed HTTP `T2 acc` `3.10 -> 1.70` (`T=0`) / `2.74 -> 1.25` (`T=1.0`). Refused in env, `parse_kv`, and model-spec loader. Hold for Wave-7 unlock paired strictly with `kda_wy_hilo_fp32=on`. Receipt: `W4_GLM53_NODEB_SILICON_RECEIPT.md`."
+      }
+    ],
+    "kv_deq_idx": [
+      {
+        "source": "root SPEED_LEVERS.md@7355618:336",
+        "text": "`banz_int4_kv_dequant_idx_bf16.o` (drops 20 `kv_dpatch` raw barriers -> `segs=1, raw=0`, `0`-ULP exact)."
+      }
+    ],
+    "kv_mode": [
+      {
+        "source": "root SPEED_LEVERS.md@7355618:140",
+        "text": "Active `<= 4-bit` paged KV codec (`int4`=4.0, `fwht_int4`=4.0, `pure3bit`=3.125 b/e)."
+      }
+    ],
+    "kv_qpatch_coalesce": [
+      {
+        "source": "root SPEED_LEVERS.md@7355618:337",
+        "text": "Legacy strided KV quant patch (superseded by `kv_quant_idx=on`)."
+      }
+    ],
+    "kv_quant_idx": [
+      {
+        "source": "root SPEED_LEVERS.md@7355618:338",
+        "text": "`banz_int4_kv_quant_idx_bf16.o` (`segs=11 -> 1`, `0`-ULP exact)."
+      }
+    ],
+    "kv_seq_shard": [
+      {
+        "source": "root SPEED_LEVERS.md@7355618:293",
+        "text": "Scaffold-only 4x sequence-sharded MLA KV (not wired on live KV path)."
+      }
+    ],
+    "lean_numa1_pin": [
+      {
+        "source": "root SPEED_LEVERS.md@7355618:71",
+        "text": "Pin card workers, `FastArShm` SHM, and host-DDR tables to card-local NUMA node."
+      }
+    ],
+    "lm_head_fp8": [
+      {
+        "source": "root SPEED_LEVERS.md@7355618:191",
+        "text": "Rescaled per-tensor FP8_143 `lm_head` (`cos=0.9981`, `-0.10 ms` @ `B=1` GLM; active on Qwen4 TP1 + DF2). Receipt: P5 `[A-P1-1]`."
+      }
+    ],
+    "lm_head_fp8_143": [
+      {
+        "source": "root SPEED_LEVERS.md@7355618:98",
+        "text": "Run final `lm_head` projection in native `FP8_143` (rescaled `[A-P1-1]`, `cos=0.9981`)."
+      }
+    ],
+    "load_odirect": [
+      {
+        "source": "root SPEED_LEVERS.md@7355618:164",
+        "text": "`O_DIRECT` aligned cold NVMe `.bnzw` reads (`47 s` 302.7 GiB GLM TP4)."
+      }
+    ],
+    "lossy_oracle_verified": [
+      {
+        "source": "root SPEED_LEVERS.md@7355618:294",
+        "text": "Explicit fail-closed CLI gate for `(c2) per_nblk128` (`433.7 t/s @ B=16`, `72/100==72/100` TF100)."
+      }
+    ],
+    "mhc_ms_multi_tpc": [
+      {
+        "source": "root SPEED_LEVERS.md@7355618:295",
+        "text": "Multi-TPC `mhc_ms_bf16.o` mean-square reduction."
+      }
+    ],
+    "mhc_sink_norm_f8": [
+      {
+        "source": "root SPEED_LEVERS.md@7355618:296",
+        "text": "`banz_glm53_mhc_sink_norm_f8.o`: `0` diffs, `-3.1%..-6.7%` slower (TPC compute outweighs 90 barriers saved; Sec 5)."
+      },
+      {
+        "source": "root SPEED_LEVERS.md@7355618:421",
+        "text": "Keep off (`false`): `0` diffs (`100%` bit-exact), but `-3.1%..-6.7%` slower on every deterministic test (`SS fib -3.8%`, `SS code -3.5%`, `post-11K -6.7%`, `C=16 -3.1%` `+6.91 ms`); TPC compute outweighs 90 barriers saved. Receipt: `W8_GLM53_NODEB_SILICON_RECEIPT.md` (Part A)."
+      }
+    ],
+    "mla_attn_box1": [
+      {
+        "source": "root SPEED_LEVERS.md@7355618:297",
+        "text": "16-TPC `box={1,1,1}` on `mla_attn` (vs 4-TPC `box={4,1,1}`)."
+      }
+    ],
+    "mme_attn_fast_f8": [
+      {
+        "source": "root SPEED_LEVERS.md@7355618:237",
+        "text": "Rejected in `set_kv` (`AUDIT_VET_P7_QWEN4.md`); experimental fast-FP8 interior tile."
+      }
+    ],
+    "mme_attn_fp8": [
+      {
+        "source": "root SPEED_LEVERS.md@7355618:368",
+        "text": "Card-5 FP8 MME attn (`2.728 ms/L` @ `32K` vs `4.054 ms/L` BF16 @ `20K`)."
+      }
+    ],
+    "mme_attn_min_kv": [
+      {
+        "source": "root SPEED_LEVERS.md@7355618:369",
+        "text": "Minimum KV length threshold to switch to Card-5 tiled MME attention."
+      }
+    ],
+    "mme_attn_tile": [
+      {
+        "source": "root SPEED_LEVERS.md@7355618:370",
+        "text": "Explicit MME attention tile size (`0` = auto largest fitting SRAM)."
+      }
+    ],
+    "mme_dual_out_03ff": [
+      {
+        "source": "root SPEED_LEVERS.md@7355618:100",
+        "text": "MME dual-output `Cout0+Cout1` with non-aliasing mask `0x03FF` (never `0x63FF`)."
+      }
+    ],
+    "mme_grouped_moe_decode": [
+      {
+        "source": "root SPEED_LEVERS.md@7355618:104",
+        "text": "High-batch MME grouped MoE decode (exact `sram_bf16` mode in runner)."
+      }
+    ],
+    "mme_grouped_moe_prefill": [
+      {
+        "source": "root SPEED_LEVERS.md@7355618:103",
+        "text": "Grouped FP8xFP8 MME MoE prefill (`T >= 64`)."
+      }
+    ],
+    "mme_longctx_attn": [
+      {
+        "source": "root SPEED_LEVERS.md@7355618:105",
+        "text": "Card-5 tiled SRAM INT4-unpack + MME long-context attention."
+      }
+    ],
+    "mme_moe_lossy_oracle_verified": [
+      {
+        "source": "root SPEED_LEVERS.md@7355618:238",
+        "text": "Explicit fail-closed CLI gate for opt-in `(c2) per_nblk128` (`72/100 == 72/100` TF100 tie)."
+      }
+    ],
+    "mme_moe_scale_mode": [
+      {
+        "source": "root SPEED_LEVERS.md@7355618:298",
+        "text": "Exact `sram_bf16` default (`(c1) per_exp_fp8` L44 banned; `(c2) per_nblk128` opt-in)."
+      }
+    ],
+    "mme_prefill_flash_attn": [
+      {
+        "source": "root SPEED_LEVERS.md@7355618:107",
+        "text": "Causal tiled MME FlashAttention prefill (`1.7-2.04x` GLM, `78.6x` vs TPC; promoted `safe` in W9)."
+      }
+    ],
+    "mme_prefill_flash_fp8": [
+      {
+        "source": "root SPEED_LEVERS.md@7355618:108",
+        "text": "FP8 fast tile override (NO-GO: `1.83x` GLM / `2.4x` Qwen4 slower than exact BF16)."
+      },
+      {
+        "source": "root SPEED_LEVERS.md@7355618:420",
+        "text": "Keep off (`false`): `1.83x` slower FA on GLM (`51.0 vs 27.9 ms` @ `2K`, `204.2 vs 111.4 ms` @ `8K`) and `2.4x` slower on Qwen4 vs exact BF16 FlashAttention. Receipt: `P5_LIVE_GLM53_TP4_RECEIPT.md`."
+      }
+    ],
+    "mme_prefill_flash_resident": [
+      {
+        "source": "root SPEED_LEVERS.md@7355618:339",
+        "text": "Resident reusable FlashAttn template cache (`64K 1.67x`, `128K 3.45x` `77.7 s`, `260K 3.81x` `909 -> 238 s`!)."
+      }
+    ],
+    "mme_prefill_flash_sm1p": [
+      {
+        "source": "root SPEED_LEVERS.md@7355618:340",
+        "text": "KEEP OFF: single-pass Mode-2 softmax companion ELF (Sec 5)."
+      },
+      {
+        "source": "root SPEED_LEVERS.md@7355618:412",
+        "text": "Keep off (`false`): Compact Wave-2 single-pass Mode-2 softmax companion (`banz_mme_prefill_flash_sm1p_bf16.o`). Kept OFF; full 2-pass exact BF16 `banz_mme_prefill_flash_bf16.o` + `prefill_fa_bf16_shadow=on` hits `3,010.38 t/s` @ `64K` without single-pass `m_hint` retry risk. Receipt: `deploy/qwen4_nodea_runner_wrap.sh` / `kernels/MANIFEST.md` (#67)."
+      }
+    ],
+    "mme_rmw_bf16_add": [
+      {
+        "source": "root SPEED_LEVERS.md@7355618:99",
+        "text": "MME AXI hardware RMW BF16 ADD (`0x03F0340Du`; Gate D1 bit-exact)."
+      }
+    ],
+    "moe_ecb_template_patch": [
+      {
+        "source": "root SPEED_LEVERS.md@7355618:192",
+        "text": "Bounded LRU static ECB template patch cache (zero re-compile on route remix). Receipt: P4/P6-16."
+      }
+    ],
+    "moe_mla_overlap": [
+      {
+        "source": "root SPEED_LEVERS.md@7355618:299",
+        "text": "Hardware `MME//TPC` overlap + multi-offset SRAM dequant (`T17` stacked: `+21%..+84%`)."
+      }
+    ],
+    "moe_scale_mode": [
+      {
+        "source": "root SPEED_LEVERS.md@7355618:239",
+        "text": "Exact MME MoE block-scale mode (`sram_bf16` passed via `--moe-scale-mode sram_bf16`)."
+      }
+    ],
+    "moe_verify_pin_tpc": [
+      {
+        "source": "root SPEED_LEVERS.md@7355618:300",
+        "text": "HARD KEEP OFF (`W9-09`): catastrophic `C=16 T=128` cliff (`step 174.73->272.90 ms`, `moe_42l 125.13->199.75 ms`, `ar_90 6.24->29.77 ms`, `spb16 390.11->213.44 agg t/s = -45.3%`; Sec 5)."
+      },
+      {
+        "source": "root SPEED_LEVERS.md@7355618:430",
+        "text": "Keep off (`false`): Catastrophic `C=16 T=128` cliff: `prof_c16q8 step 174.73->272.90 ms` (`1.56x` slower), `moe_42l 125.13->199.75 ms` (`1.60x`), `ar_90 6.24->29.77 ms` (`4.77x` rank skew), `spb16 390.11->213.44 agg t/s` (`-45.3%`!). Receipt: `W9_GLM53_NODEB_SILICON_RECEIPT.md`."
+      }
+    ],
+    "mtp_conf_threshold": [
+      {
+        "source": "root SPEED_LEVERS.md@7355618:193",
+        "text": "Per-user confidence gate for ragged native MTP early-stop (`0` = fixed `K`). Receipt: P6-07."
+      }
+    ],
+    "mtp_draft_k": [
+      {
+        "source": "root SPEED_LEVERS.md@7355618:194",
+        "text": "Native 1-layer MTP draft depth `K in {1..4}` (active when `drafter_mode=mtp`). Receipt: P6-07."
+      }
+    ],
+    "nanoflow_mixed_step": [
+      {
+        "source": "root SPEED_LEVERS.md@7355618:172",
+        "text": "Bucketed mixed prefill+decode micro-batching with active-decode tier caps."
+      }
+    ],
+    "native_mtp_draft": [
+      {
+        "source": "root SPEED_LEVERS.md@7355618:133",
+        "text": "Optional native 1-layer MTP drafter head (`mtp.layers.0` / `layers.45`, `K=1..4`)."
+      }
+    ],
+    "no_soset_churn": [
+      {
+        "source": "root SPEED_LEVERS.md@7355618:341",
+        "text": "`ALLOC_BARRIER_V2(alloc=0, rel=0)` diagnostic toggle."
+      }
+    ],
+    "ocp_fp8_div2": [
+      {
+        "source": "root SPEED_LEVERS.md@7355618:96",
+        "text": "Load-time SIMD halving of OCP E4M3FN weights (`exp==15` `[256..448]` -> G2 max `240`)."
+      }
+    ],
+    "oncard_verify_max_batch": [
+      {
+        "source": "root SPEED_LEVERS.md@7355618:301",
+        "text": "Maximum batch `B` eligible for on-card verify path (`kGlm53MaxOncardVerifyBatch=32u`)."
+      }
+    ],
+    "parallel_load_crc": [
+      {
+        "source": "root SPEED_LEVERS.md@7355618:163",
+        "text": "Verify `.bnzw` CRC32 across `<= 8` threads (`6.03 s` vs `26.14 s` serial)."
+      }
+    ],
+    "pchain_autosig": [
+      {
+        "source": "root SPEED_LEVERS.md@7355618:342",
+        "text": "TPC `QM_SYNC_OBJECT_ADDR` auto-signal in `PreparedChain`."
+      }
+    ],
+    "pchain_dep_waits": [
+      {
+        "source": "root SPEED_LEVERS.md@7355618:343",
+        "text": "VA-range dependency-based waits (`-25.2%` `MON_ARM` packets)."
+      },
+      {
+        "source": "root SPEED_LEVERS.md@7355618:427",
+        "text": "Keep off (`false` *(GLM)* / `true` *(Q1)): Elided `0` `op_waits` and only `1-2` `mon_arms` (`10->8` CLI, `12->11` HTTP) while raising `ibars` by `+42`, slowing CLI `code -4.8%`, `spb16 -3.9%` (`390.1->374.8`), and HTTP `fib`/`post-11K`. *(Contrast: PROMOTED ON on `banz_qwen4_runner`, `-25.2%` `MON_ARM` packets!) Receipt: `W9_GLM53_NODEB_SILICON_RECEIPT.md`."
+      }
+    ],
+    "pchain_max_bars": [
+      {
+        "source": "root SPEED_LEVERS.md@7355618:344",
+        "text": "Cap chained barriers (`0` = full step)."
+      }
+    ],
+    "pchain_preload": [
+      {
+        "source": "root SPEED_LEVERS.md@7355618:345",
+        "text": "Shadow-register preload before `FENCE`."
+      }
+    ],
+    "pchain_timeout_ms": [
+      {
+        "source": "root SPEED_LEVERS.md@7355618:346",
+        "text": "Compute-stream wait timeout in milliseconds."
+      }
+    ],
+    "pdma_4mib_double_buf": [
+      {
+        "source": "root SPEED_LEVERS.md@7355618:165",
+        "text": "Double-buffered 4 MiB PDMA H2D staging ring (~100% PCIe Gen4 x16)."
+      }
+    ],
+    "pdma_tx_bf16_add": [
+      {
+        "source": "root SPEED_LEVERS.md@7355618:153",
+        "text": "`pdma_tx0` hardware in-flight H2D BF16 ADD reduction (0 us CPU overhead on TP2)."
+      }
+    ],
+    "ple_conv_spec_rollback": [
+      {
+        "source": "root SPEED_LEVERS.md@7355618:130",
+        "text": "Atomic `(1+K)` CoW state snapshot & rollback (`false` on GLM: no PLE layer)."
+      }
+    ],
+    "ple_host_pdma_overlap": [
+      {
+        "source": "root SPEED_LEVERS.md@7355618:84",
+        "text": "Overlap async `pdma_tx0` host-DDR PLE/Engram prefetch with prior layer."
+      }
+    ],
+    "ple_overlap": [
+      {
+        "source": "root SPEED_LEVERS.md@7355618:347",
+        "text": "Batched 4x PDMA H2D + PLE prefetch overlap (alias `ple_host_pdma_overlap`)."
+      }
+    ],
+    "prefill_chunk": [
+      {
+        "source": "root SPEED_LEVERS.md@7355618:240",
+        "text": "`0` = auto chunk sizing (lets TP1 `prefill_chunk_2048=on` raise `T>=8192` to `2048`)."
+      }
+    ],
+    "prefill_chunk_2048": [
+      {
+        "source": "root SPEED_LEVERS.md@7355618:348",
+        "text": "Auto `chunk=2048` for `T>=8192` (`--prefill-chunk 0`): combined w/ shadow `64K 27.9->21.8 s (3,010 t/s, 1.282x)`, `128K 77.9->58.4 s (2,242 t/s, 1.334x)`, `31/31` bit-identical!"
+      }
+    ],
+    "prefill_fa_bf16_shadow": [
+      {
+        "source": "root SPEED_LEVERS.md@7355618:349",
+        "text": "Linear BF16 KV shadow during prefill FlashAttn (skips per-Q-tile INT4 unpack; `64K -3.50 s, 1.143x`, guarded off w/ `--no-kv-deq-buf`)."
+      }
+    ],
+    "prefill_fused_ops": [
+      {
+        "source": "root SPEED_LEVERS.md@7355618:350",
+        "text": "KEEP OFF: `0` diffs (`31/31` @ `64K`, `29/29` @ `128K`), but `-0.74%..-3.00%` slower across cold/warm `64K` & `128K` (Sec 5)."
+      },
+      {
+        "source": "root SPEED_LEVERS.md@7355618:425",
+        "text": "Keep off (`false`): `0` diffs (`31/31` @ `64K`, `29/29` @ `128K`, `8/8` passkey `472916`), but `-0.74%..-3.00%` slower across cold/warm `64K` (`21.67->22.34 s`) and `128K` (`58.38->59.67 s`). Receipt: `W7_QWEN4_CARD4_SILICON_RECEIPT.md` (Part A)."
+      }
+    ],
+    "prefill_interleave_slice": [
+      {
+        "source": "root SPEED_LEVERS.md@7355618:302",
+        "text": "Chunk slice under concurrent decode: `256 -> 1024` cuts `23K` `90 -> 23` slices (`53.6 -> 25.50 s`, `2.10x` faster!)."
+      }
+    ],
+    "prefill_pool_trim": [
+      {
+        "source": "root SPEED_LEVERS.md@7355618:351",
+        "text": "KEEP OFF (`W9-05`): `8/8` exact `472916`, no repeat-prefill recovery (`64K +2.675->+2.865 s`, `128K +8.995->+9.090 s`) and `-8.55%..-24.19%` long-ctx decode regression (Sec 5)."
+      },
+      {
+        "source": "root SPEED_LEVERS.md@7355618:426",
+        "text": "Keep off (`false`): `8/8` verbatim exact `472916`, but zero repeat-prefill recovery (`64K +2.675->+2.865 s`, `128K +8.995->+9.090 s`) and `-8.55%..-24.19%` long-ctx decode slowdown (`64K` R2 `157.09->140.25`, `128K` R1 `74.44->56.43`, R2 `105.98->96.92 t/s`). Receipt: `W9_QWEN4_CARD4_SILICON_RECEIPT.md` (Part 2A)."
+      }
+    ],
+    "prefill_seg_cache": [
+      {
+        "source": "root SPEED_LEVERS.md@7355618:303",
+        "text": "Lightweight `seg_cache` for `T <= 2048` prefill chunks."
+      }
+    ],
+    "prefix_prefill_skip": [
+      {
+        "source": "root SPEED_LEVERS.md@7355618:143",
+        "text": "Joint KV + recurrent prefix checkpoint skip (`18.80x` Qwen4 / `20.72x` GLM warm TTFT, W6; promoted `safe` in W9)."
+      }
+    ],
+    "prepared_chain": [
+      {
+        "source": "root SPEED_LEVERS.md@7355618:195",
+        "text": "Direct QMAN `sm=1` SOB+MON+FENCE chaining (`outer_bar=1`; W6 bucketing `1,284 -> 7` builds, `23.29x` ramp!). Receipt: P2/P3/W6."
+      }
+    ],
+    "preserve_thinking": [
+      {
+        "source": "root SPEED_LEVERS.md@7355618:174",
+        "text": "Policy lock: preserve prior-turn reasoning traces across multi-turn chats."
+      }
+    ],
+    "prmoe_1box": [
+      {
+        "source": "root SPEED_LEVERS.md@7355618:304",
+        "text": "Exact 1-box-per-TPC scheduling on `banz_prmoe_f8mac_fast.o`."
+      }
+    ],
+    "prmoe_expert_dedup": [
+      {
+        "source": "root SPEED_LEVERS.md@7355618:78",
+        "text": "Group batched MoE routes sharing an expert to reuse loaded FP8 tiles."
+      }
+    ],
+    "prmoe_expert_major": [
+      {
+        "source": "root SPEED_LEVERS.md@7355618:305",
+        "text": "`banz_prmoe_expert_major_f8_bf16.o` (#79, 0-ULP vs `prmoe_f8mac_fast` `flags=0`): SLM stable counting sort + 4-class snake work scheduler + VLM K=128 replay for `64<=T<=128`, boot-gated `~10.51 MiB` `s_em_ws` (pending Node B silicon proof)."
+      }
+    ],
+    "prmoe_f8mac": [
+      {
+        "source": "root SPEED_LEVERS.md@7355618:89",
+        "text": "Native FP8-MAC per-route MoE GEMV (`banz_prmoe_f8mac_fast.o`; replaces `prmoe_swz_f8` alias)."
+      },
+      {
+        "source": "root SPEED_LEVERS.md@7355618:196",
+        "text": "Native `v_f8_mac_acc32_b` MoE GEMV (`banz_prmoe_f8mac_fast.o`, `1.43-1.78x`, `109.1 t/s` exact Qwen4 `B=1`). Receipt: P3/P7 P0-2."
+      }
+    ],
+    "prmoe_f8mac_dedup_t8": [
+      {
+        "source": "root SPEED_LEVERS.md@7355618:352",
+        "text": "KEEP OFF: `-5.16%..-10.35%` (`+1.49..+2.08 ms`) slower at `T=8/16` (Sec 5)."
+      },
+      {
+        "source": "root SPEED_LEVERS.md@7355618:408",
+        "text": "Keep off (`false`): `-5.16% .. -10.35%` (`+1.49 .. +2.08 ms`) slower than `banz_prmoe_f8mac_fast.o` at `T=8/16`. VLM weight-cache traffic exceeds reuse savings at `E=256`. Receipt: `P23_R4_QWEN4_CARD4_FINALE_RECEIPT.md`."
+      }
+    ],
+    "prmoe_f8mac_grp": [
+      {
+        "source": "root SPEED_LEVERS.md@7355618:210",
+        "text": "KEEP OFF: `+0.05..+0.09 ms` & `k0=False fd=186` on Qwen4; unattached/slower on GLM (Sec 5). Receipt: W5-R2 / Audit #2A."
+      },
+      {
+        "source": "root SPEED_LEVERS.md@7355618:406",
+        "text": "Keep off (`false`): On Qwen4: `+0.05..+0.09 ms` slower than `prmoe_gu_swiglu_fp8` alone AND failed self-consistency (`ARM_C_mh_256`: `k0=False, fd=186`). On GLM-5.3: deprecated with no `flags=0x20` kernel attached; only disables overlapped MoE & shared-expert fold at `T==1`. Receipt: `W5_QWEN4_CARD4_SILICON_RECEIPT.md` (W5-R2) & Review Audit #2A P1-1."
+      }
+    ],
+    "prmoe_f8mac_reg2_t8": [
+      {
+        "source": "root SPEED_LEVERS.md@7355618:353",
+        "text": "KEEP OFF: `-8.13%` `sb1_16`, `-10.1%` `B=8`, `-3.59%` `B=16` (Sec 5)."
+      },
+      {
+        "source": "root SPEED_LEVERS.md@7355618:407",
+        "text": "Keep off (`false`): Slower across every batch: `-8.13%` `sb1_16` (`+1.690 ms`), `-10.1%` `B=8` (`+2.028 ms`), `-3.59%` `B=16` (`+1.018 ms`) vs `banz_prmoe_f8mac_fast.o`. ELF remains shipped (`f8r2=1`), lever OFF. Receipt: `W4_QWEN4_CARD4_SILICON_RECEIPT.md`."
+      }
+    ],
+    "prmoe_fp8_act": [
+      {
+        "source": "root SPEED_LEVERS.md@7355618:79",
+        "text": "Dynamic per-route FP8 activations (`1.43-1.78x` via `banz_prmoe_f8mac_fast.o`)."
+      }
+    ],
+    "prmoe_grp8_decode": [
+      {
+        "source": "root SPEED_LEVERS.md@7355618:87",
+        "text": "8-token expert reuse grouping (kept OFF; see `prmoe_f8mac_grp` in Sec 5)."
+      }
+    ],
+    "prmoe_gu_swiglu_fp8": [
+      {
+        "source": "root SPEED_LEVERS.md@7355618:211",
+        "text": "`banz_prmoe_f8mac_gu_swiglu_fp8.o` (`-40` bars Qwen4: `+11.48%` math, `+9.77%` `B=16` `643 t/s`; `-42` bars GLM: `-11.1%` `T=8` MoE, `+6.8%` `B=8`, `147.6 t/s` post-11K!). Receipt: W5-R2."
+      }
+    ],
+    "prmoe_ksplit": [
+      {
+        "source": "root SPEED_LEVERS.md@7355618:241",
+        "text": "Gate+Up `K`-split factor (`1..4`; must be `1` for `prmoe_gu_swiglu_fp8`)."
+      }
+    ],
+    "prmoe_reg2_t8": [
+      {
+        "source": "root SPEED_LEVERS.md@7355618:306",
+        "text": "KEEP OFF: `-4.9%` `B=8` (`+1.80 ms`), `-4.6%` `B=16` (`+2.61 ms`), `-1.4%` `C=16 spec` (Sec 5)."
+      },
+      {
+        "source": "root SPEED_LEVERS.md@7355618:409",
+        "text": "Keep off (`false`): Slower everywhere: `B=8 +1.80 ms (-4.9%)`, `B=16 +2.61 ms (-4.6%)`, `T=8 moe_42l +0.20 ms`, `C=16 spec -1.4%` (`413.6 -> 407.9 t/s`). Receipt: `W4_GLM53_NODEB_SILICON_RECEIPT.md`."
+      }
+    ],
+    "prmoe_swz_f8": [
+      {
+        "source": "root SPEED_LEVERS.md@7355618:77",
+        "text": "Deprecated alias for `prmoe_f8mac` (GLM emits one-time warning) / split from `qwen4_swz_f8` in Wave 9."
+      }
+    ],
+    "prompt_lookup_spec": [
+      {
+        "source": "root SPEED_LEVERS.md@7355618:134",
+        "text": "Lossless n-gram (`n=2..5`) prompt-lookup drafter (`2.85x` on code-edit hits)."
+      }
+    ],
+    "qo_fwht": [
+      {
+        "source": "root SPEED_LEVERS.md@7355618:371",
+        "text": "Alias of `qo_side_fwht` (rotate Q `+1`, inv-rotate O `-1`)."
+      }
+    ],
+    "qo_side_fwht": [
+      {
+        "source": "root SPEED_LEVERS.md@7355618:145",
+        "text": "Orthogonal FWHT-128 on Q & O instead of cached K/V (`1,841x` rotation cut)."
+      }
+    ],
+    "qwen4_gdn_mega": [
+      {
+        "source": "root SPEED_LEVERS.md@7355618:354",
+        "text": "`banz_qwen4_gdn_mega_bf16.o` 5-in-1 GDN megakernel (gated `B==1 // B>=16`: `+7.66%` `B=16`, `0` diff)."
+      }
+    ],
+    "qwen4_gdn_mega_v8": [
+      {
+        "source": "root SPEED_LEVERS.md@7355618:355",
+        "text": "KEEP OFF: `-1.92%` (`+0.372 ms`) slower on DF2 verify (`352.3 vs 359.2 t/s`; Sec 5)."
+      },
+      {
+        "source": "root SPEED_LEVERS.md@7355618:414",
+        "text": "Keep off (`false`): `0` diffs, but slower on DF2 `T=8` verify: `-1.92%` (`+0.372 ms`, `352.30 vs 359.21 t/s`) for `v8` and `-2.94%` (`+0.580 ms`, `348.65 vs 359.21 t/s`) for `v8_v2`. *(Keep `qwen4_gdn_mega=on` gated to `B==1 // B>=16` decode!) Receipt: `W4_QWEN4_CARD4_SILICON_RECEIPT.md`."
+      }
+    ],
+    "qwen4_gdn_mega_v8_v2": [
+      {
+        "source": "root SPEED_LEVERS.md@7355618:356",
+        "text": "KEEP OFF: `-2.94%` (`+0.580 ms`) slower on DF2 verify (`348.7 vs 359.2 t/s`; Sec 5)."
+      }
+    ],
+    "qwen4_swz_f8": [
+      {
+        "source": "root SPEED_LEVERS.md@7355618:90",
+        "text": "Legacy Qwen4 SWZ256 MoE layout (NO-GO, hard-refused fail-closed)."
+      }
+    ],
+    "raw_fence_spin": [
+      {
+        "source": "root SPEED_LEVERS.md@7355618:64",
+        "text": "Poll volatile 64-bit `host_fence_counters` directly in userspace (~2 ns) vs ioctl."
+      }
+    ],
+    "reasoning_effort": [
+      {
+        "source": "root SPEED_LEVERS.md@7355618:175",
+        "text": "Policy lock: default `high` (`xhigh -> max` wire auto-map on GLM)."
+      }
+    ],
+    "resident_hot_swap": [
+      {
+        "source": "root SPEED_LEVERS.md@7355618:69",
+        "text": "Keep `.bnzw` arena resident while hot-reloading TPC ELFs (`3.98 ms` 28-ELF swap)."
+      }
+    ],
+    "roce_deterministic": [
+      {
+        "source": "root SPEED_LEVERS.md@7355618:372",
+        "text": "Deterministic fixed-order FP32 RNE RoCEv2 (`T=4K +5.2%`, `5,602 t/s`, `0` rank diffs; named `det_roce_ar` on GLM)."
+      }
+    ],
+    "roce_min_bytes": [
+      {
+        "source": "root SPEED_LEVERS.md@7355618:218",
+        "text": "Hybrid AllReduce crossover: `< threshold` uses `FastArShm`, `>= threshold` uses Direct RoCEv2 (`roce_min_bytes=0` disproven). Receipt: P3/W4."
+      }
+    ],
+    "roce_skip_redundant_votes": [
+      {
+        "source": "root SPEED_LEVERS.md@7355618:307",
+        "text": "KEEP OFF in W9 rollout (`W9-08`): clean isolated CLI win (`ar_90 -3.7%`, `11.9K -140 ms`, `spb16 +1.0%`, `0` `[ROCE WARN]`); pending isolated 1-arm HTTP check (Sec 5)."
+      },
+      {
+        "source": "root SPEED_LEVERS.md@7355618:429",
+        "text": "Keep off (`false`): Clean isolated CLI win (`ar_90 6.237->6.007 ms [-3.7%]`, `spb16 390.11->393.84 [+1.0%]`, `11.9K 9,004->8,864 ms [-140 ms]`, `roce_det_runtime_failed=0`), kept `off` in Wave-9 rollout pending isolated 1-arm HTTP check (HTTP only ran stacked with `W9-07`). Receipt: `W9_GLM53_NODEB_SILICON_RECEIPT.md`."
+      }
+    ],
+    "roce_zero_copy_post": [
+      {
+        "source": "root SPEED_LEVERS.md@7355618:308",
+        "text": "Zero-copy RDMA post when `direct_scaleup_nic=on`."
+      }
+    ],
+    "sampled_spec_verify": [
+      {
+        "source": "root SPEED_LEVERS.md@7355618:309",
+        "text": "Exact position-keyed seeded speculative verify for `temperature > 0` requests."
+      }
+    ],
+    "skip_crc": [
+      {
+        "source": "root SPEED_LEVERS.md@7355618:197",
+        "text": "Alias of `skip_load_crc` (`2.10 s` vs `6.03 s` 8T CRC32). Receipt: Gate E."
+      }
+    ],
+    "skip_load_crc": [
+      {
+        "source": "root SPEED_LEVERS.md@7355618:162",
+        "text": "Skip per-tensor CRC32 during warm `.bnzw` load (`2.10 s` / `18.87 GB/s`, Gate E)."
+      }
+    ],
+    "slim_decode_splitkv_short": [
+      {
+        "source": "root SPEED_LEVERS.md@7355618:146",
+        "text": "`<24 KiB` `banz_decode_slim_splitkv_bf16.o` for `ctx < 2048` (`2.54x` smaller)."
+      }
+    ],
+    "slim_decode_swiglu_elf": [
+      {
+        "source": "root SPEED_LEVERS.md@7355618:88",
+        "text": "`<24 KiB` `banz_decode_slim_swiglu_f8.o` (`3.02x` smaller, `-0.09..-0.26 ms/step` exact)."
+      }
+    ],
+    "slim_splitkv_short": [
+      {
+        "source": "root SPEED_LEVERS.md@7355618:198",
+        "text": "Alias of `slim_decode_splitkv_short` (`-0.27..-0.53 ms` `ctx < 2048`). Receipt: P4/P5."
+      }
+    ],
+    "slim_swiglu": [
+      {
+        "source": "root SPEED_LEVERS.md@7355618:199",
+        "text": "Alias of `slim_decode_swiglu_elf` (`-0.09..-0.26 ms/step`). Receipt: P4/P5."
+      }
+    ],
+    "spec_sampled_verify": [
+      {
+        "source": "root SPEED_LEVERS.md@7355618:357",
+        "text": "Exact seeded sampling-compatible DFlash2/prompt-lookup verify (`sampled_spec_verify` on GLM)."
+      }
+    ],
+    "split_half_ar": [
+      {
+        "source": "root SPEED_LEVERS.md@7355618:219",
+        "text": "Full-duplex pipelined Split-Half AllReduce mirror of `split_half_mme_ar`. Receipt: P2/P3."
+      }
+    ],
+    "split_half_ar_min_bytes": [
+      {
+        "source": "root SPEED_LEVERS.md@7355618:373",
+        "text": "Minimum bytes/rank (`256 KiB`) for `split_half_ar` (`split_half_min_bytes` on GLM)."
+      }
+    ],
+    "split_half_min_bytes": [
+      {
+        "source": "root SPEED_LEVERS.md@7355618:310",
+        "text": "Minimum bytes/rank (`256 KiB`) for `split_half_ar` pipelining."
+      }
+    ],
+    "split_half_mme_ar": [
+      {
+        "source": "root SPEED_LEVERS.md@7355618:154",
+        "text": "Micro-pipeline split-half `O_proj`/`down_proj` MME with AllReduce overlap."
+      }
+    ],
+    "splitkv_force_splits": [
+      {
+        "source": "root SPEED_LEVERS.md@7355618:374",
+        "text": "Override Split-KV partition count (`0` = auto; `1..24`)."
+      }
+    ],
+    "splitkv_int4": [
+      {
+        "source": "root SPEED_LEVERS.md@7355618:375",
+        "text": "Alias of `splitkv_int4_inline`."
+      }
+    ],
+    "splitkv_int4_inline": [
+      {
+        "source": "root SPEED_LEVERS.md@7355618:144",
+        "text": "24-TPC inline-INT4 Split-KV attention (`-DSKV_NO_L0CS`, Mode 0 GQA / Mode 1 MLA)."
+      }
+    ],
+    "splitkv_l0_cache": [
+      {
+        "source": "root SPEED_LEVERS.md@7355618:376",
+        "text": "256B L0 coalescing on packed INT4 KV loads."
+      }
+    ],
+    "sram_arena_persist": [
+      {
+        "source": "root SPEED_LEVERS.md@7355618:117",
+        "text": "Persistent 48 MiB on-chip SRAM arena above 64 KiB bottom guard."
+      }
+    ],
+    "sram_hot_act": [
+      {
+        "source": "root SPEED_LEVERS.md@7355618:311",
+        "text": "Pin hot decode activations + 2048-tok MLA KV deq in 48 MiB SRAM."
+      }
+    ],
+    "sram_hot_expert_pin": [
+      {
+        "source": "root SPEED_LEVERS.md@7355618:118",
+        "text": "Pin hot routed MoE expert tiles in SRAM when headroom allows."
+      }
+    ],
+    "sram_hot_pin": [
+      {
+        "source": "root SPEED_LEVERS.md@7355618:242",
+        "text": "Pin hot BF16 weights in remaining free SRAM (skips FlashAttn window when `max_m < 128`)."
+      }
+    ],
+    "sram_lm_head_shortlist": [
+      {
+        "source": "root SPEED_LEVERS.md@7355618:101",
+        "text": "Pin hot-token FP8 `lm_head` shortlist rows inside 48 MiB SRAM arena."
+      }
+    ],
+    "sram_resident_gdn_state": [
+      {
+        "source": "root SPEED_LEVERS.md@7355618:554",
+        "text": "NO-GO: NO-GO: 60 MiB > 48 MiB SRAM."
+      }
+    ],
+    "sram_scratch": [
+      {
+        "source": "root SPEED_LEVERS.md@7355618:200",
+        "text": "Alias of `sram_arena_persist` (47.998 MiB persistent SRAM arena). Receipt: P2."
+      }
+    ],
+    "static_qman_5edma": [
+      {
+        "source": "root SPEED_LEVERS.md@7355618:119",
+        "text": "5 `compute_edma` Static QMAN prefetch (NO-GO `-22%`, default flipped `false` in Wave 9)."
+      },
+      {
+        "source": "root SPEED_LEVERS.md@7355618:404",
+        "text": "Keep off (`false`): `-22%` regression on live silicon; explicitly set `false` in both shipped `models/*.json`. Receipt: Pass-3/4/6 live."
+      }
+    ],
+    "sub4_weight_unpack": [
+      {
+        "source": "root SPEED_LEVERS.md@7355618:102",
+        "text": "Policy-locked OFF (Audit #32 `P1-1` moved `safe -> experimental` for full-FP8 default)."
+      }
+    ],
+    "swz_f8": [
+      {
+        "source": "root SPEED_LEVERS.md@7355618:243",
+        "text": "KEEP OFF: corrupts decode with `prepared_chain=off` (`cos=0.721`), loses `98.0 vs 109.1 t/s` with `on` (`max_err 36,079 vs 1.425`)."
+      },
+      {
+        "source": "root SPEED_LEVERS.md@7355618:419",
+        "text": "Keep off (`false`): Corrupts decode when `prepared_chain=off` (`cos=0.721`) and loses to `prmoe_f8mac` even with `prepared_chain=on` (`98.0 vs 105.9-109.11 t/s`, `max_err 36,079 vs 1.425`). Receipt: `AUDIT_VET_P7_PERF_INQUISITOR.md` (`P0-2`)."
+      }
+    ],
+    "system_prefix_checkpoint": [
+      {
+        "source": "root SPEED_LEVERS.md@7355618:212",
+        "text": "Multi-point `system+tools` boundary checkpoint (`BANZ_SYSTEM_PREFIX_CHECKPOINT`, `sys_ckpt_ends`). GLM-5.3 TP4 PROMOTED ON (W7/W8.1): `31.5x` brand-new-session Turn-1 (`14.43 s -> 458 ms`, `99.94%` cached). Qwen4 TP1 PROMOTED ON (Wave 9): `fast_mme` UAF 100% closed (`16/16` stress across `32K/B=4` & `131K/B=16`, `0` faults), `51.76x` brand-new 22K HTTP Turn-1 (`6,304.1 -> 121.8 ms`, `99.94%` cached), `80.29%` cross-repo `ckpt1=17,715` hit (`1,852.5 ms`) (`W9_QWEN4_CARD4_SILICON_RECEIPT.md`). Receipt: W7 (GLM) / W9 (Q1)."
+      }
+    ],
+    "tdp_600w_lock": [
+      {
+        "source": "root SPEED_LEVERS.md@7355618:70",
+        "text": "Lock HL-225 OAM cards to 600W P0 TDP via HLML for stable sustained clocks."
+      }
+    ],
+    "thinking_always_on": [
+      {
+        "source": "root SPEED_LEVERS.md@7355618:173",
+        "text": "Force reasoning/thinking enabled on every request."
+      }
+    ],
+    "topk64_fast": [
+      {
+        "source": "root SPEED_LEVERS.md@7355618:553",
+        "text": "NO-GO: NO-GO on Qwen4 B=32 parity."
+      }
+    ],
+    "tpc_icache_prefetch": [
+      {
+        "source": "root SPEED_LEVERS.md@7355618:550",
+        "text": "NO-GO: permanent NO-GO: QMAN stall."
+      }
+    ],
+    "tpc_two_boxes": [
+      {
+        "source": "root SPEED_LEVERS.md@7355618:68",
+        "text": "ARC `enable_two_boxes` (OFF: exact 1-box-per-TPC is `-0.52 ms` Qwen4 / `-3.05 ms` GLM)."
+      }
+    ],
+    "two_lane_directwave": [
+      {
+        "source": "root SPEED_LEVERS.md@7355618:66",
+        "text": "Two-lane DirectWave draft/verify overlap across dual streams (pending SOB gate)."
+      }
+    ],
+    "uniform_tail_verify": [
+      {
+        "source": "root SPEED_LEVERS.md@7355618:312",
+        "text": "Uniform tail padding for batched verify chains."
+      }
+    ],
+    "unify_dflash2_skv_splits": [
+      {
+        "source": "root SPEED_LEVERS.md@7355618:377",
+        "text": "Unify Split-KV split counts during DFlash2 verify (eliminates token-60 1-ULP diff; requires `df2_ready`)."
+      }
+    ],
+    "verify_sched_overlap": [
+      {
+        "source": "root SPEED_LEVERS.md@7355618:358",
+        "text": "0-ULP verify co-scheduling (`-0.01..-0.02 ms`, noise-floor `+0.04%..+0.06%`; kept `off` for simplicity)."
+      }
+    ],
+    "warm_icache": [
+      {
+        "source": "root SPEED_LEVERS.md@7355618:201",
+        "text": "Alias of `warm_tpc_icache` (`TPC_CMD 0x0E` vs `0x0F`). Receipt: P2."
+      }
+    ],
+    "warm_tpc_icache": [
+      {
+        "source": "root SPEED_LEVERS.md@7355618:59",
+        "text": "Keep 64 KiB TPC L1 I-cache warm across dispatches; invalidate on epoch change."
+      }
+    ],
+    "wy_chunk_size": [
+      {
+        "source": "root SPEED_LEVERS.md@7355618:202",
+        "text": "Parallel WY chunk width: `C=64` for GDN scalar decay, `C=16` for KDA (`7.87-8.02x` faster than `C=64`!). Receipt: P5/W6."
+      }
+    ],
+    "wy_min_t": [
+      {
+        "source": "root SPEED_LEVERS.md@7355618:244",
+        "text": "Minimum token count crossover for parallel WY GDN prefill (`>= 16`)."
+      }
+    ],
+    "wy_prefill": [
+      {
+        "source": "root SPEED_LEVERS.md@7355618:245",
+        "text": "Parallel WY `C=64` GDN prefill (`18.09x` vs serial TPC; odd-tail split `P6-04`)."
+      }
+    ],
+    "wy_prewarm": [
+      {
+        "source": "root SPEED_LEVERS.md@7355618:313",
+        "text": "Init-time prewarm of WY plans (`off`: avoids post-WY SCAL pool starvation)."
+      }
+    ]
+  },
+  "switches": {
+    "BANZ_CHAIN_RECORD_DIR": [
+      {
+        "source": "engine/include/banz/core/chain/chain_record.hpp:1-13, :52-55; hook engine/src/hw_direct_scal.cpp:4603",
+        "text": "Chain recorder: with a folder set, every chain the card compiles goes to <dir>/chains_p<pid>_t<tid>.jsonl (engine, waits, signal slot, address ranges per op) and kernel uploads to kernels_p<pid>.tsv, for tools/chain_hazard_check.py. Unset: one static bool, no cost."
+      }
+    ],
+    "BANZ_CHAIN_RECORD_EVERY": [
+      {
+        "source": "engine/include/banz/core/chain/chain_record.hpp:11-13, :33, :42-55",
+        "text": "Recorder sampling: after the skip, one chain in N is written (default 1; 0 counts as 1), so the cap spans a long run."
+      }
+    ],
+    "BANZ_CHAIN_RECORD_MAX": [
+      {
+        "source": "engine/include/banz/core/chain/chain_record.hpp:11-13, :32, :42-55",
+        "text": "Recorder cap: at most N chains written a thread (default 4000)."
+      }
+    ],
+    "BANZ_CHAIN_RECORD_SKIP": [
+      {
+        "source": "engine/include/banz/core/chain/chain_record.hpp:11-13, :31, :42-55",
+        "text": "Recorder skip: the first N chains a thread are not written (default 0), to step over boot and warm up."
+      }
+    ],
+    "BANZ_CORE_DECODER_CARD_PICK": [
+      {
+        "source": "engine/include/banz/core/decoder/card_pick.hpp:2-9",
+        "text": "1: one launch behind the head finds the largest value of every logits row on the card, so a greedy row reads a few bytes back in place of its whole vocabulary, which the host then scaled and searched. Same token (first id of the largest value, none for a row that is not finite); rows that are drawn are read back as before. No card run yet (lane musestep 12-26)"
+      }
+    ],
+    "BANZ_CORE_DECODER_KEY_QUARTERS": [
+      {
+        "source": "engine/include/banz/core/decoder/decoder_matrix_attn.hpp:48",
+        "text": "1: a step of the row decoder whose longest chat is past 4,096 keys is planned for the next quarter of a power of two (5,120, 6,144, 7,168, 8,192, 10,240 ...) in place of the next power, so its full layers score at most a quarter more keys than there are. Same results but for rounding. A long prompt builds up to four step sizes where it built one (host time and card memory for their chains). Needs BANZ_CORE_DECODER_MATRIX_ATTN. No card run yet (lane museprompt 12-26)"
+      }
+    ],
+    "BANZ_CORE_DECODER_MATRIX_ATTN": [
+      {
+        "source": "engine/include/banz/core/decoder/decoder_matrix_attn.hpp:1-12",
+        "text": "1: a row decoder's attention runs on the matrix engine (scores and sums) with the 4 bit pages widened on chip, one copy of the keys for 16 prompt rows of a chat; anything else keeps the vector launches. Values differ in rounding only. Start line per step size: decoder matrix attention. Card session mf1 12-25. pick: the same by measured prices: a launch of single rows keeps the vector form where that is cheaper, a whole window fits in one tile, steps of up to 24 rows are padded to full waves; no card run yet"
+      }
+    ],
+    "BANZ_CORE_DECODER_MATRIX_CUT": [
+      {
+        "source": "engine/include/banz/core/decoder/decoder_joins.hpp:9-11",
+        "text": "<rows>:<outputs>[:<least bytes>]: in the chains of a step an FP8 matrix product of at most <rows> rows runs as pieces of <outputs> outputs side by side, when a piece reads at least <least bytes> of weights (default 6 MiB). The weights stay where they are. Start line: decoder matrix cut. 1:1024 won 37 us a layer on the card bench mb2 at one row and lost at 8 and 16 rows. No session yet (lane musefast2 12-25)"
+      }
+    ],
+    "BANZ_CORE_DECODER_MERGE_LINES": [
+      {
+        "source": "engine/include/banz/core/decoder/decoder_matrix_attn.hpp:36",
+        "text": "1: the merge of a matrix attention wave takes 16 query heads a vector and visits only the readers with keys in that wave, from its own kernel build (banz_grouped_mme_lines_fp4_bf16); the masks of blocks every row reads whole are written without reading each row. In place of 4 byte reads that stall a core of the card. Where the heads of a key head are no multiple of 16 or a row is free the old merge stays. Sums may round otherwise. The start line of a step size ends with merges by lines. Simulator: 7,000 to 8,400 cycles a wave against 30,000 to 77,000. No card run yet (lane museprompt 12-26)"
+      }
+    ],
+    "BANZ_CORE_DECODER_MERGE_SPREAD": [
+      {
+        "source": "engine/include/banz/core/decoder/decoder_matrix_attn.hpp:32",
+        "text": "1: the merge of a matrix attention wave runs in boxes that put the heads of the units with items on all cores (a unit of 256 heads was one box, so 3 to 6 of 24 cores worked in a prompt step). Same launches, same results. The start line of a step size ends with merges spread. No card run yet (lane musefast2 12-25)"
+      }
+    ],
+    "BANZ_CORE_DECODER_PIECE_ATTN": [
+      {
+        "source": "engine/include/banz/core/decoder/decoder_matrix_attn.hpp:45-46",
+        "text": "1 (with BANZ_CORE_DECODER_MATRIX_ATTN): the prompt rows of a chat run as whole pieces on the matrix engine: up to 256 rows read one copy of their keys and values, widened once, where every 16 rows widened their own; a new weigh pass whose tiles join without rounding. Values differ in rounding only. Beside pieces the rows that write read the keys of their own chats, not the prompt's. The start line of a step size names a piece of n rows. Card bench pf1 12-26, M: 256 rows in one full layer 76.2 to 9.24 ms at 102,400 keys, 1.63 to .31 at 2,304; session mc3 (lane mg3build) runs the whole model"
+      }
+    ],
+    "BANZ_CORE_DECODER_SHARED_CHECKS": [
+      {
+        "source": "engine/include/banz/core/decoder/shared_checks.hpp:2-10",
+        "text": "1: in a step whose rows all get logits, the rows a chat checks (its last token and its drafts) read their keys as groups of 2, 4, 8 or 16 rows, as prompt rows do, in place of one copy of the keys a row; the group size with the fewest waves is taken, groups are filled with copies. Values differ in rounding only, as between a prompt piece and single rows. With BANZ_CORE_DRAFT_PRICE the drafts of a chat are weighed by whole groups. Start line: decoder matrix attention names the readers. No card run yet (lane musestep 12-26)"
+      }
+    ],
+    "BANZ_CORE_DECODER_STEP_FORMS": [
+      {
+        "source": "engine/include/banz/core/decoder/step_forms.hpp:19",
+        "text": "a folder of form files a tuner wrote (docs/FOUNDRY.md): at the start each decoder step size is built in the form of the file that has its launches, else by the rules of the nearest file on its own launches (places, order, waits, kernel builds, streams, submits), every form proved; what does not fit runs as today, with a line why. Empty: off"
+      }
+    ],
+    "BANZ_CORE_DECODER_STEP_FORMS_CHECK": [
+      {
+        "source": "engine/include/banz/core/decoder/step_forms.hpp:21",
+        "text": "1 (with BANZ_CORE_DECODER_STEP_FORMS): at the start each form runs beside today's chains over the same rows and is only used when it leaves the same bytes, logits and chat memory; fast: and when its shortest run of three is not longer than today's. 0: off"
+      }
+    ],
+    "BANZ_CORE_DECODER_STEP_LEVELS": [
+      {
+        "source": "engine/include/banz/core/decoder/decoder_chain.hpp:41-42",
+        "text": "1: in the chains of a step, launches that share no memory join one barrier group (the four projections of a layer, then their four scales, then the norms), in place of one launch at a time. Same launches, same results. Start line: decoder step levels. No card run yet (lane musefast2 12-25)"
+      }
+    ],
+    "BANZ_CORE_DECODER_WARM": [
+      {
+        "source": "engine/include/banz/core/decoder/decoder_warm.hpp:31-32",
+        "text": "a number of prompt tokens (1100): the row decoder server builds the launch chains of the step sizes a prompt of that length and 1 to all chats meet, before it is ready. A new size otherwise costs its first chat 0.05 to 0.14 s (M on the host; 0.42 of the 0.94 s first word of one chat in ap1, D). Costs 2.6 s of start and 1.3 GiB of card memory for 29 sizes at 16 chats (M on the host). Start line: decoder warm. No card run yet (lane musefast2 12-25)"
+      }
+    ],
+    "BANZ_CORE_DECODER_WHOLE_STEPS": [
+      {
+        "source": "engine/include/banz/core/decoder/decoder_matrix_attn.hpp:49-53",
+        "text": "1 (with BANZ_CORE_DECODER_PIECE_ATTN): a prompt step that nobody reads is whole pieces of 256 rows: its first row reads its keys with the piece, not once more alone, and copies of the last row fill a last piece, so it stays one piece. The matrix engine goes over the weights once for 256 rows, twice for the 257 of today's step. A bucket of keys builds its chains once, not twice. Values differ in rounding only. The start line says prompt steps while nobody writes. No card run yet (lane museread 12-26, session mr1)"
+      }
+    ],
+    "BANZ_CORE_DECODER_WHOLE_WAVES": [
+      {
+        "source": "engine/include/banz/core/decoder/shared_checks.hpp:22-28",
+        "text": "1 (with BANZ_CORE_DECODER_SHARED_CHECKS): in a step in which some chats check drafts in groups, the rows of the other chats, each read alone, are filled up with copies to whole waves of the matrix attention, at most a row a chat: 6, 12 or 16 for a model with 2 key heads and 16 chats, where every count of 1 to 8 had its own step size and its own image to build (14 us a launch, 50 to 100 ms a build beside a prompt, D). A wave takes as long half empty. Same bytes as without (test). Start line: decoder whole waves. Replay (E, 64 runs of 12 and 15 writers beside 30,000 tokens, with blocks of 2 plain steps in BANZ_CORE_PROMPT_OWED): builds 76 to 41 and 91 to 52, longest pause in the mean .51 to .43 and .54 to .51 s. No card run yet (lane musesix 12-26, session mb7)"
+      }
+    ],
+    "BANZ_CORE_DRAFTER_MATRIX_ATTN": [
+      {
+        "source": "engine/include/banz/core/decoder/decoder_matrix_attn.hpp:38",
+        "text": "1: a block drafter's attention runs on the matrix engine too, the rows of a chat's block as one group over one copy of the keys, in place of the vector form that reads them for every row. Values differ in rounding only, so a draft may differ at near ties; the checked text does not depend on which drafts are guessed, but on the size of the checking step. Start line: draft matrix attention. No card run yet (lane musestep 12-26)"
+      }
+    ],
+    "BANZ_CORE_DRAFTER_SEAT_SIZES": [
+      {
+        "source": "engine/include/banz/core/decoder/decoder_matrix_attn.hpp:46-48",
+        "text": "1: a block drafter's call for 3, 5 to 6 or 9 to 12 chats runs at 3, 6 or 12 blocks in place of 4, 8 or 16, whose last ones are copies. A call for 9 to 16 chats took 28.8 to 29.2 ms, for 8 15.2 (M, mt2b), so 12 blocks should take about 22 (D): 6 percent of the writing step of 12 chats that all draft, nothing at 1, 2, 4, 8 and 16. The drafts of a chat are the same but for rounding (test against the reference). Start line: draft sizes. No card run yet (lane musesix 12-26, session mb7)"
+      }
+    ],
+    "BANZ_CORE_DRAFT_BESIDE": [
+      {
+        "source": "engine/include/banz/core/serve/beside_writers.hpp:1-10",
+        "text": "1 (with BANZ_CORE_DRAFT_PRICE, BANZ_CORE_DECODER_SHARED_CHECKS and BANZ_CORE_DECODER_PIECE_ATTN on a row decoder's own drafter): writers check drafts in a step that also reads a prompt's pieces, so many as raise the mean speed of all chats, the reading ones counted; and where the drafter gives none, no rows are held back for them, so the prompt's piece keeps its size at 14 chats and more. Unset or 0: one token a writer beside a prompt. Replay of session mr1's step times, 4 writers beside 60,000 tokens: 77 to 138 tok/s together, the prompt's first word 52 to 87 s (E). No card run yet (lane musebeside 12-26, session mb1)"
+      }
+    ],
+    "BANZ_CORE_DRAFT_CHATS": [
+      {
+        "source": "engine/include/banz/core/serve/draft_chats.hpp:1-6",
+        "text": "a count n from 1 to 64: no chat drafts in a step in which more than n chats write, whatever the drafter's own rule, BANZ_CORE_DRAFT_ROWS or BANZ_CORE_DRAFT_PRICE would give; at n and below they plan as without it, so drafts come back when chats leave. For drafts that give a little more together at many chats and take it from the slowest one (md1d, mu35). Unset, empty or 0: off. Start line [DRAFT_CHATS] on, then one line at the first step held plain. No card run yet"
+      }
+    ],
+    "BANZ_CORE_DRAFT_DRAWN": [
+      {
+        "source": "engine/include/banz/core/serve/draft_drawn.hpp:1-9",
+        "text": "1: a row decoder's own drafter gives drafts to chats that draw their words (temperature above 0) too, by BANZ_CORE_DRAFT_ROWS or BANZ_CORE_DRAFT_PRICE and under BANZ_CORE_DRAFT_CHATS like a greedy chat. The core's check keeps the drafter's pick by its chance under the chat's settings and else draws from the rest, so the words keep the shares of drawing without drafts, but one seed writes another text than without. Never for a chat with a vocabulary mask or an answer format. turns: off and on take turns from one group of chats to the next, for a test in one start. Unset, empty or 0: off. Start line [DRAFT_DRAWN] on. No card run yet (lane musedraw 12-25)"
+      }
+    ],
+    "BANZ_CORE_DRAFT_PRICE": [
+      {
+        "source": "engine/include/banz/core/serve/draft_prices.hpp:1-22",
+        "text": "1: with BANZ_CORE_DRAFT_ROWS on a row decoder's own drafter, that table is only the start: the drafts of each chat follow the measured times of steps and draft calls by the size they run at and the drafts each chat kept, so they go to the chats that keep them. Drafts must gain 5 percent over plain steps; tries on chats without drafts take at most 2 percent of the time. The size of a step then depends on measured times, so a greedy text may part between two runs at near ties. No card run yet"
+      }
+    ],
+    "BANZ_CORE_EXCHANGE_3LINK_MIN_BYTES": [
+      {
+        "source": "engine/include/banz/core/exchange_plan.hpp:132-164",
+        "text": "Non-negative uint32 byte threshold overriding ExchangeWire::single_link_below_bytes, kSob single-link threshold, and direct RoCE single-link threshold (unset or invalid leaves defaults unchanged; 0 forces all provisioned links)."
+      }
+    ],
+    "BANZ_CORE_EXCHANGE_FP32": [
+      {
+        "source": "engine/src/core/exchange_chain.cpp:225-228",
+        "text": "1: the core exchange chain reduces FP32 on the wire with banz_fp32_sumw_ordered over the group in rank order (any card count 2 to 8); anything else keeps the BF16 op. Read on every emit, exactly \"1\"."
+      }
+    ],
+    "BANZ_CORE_FUSED_ROW_QUANT_F8": [
+      {
+        "source": "engine/include/banz/core/decoder/decoder_joins.hpp:13-29",
+        "text": "1 or on: a row decoder runs an output gate, or a residual add with its norm, and the FP8 row quant behind it as one launch, and logs once a step size how many fused. The rows between the two are not rounded to BF16, so results are near and not byte equal. With part norms of BANZ_CORE_FUSE_LAUNCHES only the final norm is left to fuse beside the gates (the others already hold a post norm, which no fused kernel does): 53 launches a step less at 52 layers, 156 less without that part. A missing kernel is named in the log and its pairs stay two launches. The engine's kernel table also holds both kernels' arguments. Host tests and a plan without a card only, no card run"
+      }
+    ],
+    "BANZ_CORE_FUSE_LAUNCHES": [
+      {
+        "source": "engine/include/banz/core/step_fusions.hpp:1-10",
+        "text": "A layer with norms before and after each block runs five vector launches in place of nine: post norm, residual add and next pre norm in one, the weightless q and k norm with the rope turn, the output gate inside the decode launch. 1 is all three, a list picks parts, unset or 0 leaves the graph as it was. Other models keep their graph with the switch on. No card run yet (lane musenorm 12-25)"
+      },
+      {
+        "source": "engine/include/banz/core/step_fusions.hpp:7-10",
+        "text": "A part by its name only, not in 1: quant cuts the SwiGLU and FP8 codes of each row over the cores, two launches in place of one, same bytes (row decoder; 168,827 to 2,560 cycles at one row in the simulator, no card run yet, lane musefast 12-25)"
+      },
+      {
+        "source": "engine/include/banz/core/step_fusions.hpp:9-10",
+        "text": "A part by its name only, not in 1: act is quant, and at steps of 12 rows and more the scales of the gate and up matrix, SwiGLU and the FP8 codes run as one launch in place of three, same bytes (row decoder). Start line: decoder joins. No card run yet (lane musefast2 12-25)"
+      },
+      {
+        "source": "engine/include/banz/core/step_fusions.hpp:11",
+        "text": "A part by its name only, not in 1: plain gives the row quants without SwiGLU a kernel of their own, same bytes (5,864 to 2,532 cycles a row of 6,656 in the simulator; row decoder). No card run yet (lane musefast2 12-25)"
+      }
+    ],
+    "BANZ_CORE_KEY_SEARCH_B2B": [
+      {
+        "source": "engine/include/banz/core/key_search/mme_indexer.hpp:136",
+        "text": "Model-agnostic alias for back-to-back key search dispatch; falls back to the legacy switch when unset."
+      }
+    ],
+    "BANZ_CORE_KEY_SEARCH_CAND": [
+      {
+        "source": "engine/include/banz/core/key_search/mme_indexer.hpp:142",
+        "text": "Model-agnostic alias for candidate-list key search path; falls back to the legacy switch when unset."
+      }
+    ],
+    "BANZ_CORE_KEY_SEARCH_CAUSAL_SKIP": [
+      {
+        "source": "engine/include/banz/core/key_search/mme_indexer.hpp:130",
+        "text": "Model-agnostic alias for causal upper-triangle tile skip in key search; falls back to the legacy switch when unset."
+      }
+    ],
+    "BANZ_CORE_KEY_SEARCH_MIN_ROWS": [
+      {
+        "source": "engine/include/banz/core/key_search/mme_indexer.hpp:96",
+        "text": "Model-agnostic minimum row threshold (64..4096) for MME key search; falls back to the legacy switch when unset."
+      }
+    ],
+    "BANZ_CORE_KEY_SEARCH_MME_INDEXER": [
+      {
+        "source": "engine/include/banz/core/key_search/mme_indexer.hpp:89",
+        "text": "Model-agnostic opt-in switch (off by default) for the BF16 MME key search indexer; falls back to the legacy switch when unset."
+      }
+    ],
+    "BANZ_CORE_KEY_SEARCH_R_TILE": [
+      {
+        "source": "engine/include/banz/core/key_search/mme_indexer.hpp:106",
+        "text": "Model-agnostic row-tile override (64, 128, or 256; 0 = auto) for MME key search; falls back to the legacy switch when unset."
+      }
+    ],
+    "BANZ_CORE_KEY_SEARCH_S_TILE": [
+      {
+        "source": "engine/include/banz/core/key_search/mme_indexer.hpp:116",
+        "text": "Model-agnostic sequence-tile cap (128, 256, 512, or 1024) for MME key search; falls back to the legacy switch when unset."
+      }
+    ],
+    "BANZ_CORE_ONCARD_SAMPLE": [
+      {
+        "source": "engine/include/banz/core/decoder/oncard_sample.hpp:2-15",
+        "text": "1 or on: the row decoder launches core_argmax_part_f32 and core_argmax_finish_i32 behind the head of every step size and reads one id (4 bytes) a greedy row in place of its whole vocabulary; rows whose logits a caller asks for are read back as before. It takes the place of BANZ_CORE_DECODER_CARD_PICK, which reads three lists of 24 parts a row, when both are on. On one rank only: with more ranks, a missing kernel or no room the log says why once a step size, and the other card pick or the host finds the tokens. A value that is not a number never wins and a row without any gives token 0, where the host names none. Host tests and a plan of a full model without a card only, no card run"
+      }
+    ],
+    "BANZ_CORE_PACK_VIEW": [
+      {
+        "source": "engine/src/load/pack_view.cpp:172-180",
+        "text": "1: a pack built for W cards is read by 2W, 3W ... cards through a view (TP halves from file r / 2, experts e % 8 == r from file r % 4, whole tensors keep their CRC32) when the card world is a multiple of the pack world and at least twice it; the runner log names each plan."
+      }
+    ],
+    "BANZ_CORE_PROMPT_OWED": [
+      {
+        "source": "engine/include/banz/core/serve/owed_rate.hpp:1-20",
+        "text": "1 (with BANZ_CORE_DRAFT_BESIDE): the oldest prompt that is read beside writing chats gets at least the rows it would have by now in plain steps, kept by the clock: 2 steps of every 64 (4 until 12-26, release mg5: a block without drafts is a pause) run as without the switch and time that rate, no price table is asked. All others take 128 rows of one prompt. While the oldest has its rows: the shortest first, drafts for half the writers; behind: the oldest first, drafts for a quarter. Writers have their drafts in turns, a question that waited .75 of the time plain steps would need for it goes first. Drafts go beside 128 rows only. Replaces the order of BANZ_CORE_SHORT_BESIDE beside writers. Unset or 0: no bound. The form before (session mb5, M, 30,000 tokens, 1, 2, 4, 8, 12, 15 writers): first word .87, 1.01, .99, .85, .59, under .65 of today's, writers 1.75, 1.56, 1.45, 1.02, .98, .96 times as fast, but FAILED: a pause of .65 s against .56, the slowest of 12 writers 1.7 tok/s against 4.8, a question that waited 13.1 s against 7.1. This form in the replay (E): first word .64 to 1.07, slowest writer at least .85, longest wait at most 1.16, longest pause at most 1.06 of today's. On the card (session mb6, M, 1, 4, 8, 12, 15 writers): writers 2.03, 1.11, 1.28, .98, 1.06 times as fast, the slowest writer 1.11 to 2.03, first word at most 1.11 of today's, but the pause rule FAILED, .61 s against .52: longer in 3 of the 4 rounds with 12 and 15 writers; taken by hand for release mg5 (lane musefive 12-26)"
+      }
+    ],
+    "BANZ_CORE_SHORT_BESIDE": [
+      {
+        "source": "engine/include/banz/core/serve/beside_writers.hpp:1-10",
+        "text": "1: while chats write, the prompt with the fewest tokens left is read first, and every 4th such step goes to the oldest prompt, so a long one never stands still. A writer's next question then waits about 21 steps beside a long prompt, not 32 (test). Any model on the core scheduler; nothing where shortest first is on already (DeepSeek). Unset or 0: prompts take turns. No card run yet (lane musebeside 12-26, session mb1)"
+      }
+    ],
+    "BANZ_CORE_SLACK_PROBE_RANK": [
+      {
+        "source": "engine/include/banz/core/slack_probe.hpp:1-8, :112-121; hook in addons/dsv41/runner/banz_dsv41_direct_decode.hpp run_step_single_chain_ar (begin_step, before_segment)",
+        "text": "Rank of the slack probe (default 0, at most 63); read once with the other two."
+      }
+    ],
+    "BANZ_CORE_SLACK_PROBE_SEGS": [
+      {
+        "source": "engine/include/banz/core/slack_probe.hpp:1-8, :112-121; hook in addons/dsv41/runner/banz_dsv41_direct_decode.hpp run_step_single_chain_ar (begin_step, before_segment)",
+        "text": "Segments of the slack probe: comma list, at most 32 entries, each at most 1023, default 0 to 15; the rotation adds one control step a round. A malformed list keeps the probe off and says why once."
+      }
+    ],
+    "BANZ_CORE_SLACK_PROBE_US": [
+      {
+        "source": "engine/include/banz/core/slack_probe.hpp:1-8, :112-121; hook in addons/dsv41/runner/banz_dsv41_direct_decode.hpp run_step_single_chain_ar (begin_step, before_segment)",
+        "text": "Slack probe sleep in microseconds before one segment's host hooks a step (unset or 0: off, at most 20,000); prints [SLACK_PROBE] on or off once and one line a measured step."
+      }
+    ],
+    "BANZ_DECODE_IDX_LIST_READ": [
+      {
+        "source": "engine/include/banz/core/key_search/wide_hook.hpp:43-51; engine/include/banz/core/key_search/wide_rank.hpp read_lists",
+        "text": "Exactly 1 turns it on, alone or beside the wide switch."
+      }
+    ],
+    "BANZ_DECODE_IDX_MME": [
+      {
+        "source": "engine/include/banz/core/key_search/idx_score_mme.hpp:26-45; hook in tools/banz_dsv41_dd_idx_mme.hpp dd_idx_score_ops, phase 1 of kv_source in tools/banz_dsv41_session.hpp",
+        "text": "Exactly 1 turns it on; prints [IDX_MME] Direct Decode L<n> takes idx_score once a layer on rank 0; refusals keep the TPC score."
+      }
+    ],
+    "BANZ_DECODE_IDX_MME_CHECK": [
+      {
+        "source": "engine/include/banz/core/key_search/idx_score_mme_check.hpp:28-40; tools/banz_idx_mme_check.hpp:18-34; tools/banz_dsv41_session.hpp dd_idx_check_layer",
+        "text": "Exactly 1 turns the read back on; prints [IDX_MME_VERIFY] lines."
+      }
+    ],
+    "BANZ_DECODE_IDX_MME_CHECK_EVERY": [
+      {
+        "source": "engine/include/banz/core/key_search/idx_score_mme_check.hpp:28-40; tools/banz_idx_mme_check.hpp:18-34; tools/banz_dsv41_session.hpp dd_idx_check_layer",
+        "text": "Every Nth launch of a layer a thread (0 or unset: 1)."
+      }
+    ],
+    "BANZ_DECODE_IDX_MME_MAX_ROWS": [
+      {
+        "source": "engine/include/banz/core/key_search/idx_score_mme.hpp (idx_score_mme_max_rows); tools/banz_dsv41_dd_idx_mme.hpp dd_idx_note_step",
+        "text": "Real rows a Direct Decode step may have for the matrix score, 1 to 4096; unset, 0 or not a number: no limit. Steps above it keep the TPC score and are counted in one [IDX_MME_DD] line on rank 0."
+      }
+    ],
+    "BANZ_DECODE_IDX_MME_MIN_SLOTS": [
+      {
+        "source": "engine/include/banz/core/key_search/idx_score_mme.hpp:26-45; hook in tools/banz_dsv41_dd_idx_mme.hpp dd_idx_score_ops, phase 1 of kv_source in tools/banz_dsv41_session.hpp",
+        "text": "Key slots a launch needs before the matrix score takes it (default 4,096)."
+      }
+    ],
+    "BANZ_DECODE_IDX_MME_WIDE": [
+      {
+        "source": "engine/include/banz/core/idx_wide_plan.hpp:60-70; hook engine/include/banz/core/key_search/wide_hook.hpp try_score, launch_active_idx_op kind 0",
+        "text": "Exactly 1 turns it on; every refusal keeps the TPC score and is noted in the refusal log 'wide key search'."
+      }
+    ],
+    "BANZ_DECODE_IDX_MME_WIDE_CAND": [
+      {
+        "source": "engine/include/banz/core/key_search/wide_hook.hpp:33-41; identity lists in engine/include/banz/core/key_search/wide_launch.hpp identity_cands",
+        "text": "Exactly 1 turns it on beside the main switch; else candidate layers refuse 'candidate layer'."
+      }
+    ],
+    "BANZ_DECODE_IDX_MME_WIDE_CHECK": [
+      {
+        "source": "engine/include/banz/core/key_search/wide_hook.hpp:168-176; engine/include/banz/core/key_search/wide_rank.hpp check_taken",
+        "text": "Exactly 1 turns it on beside the main switch."
+      }
+    ],
+    "BANZ_DECODE_IDX_MME_WIDE_FORM": [
+      {
+        "source": "engine/include/banz/core/key_search/wide_sets.hpp:236-246",
+        "text": "plain, sets or batches; anything else is plain."
+      }
+    ],
+    "BANZ_DECODE_IDX_PICK": [
+      {
+        "source": "tools/banz_dsv41_dd_idx_mme.hpp:310-330; phase 3 of kv_source in tools/banz_dsv41_session.hpp dd_take_pick",
+        "text": "Exactly 1 turns it on; prints [IDX_PICK] Direct Decode L<n> takes idx_select + idx_emit once a layer on rank 0."
+      }
+    ],
+    "BANZ_DECODE_IDX_PICK_MAX_ROWS": [
+      {
+        "source": "tools/banz_dsv41_dd_idx_mme.hpp:310-330; phase 3 of kv_source in tools/banz_dsv41_session.hpp dd_take_pick",
+        "text": "Rows a launch the pick takes, 1 to 48 (else 12)."
+      }
+    ],
+    "BANZ_DSV41_DD_HC_STAGE_FAST": [
+      {
+        "source": "addons/dsv41/runner/banz_dsv41_direct_decode.hpp load_hc_stage_kernel; kernels/src/banz_hc_stage_q32_fast_bf16.c",
+        "text": "0 or unset = live hc_stage_q32 ELF; 1 or 2 pick the fast build; other values and a missing ELF keep the live one."
+      }
+    ],
+    "BANZ_DSV41_IDX_CAND_CHECK_DIR": [
+      {
+        "source": "engine/include/banz/core/key_search/idx_cand_check.hpp:373-385",
+        "text": "Folder for picks_r<rank>.tsv: every index pick where the dense candidate scores and the TPC fallback differ, at most 2,000,000 lines a rank. Unset: no file."
+      }
+    ],
+    "BANZ_DSV41_IDX_CAND_DENSE_CHECK": [
+      {
+        "source": "engine/include/banz/core/key_search/idx_cand_check.hpp:1-7, :21-27",
+        "text": "1 with BANZ_DSV41_IDX_CAND_DENSE=1: the dense (matrix engine) candidate scores go to their own scratch and are compared byte for byte with the TPC idx_score_bf16 fallback, which still writes the layer's scores; one [CAND_CHECK] line a layer. Read once."
+      }
+    ],
+    "BANZ_DSV41_IDX_PATHS": [
+      {
+        "source": "engine/include/banz/core/key_search/idx_paths.hpp:1-9, :28-39; included by engine/include/banz/core/key_search/mme_indexer.hpp:30",
+        "text": "1: count which path scored the key index on each launch of the first candidate layer (matrix prefix, matrix dense, or the slow TPC idx_score with its reason); rank 0 prints the first launch of each path and reason per chat class once a process and the totals at each request end. Read once, exactly \"1\"; host only."
+      }
+    ],
+    "BANZ_DSV41_IDX_REAL_ROWS": [
+      {
+        "source": "engine/include/banz/core/key_search/idx_real_rows.hpp:1-7, :21-33",
+        "text": "1: the TPC index ops of launch_active_idx_op (score fallback, candidate select, select) take a row grid of the step's real rows rounded up to a grid step (32 x 2^k or 48 x 2^k) instead of the bucket's, only for buckets of 256 rows and up; tensors and addresses keep the bucket's rows. Read once, exactly \"1\"."
+      }
+    ],
+    "BANZ_DSV41_IDX_RUNS": [
+      {
+        "source": "engine/include/banz/core/key_search/idx_runs.hpp:1-11, :21-27",
+        "text": "1 (read once, exactly \"1\"): meant to score a step whose rows come from several chats run by run of one slot (matrix runs first by row, then the slow score of the rest; a run whose 256 row rounding passes the plan's rows goes slow). Pure parts only; no caller in the tree yet."
+      }
+    ],
+    "BANZ_DSV41_PREFIX_STOPS": [
+      {
+        "source": "tools/banz_dsv41_prefix_stops.hpp:2-14, :35-42",
+        "text": "1: chats that arrive together with the same beginning read it once: a reader crossing a stop saves the window to host, a new chat whose tokens match a live stop takes a free slot with the donor's compressed rows and index keys copied card to card, and late chats wait for a live reader; the ready line names a queue room only when on."
+      }
+    ],
+    "BANZ_DSV41_PREWARM_MARKS": [
+      {
+        "source": "tools/banz_dsv41_runner.cpp:2290-2293 (banz_dsv41_prewarm.hpp marks_path)",
+        "text": "Path of the prewarm marker file; unset: under XDG_STATE_HOME, else HOME. A bucket above 128 rows is marked before it is warmed and unmarked after; the key holds runner build, cards, slots, positions and prefill chunk."
+      }
+    ],
+    "BANZ_GLM53_DEVICE_SAMPLER": [
+      {
+        "source": "root SPEED_LEVERS.md@7355618:415",
+        "text": "Keep off (`0` / unset): On `C=16 T=1.0`: W5 steady `301.72 -> 289.66 t/s (-4.0%)`; W6 verify step `224.14 -> 236.09 ms (+12.0 ms/step)` slower (`e2e 235.86 -> 228.93`). Host 4-way striped sampler is faster. Receipt: `W5_GLM53_NODEB_SILICON_RECEIPT.md` & `W6_GLM53_NODEB_SILICON_RECEIPT.md`."
+      }
+    ],
+    "BANZ_HOST_HUGE_HINT": [
+      {
+        "source": "engine/src/core/host_pages.cpp:95-110; engine/include/banz/core/host_pages.hpp",
+        "text": "how runner host buffers ask for huge pages before the first touch: always (unset, the old whole buffer MADV_HUGEPAGE), free (only whole 2 MiB pieces the node has free, less those other threads hold), never. Seven DeepSeek buffers use it."
+      }
+    ],
+    "BANZ_HOST_PAGES_RESERVE_MIB": [
+      {
+        "source": "engine/src/core/page_reserve.cpp; engine/src/core/cards_first.cpp",
+        "text": "MiB of whole 2 MiB host blocks a thread collects once every card is open (needs BANZ_CORE_OPEN_FIRST=1), at most 90 s; map_host_pages with the Free hint takes from them while some are left, a pinned buffer is rounded up to whole blocks meanwhile, a buffer that comes up short is named in the log, the rest goes back at ready. Unset or 0: nothing starts."
+      }
+    ],
+    "BANZ_HOST_TABLES_WARM": [
+      {
+        "source": "engine/src/core/host_pages.cpp:112-118; tools/banz_dsv41_session.hpp warm_bucket_tables",
+        "text": "1: plan_buckets sets up the launch tables of every row bucket (host buffer, device copy, slots -1) before the rank reports ready, so no serving launch maps table memory for the first time. Exactly \"1\"."
+      }
+    ],
+    "BANZ_KEEP_CORE": [
+      {
+        "source": "engine/src/core/last_words.cpp:372-377; engine/include/banz/core/last_words.hpp:7-8",
+        "text": "1 with BANZ_LAST_WORDS=1: the core file limit stays as it was (else it drops to 0 when the handler is armed)."
+      }
+    ],
+    "BANZ_LAST_WORDS": [
+      {
+        "source": "engine/src/core/last_words.cpp:372-377, :409; engine/include/banz/core/last_words.hpp:1-10",
+        "text": "1: libbanz_f1 arms a fatal signal handler at load (SIGSEGV, SIGBUS, SIGFPE, SIGILL, SIGABRT) that prints signal, address, thread, last launch, last op and stack with write(2) only, then dies by the same signal; core limit 0 unless BANZ_KEEP_CORE=1. Exactly \"1\"."
+      }
+    ],
+    "BANZ_MOE_WINDOWS": [
+      {
+        "source": "tools/banz_moe_windows.hpp:1-7, :23-34; use tools/banz_qwen4_runner.cpp:10143, :23325-23329",
+        "text": "Qwen4 prompt expert part with on-chip weight windows: off (default), on, or <up>x<down>[x<banks>] experts a window; experts expanded into on-chip banks and multiplied there, chains built while the one before runs. Needs BANZ_MOE_DEDUP_DEQ=1; anything else that does not parse stops the start."
+      }
+    ],
+    "BANZ_QWEN4_DRAFT_PAY": [
+      {
+        "source": "tools/banz_qwen4_runner.cpp:20001-20031 (init_draft_pay, draft_pay_fits); banz/core/draft_pay.hpp",
+        "text": "Break even table by context (\"3:2.1,3@24576:2.2;try=3\"): long chats at the table's counts batch their drafter checks only while their kept tokens pay. Refused (stays off, error line) unless BANZ_QWEN4_BDF2_LONG reaches the table's counts and BANZ_QWEN4_DF2_REARM=1."
+      }
+    ],
+    "BANZ_ROPE_TAIL_SKIP_PREFIX": [
+      {
+        "source": "engine/src/tpc_arg_bind_mixer.cpp:248-262",
+        "text": "1 (read each bind): an in-place rope_tail launch on the identical view carries grouped bit 2, which rope_tail_bf16_v2 reads to skip storing the unrotated head prefix back; the live kernel reads bits 0 and 1 only. A mismatch with the BANZ_TPC_VARIANTS load is warned once a process."
+      }
+    ],
+    "BANZ_TPC_VARIANTS": [
+      {
+        "source": "engine/include/banz/tpc_variants.hpp:1-10, :24",
+        "text": "<kernel>:<variant>[,...]: every ELF load of <kernel>.o reads <variant>.o from the same folder; name, registry slot, arguments and launches stay. A missing file refuses the load; a bad switch (parse, twice, itself, other argument layout) refuses every load. Each variant text read prints one line."
+      }
+    ],
+    "BANZ_CORE_ASYNC_HOST_PIPE": [
+      {
+        "source": "engine/include/banz/core/async_host_pipe.hpp",
+        "text": "1: host work runs beside the card's: the next launch's row counts and lists (session, buckets to 96 rows) and tables (row decoder) are filled for every chat one row on and taken only when bucket, slots and positions are exactly those; token lines and the [PROF_*] step lines are written by threads of their own, drained before the process ends. After drafts, trees and prompt pieces the tables are made at the step as before. Only 1 turns it on."
+      }
+    ],
+    "BANZ_CORE_TIGHT_STEP_BUCKETS": [
+      {
+        "source": "engine/include/banz/core/tight_step_buckets.hpp",
+        "text": "1: steps run at finer padded row counts (35 rows as 36 in place of 48, 28 as 28, 11 as 12, 18 as 20); every size of today stays, so no step pads more. The batched session plans at most 8 more buckets, all at boot, and leaves a bucket the direct decode runs alone; the row decoder keeps at most BANZ_CORE_TIGHT_STEP_BUCKETS_CAP step sizes (256 by default), the one used longest ago goes first, sizes warmed before serving never; prompt rows beside writers end the step on a bucket. Only 1 turns it on."
+      }
+    ],
+    "BANZ_CORE_TIGHT_STEP_BUCKETS_CAP": [
+      {
+        "source": "engine/include/banz/core/decoder/decoder_rank.hpp (kShapeCapEnv, shape_cap_from); engine/src/core/decoder/decoder_rank.cpp keep_shapes",
+        "text": "The step sizes a row decoder keeps planned with BANZ_CORE_TIGHT_STEP_BUCKETS=1. Unset, empty or not a number: 256; else clamped to 16 to 1024; read once a rank at its start. Sizes chained before serving (BANZ_CORE_DECODER_WARM) are never let go and always have 64 more beside them: a live run of 1025 rows warms 130 sizes, and the old fixed 96 let 43 of them go and rebuilt 139 live."
+      }
+    ],
+    "BANZ_CORE_MG_VISION": [
+      {
+        "source": "tools/banz_mg_vision_hook.hpp; tools/banz_decoder_serve.cpp; tools/banz_decoder_runner.cpp (w42 42D, 2026-12-27)",
+        "text": "0 or unset (default): no sidecar loads, no step is touched, a request line with a vision_stage key is refused by name. 1: with --vision-dir DIR (the pack's sidecar: vit.cfg, manifest.tsv, weights.bf16; tools/banz_mg_vision.hpp at build time) the picture sidecar loads at start (a missing or corrupt one fails start) and picture rows replace the token embedding at their prompt positions before layer 0. Any other value is refused at start. Text only requests: no effect."
+      }
+    ],
+    "BANZ_CORE_MG_VISION_CARD": [
+      {
+        "source": "w46 lever hygiene (2026-12-27)",
+        "text": "0 or unset (default): off, nothing changes. 1: the card path of the BANZ_CORE_MG_VISION picture sidecar; needs BANZ_CORE_MG_VISION=1."
+      }
+    ],
+    "BANZ_CORE_STEP_HOST_TRACE": [
+      {
+        "source": "w46 lever hygiene (2026-12-27)",
+        "text": "0 or unset (default): off, nothing printed. 1: each step prints a [STEP_HOST_BREAKDOWN] line with its host time by part."
+      }
+    ],
+    "BANZ_CORE_TABLE_ROW_FILL": [
+      {
+        "source": "engine/include/banz/core/session/row_fill.hpp:1-14; call in engine/include/banz/core/session/step_tables.hpp point_batch_tables",
+        "text": "1: runs of 256 rows and more to one chat are filled on the card; prints one [INFO] line when first taken."
+      }
+    ],
+    "BANZ_CORE_MOE_ONCARD_ROUTE": [
+      {
+        "source": "engine/include/banz/core/experts/oncard_route.hpp; launch in engine/src/core/chain/moe_front_job.cpp route_bucket_launch; used in engine/include/banz/core/experts/compact_loop.hpp run_layer and engine/include/banz/core/session/expert_loops.hpp hang_loop; retention in engine/include/banz/core/experts/hot_decode.hpp",
+        "text": "1: core_moe_route_bucket_oncard.o places the routed rows of a bucket of at most 256 rows; needs tight heights and async chains, and stays with the host with second expert copies, prepared stage 1 images or a reader of the picks. The first 2,000 layers are compared word by word with the host's tables; a difference prints one [ERROR] and the host places the rows from there on. No file: one [WARN], nothing else changes. With the kernel loaded the hot set scores experts that ran two steps in a row higher and decides every 16 steps unless BANZ_DSV41_CM_HOT_DECODE is set. Prints [PROF_CM_ROUTE] beside [PROF_CM]. Contract: MOE_ONCARD_ROUTE_ABI.md."
+      }
+    ],
+    "BANZ_CORE_MXFP4_UNPACK_FAST_F8": [
+      {
+        "source": "engine/include/banz/core/ffn/fp8_mme_plan.hpp load_fast_f8; launch in engine/include/banz/core/experts/unpack_params.hpp make_fp8_unpack_fast_params; picked in engine/include/banz/core/experts/compact_loop.hpp",
+        "text": "1: the compact expert loop's one matrix unpacks run core_mxfp4_unpack_fast_f8 (4 tensors, channel codes from the scale table's mode 0 pass). Only linear nibbles and a K of whole 256 wide tiles; those experts' pair launches are not built, the kernel takes one matrix. Swizzled or K permuted tables and a file that does not load keep the unpack they had. Prints one [INFO] line when loaded or one [WARN] line with the reason."
+      }
+    ],
+    "BANZ_CORE_KV_UNPACK_FP4_FAST": [
+      {
+        "source": "engine/include/banz/core/attention/key_gather.hpp; loaded in engine/include/banz/core/attention/mme_attn.hpp, card_attn_chains.hpp and engine/include/banz/core/session/direct_start.hpp",
+        "text": "1: the key gather over FP4 pages runs core_kv_unpack_fp4_fast (four index points a row, boxes of whole groups of four rows). BF16 pages or a file that does not load keep the plain gather. core_kv_unpack_fp4_identity is never taken: kept chains have their key list address patched, so no launch can prove an identity list. Prints one [INFO] line when loaded or one [WARN] line with the reason."
+      }
+    ],
+    "BANZ_CORE_EFUSE_TPC_MAP": [
+      {
+        "source": "engine/include/banz/core/tpc/efuse_tpc_map.hpp",
+        "text": "1: enable Gaudi 2 eFuse-aware logical-to-physical TPC mapping, including spare TPC24 (DCORE0_TPC6) skew handling on binned dies (Mod 6: 7/5/6/6), multi-defect compaction, and out-of-range mask rejection. Unset or 0 keeps strict identity mapping."
+      }
+    ],
+    "BANZ_CORE_VLM_BUDGET_KB": [
+      {
+        "source": "engine/include/banz/core/tpc/efuse_tpc_map.hpp",
+        "text": "16 or 80: pin the Gaudi 2 TPC VLM occupancy tier (16 KiB small_vlm=1 for SFU/LUT kernels, 80 KiB small_vlm=0 for pure VPU kernels) and reject kernels exceeding the selected tier or requiring SFU under 80 KiB. Unset, 0, off, or auto selects the max valid hardware tier automatically."
+      }
+    ],
+    "BANZ_CORE_SPEC_TREE_ONCARD": [
+      {
+        "source": "engine/include/banz/core/decoder/spec_tree_oncard.hpp; engine/src/core/decoder/block_drafter_rank.cpp; engine/include/banz/core/decoder/decoder_serve.hpp",
+        "text": "1 or on: enable adaptive draft-tree budgeting and on-card greedy / Philox-4x32-10 rejection-sampling tree verification wired through BlockDrafterRank and DecoderStepper. Enforces a hard 144-row verify planner cap across active chats (never routes 256 rows). Unset or 0 keeps plain single-row decode with zero behavior change."
+      }
+    ],
+    "BANZ_CORE_MXFP4_UNPACK_FAST_F8_SWZ": [
+      {
+        "source": "engine/include/banz/core/ffn/fp8_mme_plan.hpp load_fast_f8_swz; engine/include/banz/core/experts/unpack_params.hpp fp8_unpack_fast_swz_takes; engine/include/banz/core/experts/compact_loop.hpp",
+        "text": "1: swizzled K=4096 (T=16) single and paired gate+up unpacks run core_mxfp4_unpack_fast_f8_swz (9-tensor/3-SRF ABI). K=2304 (T=9) stays on stock_lu. Off by default."
+      }
+    ],
+    "BANZ_CORE_DUAL_MICROBATCH": [
+      {
+        "source": "engine/include/banz/core/chain/dual_microbatch.hpp",
+        "text": "1: enable dual-microbatch ping-pong planning across MME and RoCE queues when all ranks admit and resources are free. Off by default."
+      }
+    ],
+    "BANZ_CORE_PREFILL_CHUNK_ISOLATE": [
+      {
+        "source": "engine/include/banz/core/serve/prefill_thermal_guard.hpp; engine/include/banz/core/serve/batch_sched.hpp",
+        "text": "1 or on: isolate cold prefill chunks (prompt_len >= 4096) from decode steps with chunk=1024 default (safely clamped to [64, 4096]) to avoid mixed-piece CPU bounce P99 ITL spikes while alternating dedicated decode and cold-prefill steps for forward progress. Unset or 0 keeps existing mixed scheduling."
+      }
+    ],
+    "BANZ_CORE_THERMAL_SPEC_GUARD": [
+      {
+        "source": "engine/include/banz/core/serve/prefill_thermal_guard.hpp; engine/include/banz/core/serve/batch_sched.hpp; engine/include/banz/core/serve/batch_loop.hpp",
+        "text": "1 or on: drop speculative draft depth by 1 (floor 1; depth 0 unchanged) when board power > 580 W or temperature > 76 C per the regime policy. Unset or 0 keeps requested speculative depth unchanged."
+      }
+    ],
+    "BANZ_CORE_FUSED_QKV_ROPE_KV_WRITE": [
+      {
+        "source": "engine/include/banz/core/decoder/decoder_joins.hpp:114-149",
+        "text": "1 or on: fuse a layer query rope, key rope and K/V ring writes into core_fused_qkv_rope_kv_write for steps of 1 to 16 rows (strict guard: rows > 16 stays unfused). Verified assumption A3: banz_ring_kv_write_fp4 carries no SRFs, so epsilon is read from unweighted attn_q_norm/attn_k_norm payloads (no_weight == true, hidden_size == 128). Default off; missing ELF, weighted norm, or refused group falls back cleanly."
+      }
+    ],
+    "BANZ_CORE_CHAIN_AUTOFUSE": [
+      {
+        "source": "engine/include/banz/core/decoder/chain_autofuse.hpp:1-50",
+        "text": "1 or on: enable post-plan CoreChainAutoFuser scan over adjacent same-layer, same-lane, same-row-count TPC records (scale+norm+quant, QKV+RoPE+KV write, residual+norm), reporting fused groups and eliminated redundant SOB barriers. Default off; never alters off-path plans."
+      }
+    ],
+    "BANZ_CORE_DSPINE2": [
+      {
+        "source": "engine/include/banz/core/drafts/dspine2_sidecar.hpp:1-15, :47; engine/include/banz/core/drafts/dspine2_verify_adapter.hpp:1-15",
+        "text": "1 (only the literal 1; with BANZ_CORE_DSPINE2_DIR): a block draft sidecar replaces the built-in drafter. The main pack's built-in drafter tensors (prefix mtp.) are left out and rank{r}.dspine2.bnzw is placed behind the pack after a whole check before any DMA: manifest, magic, TOC CRC-32, SHA-256, routed experts in native MXFP4 (I8/U8 values, F8_E8M0 scales; FP8, BF16, F16 or F32 experts refused), at most 2,130,000,000 B a card, and a positive freed HBM (replaces_card_bytes minus the rank's tensor bytes: 57,410,012 B a card for the 8 slot sidecar, 57,409,024 B in 256 B slots). One block of 8 inputs gives 8 drafts, checked as the direct chain [anchor, y0 .. y7] of 9 rows a chat in private views, so a refused row never reaches live compressed keys at a block border; 16 chats fill the 144 row ceiling. Compile refuses it without its folder, beside a spec block drafter, or with a gamma, block or verify row count that does not fit one chain. Unset, empty, 0 or any other text: off, the engine as before. Host tested (test_w38_dspine2_runtime.cpp); no card run yet (W38, 12-27)"
+      }
+    ],
+    "BANZ_CORE_DSPINE2_DIR": [
+      {
+        "source": "engine/include/banz/core/drafts/dspine2_sidecar.hpp:7, :48",
+        "text": "The folder of dspine2_manifest.json and rank0.dspine2.bnzw .. rank{W-1}.dspine2.bnzw (.bnzw v2, 256 B aligned). Read only when BANZ_CORE_DSPINE2=1; unset with the switch on stops the compile with the reason. The manifest's world_size must equal the card world."
+      }
+    ],
+    "BANZ_MG_VISION_DIR": [
+      {
+        "text": "Path to the verified Muse-Glimmer BF16 vision sidecar directory (vit.cfg, manifest.tsv, source_names.tsv, weights.bf16) read by the HTTP addon and runner when BANZ_CORE_MG_VISION=1.",
+        "source": "wave46"
+      }
+    ],
+    "BANZ_MG_VISION_STAGE_DIR": [
+      {
+        "text": "Optional directory where the HTTP server writes temporary staged image patches for the Muse-Glimmer vision runner when BANZ_CORE_MG_VISION=1.",
+        "source": "wave46"
+      }
+    ]
+  },
+  "notes": {
+    "BANZ_CORE_DECODER_STEP_FORMS_BY_ROWS": [
+      {
+        "source": "engine/include/banz/core/decoder/step_form_key.hpp:30-33",
+        "text": "1 or on: matches tuned step forms by total row count regardless of chat split; off by default."
+      }
+    ],
+    "BANZ_CORE_DECODER_STEP_ROW_BUCKET": [
+      {
+        "source": "engine/include/banz/core/decoder/step_form_key.hpp:35-38",
+        "text": "Positive N (1 to 4096): rounds step row counts up to multiples of N when selecting step forms; 0 (off) by default."
+      }
+    ],
+    "BANZ_CORE_EXCHANGE_SG_MIN_BYTES": [
+      {
+        "source": "engine/include/banz/core/exchange_plan.hpp:112-135",
+        "text": "Positive byte count overriding the scatter-gather crossover threshold (0/off when unset or invalid). Default ExchangeWire stays 262144 B; calibrated TP4 crossover is 1048576 B (1 MiB) from the 256 KiB per-shard single_link_below_bytes cliff measured on Modules 4 to 7."
+      }
+    ],
+    "BANZ_CORE_ROCE_INCHAIN_SRAM": [
+      {
+        "source": "engine/src/core/exchange_chain.cpp:312",
+        "text": "1: enable opt-in in-chain SRAM BF16 RoCEv2 exchange emitter (direct RDMA write into remote SRAM + generation-tagged SOBs + core_roce_reduce_sram_bf16). Verified 4-card Modules 4-7 ALL EQUAL 0 differing bits (SG 960 KiB N=16: 47.075 us, host tax 0.21 us; Mesh 256 KiB N=4: 29.852 us). Unset or != 1 keeps default path."
+      }
+    ],
+    "BANZ_CORE_DECODER_WEIGH_F8": [
+      {
+        "source": "engine/src/core/decoder/decoder_rank.cpp",
+        "text": "1: select core_piece_weigh_live_bf16.o (0 VLM spills, 16 vs 20 VPU ops/128 keys, v5 scheduling & masked-block skip, BF16 P compatible with existing PV) in row decoder piece attention. Safe fallback if ELF missing. Unset keeps stock."
+      }
+    ],
+    "BANZ_MG_VISION_THREADS": "CPU worker thread count (1..64, default min(16, hw_concurrency)) for the Muse-Glimmer vision tower.",
+    "BANZ_CORE_DSPINE2_MAX_CHATS": [
+      {
+        "text": "Maximum chats per TP4 DSpine2-b8 sidecar verify step (8..16, default 8). Read only when BANZ_CORE_DSPINE2=1.",
+        "source": "tools/banz_dsv41_dspine2_port.hpp:45"
+      }
+    ]
+  },
+  "BANZ_CORE_ARC_VM": "1 enables the host-to-ARC-cave bytecode VM bridge (0x40006000, <=4096 B) with CRC32 validation, readback compare, and timeout rollback. Off by default.",
+  "BANZ_CORE_ROT_LAYOUT": "1 enables the 2x ROT layout-transform vs EDMA planner and HBM channel-coloring allocation helper; off by default."
+}

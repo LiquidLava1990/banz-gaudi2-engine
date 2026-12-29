@@ -9,7 +9,7 @@ set -euo pipefail
 REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 SDK_IMAGE="${GAUDI_SDK_IMAGE:-habana-gaudi2-sdk:latest}"
 CPUSET="${BANZ_BUILD_CPUSET:-60-67}"
-SCRATCH_DIR="${BANZ_SCRATCH_DIR:-/mnt/data2/Deletable Test/gemini}"
+SCRATCH_DIR="${BANZ_SCRATCH_DIR:-/opt/banz-work}"
 UID_GID="$(id -u):$(id -g)"
 
 echo "=== [1/5] Compiling Banz F1 Gaudi 2 TPC-C kernels (kernels/src/*.c + tpc_kernels/*.c) ==="

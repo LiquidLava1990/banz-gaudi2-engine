@@ -39,6 +39,7 @@ public:
         return in.node && in.node->name.find(part) != std::string::npos;
     }
     BoxPolicy boxes() const noexcept {
+        if (in.family == LaunchFamily::RowWave) return BoxPolicy::RowWave;
         return in.family == LaunchFamily::Qwen ? BoxPolicy::QwenFast : BoxPolicy::GlmDoubling;
     }
 

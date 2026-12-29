@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Semantic CPU-Only Verification Suite for fw_v1.5 (Single-op9 Wave Loop, ABI v5).
-STRICTLY CPU-ONLY: ZERO /dev/accel/* opens! NEVER modifies /mnt/fastmodels/banz-f1/build!
+STRICTLY CPU-ONLY: ZERO /dev/accel/* opens! NEVER modifies /opt/banz-f1/build!
 """
 import argparse
 import hashlib
@@ -10,10 +10,10 @@ import struct
 import subprocess
 import sys
 
-DEFAULT_BUILD = pathlib.Path("/mnt/data2/Deletable Test/gemini/fw_v15_build")
-DEFAULT_STAGE = pathlib.Path("/mnt/data2/Deletable Test/gemini/fw_v15_stage")
-DEFAULT_TC    = pathlib.Path("/mnt/data2/Deletable Test/gemini/w23_r2/fw_v12b/toolchain/arc-multilib-elf32/bin")
-V12A_PATH     = pathlib.Path("/mnt/fastmodels/banz-f1/build/arc_fw/fw_v12a/eng_mme_cmpt.bin")
+DEFAULT_BUILD = pathlib.Path("/opt/banz-work")
+DEFAULT_STAGE = pathlib.Path("/opt/banz-work")
+DEFAULT_TC    = pathlib.Path("/opt/banz-work")
+V12A_PATH     = pathlib.Path("/opt/banz-f1/build/arc_fw/fw_v12a/eng_mme_cmpt.bin")
 
 EXPECTED_SIZE      = 294956
 EXPECTED_DCCM_OFF  = 0x2c
@@ -53,7 +53,7 @@ def disasm_raw(objdump: str, build: pathlib.Path, raw: bytes, vma: int) -> str:
         out = subprocess.check_output(
             [objdump, "-D", "-b", "binary", "-m", "arc:ARCv2", "-EL",
              f"--adjust-vma=0x{vma:x}", str(tmp)],
-            text=True,
+            stdin=subprocess.DEVNULL, text=True, timeout=60,
         )
     finally:
         tmp.unlink(missing_ok=True)
@@ -397,7 +397,7 @@ def main() -> int:
     forb = v15_mnems & {"ldd", "std", "std.aw", "ldd.ab", "enter_s", "leave_s", "lp", "lpne",
                         "mpy", "mpyu", "mpyw", "mpym", "mpymu", "vadd2", "vsub2"}
     check(not forb, f"Variant 1.5: ZERO forbidden/DSP instructions (found={sorted(forb)})")
-    nm_u = subprocess.check_output([nm, "-u", str(build / "banz_moe.elf")], text=True).strip()
+    nm_u = subprocess.check_output([nm, "-u", str(build / "banz_moe.elf")], stdin=subprocess.DEVNULL, text=True, timeout=60).strip()
     check(nm_u == "", f"Variant 1.5: ZERO undefined ELF symbols (got {nm_u!r})")
 
     # Exact entry bridge return targets
@@ -501,7 +501,7 @@ def main() -> int:
     print("=== 5. Exact Production C Behavioral Simulator (test_fw_v15_sim: 24 suites, 2x 147k+ stress) ===")
     check(sim_bin.exists(), f"Behavioral simulator binary exists ({sim_bin.name})")
     if sim_bin.exists():
-        r_sim = subprocess.run([str(sim_bin)], capture_output=True, text=True, timeout=60)
+        r_sim = subprocess.run([str(sim_bin)], stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=60)
         check(r_sim.returncode == 0, f"test_fw_v15_sim exited 0 (got {r_sim.returncode})")
         for line in r_sim.stdout.splitlines():
             if "[PASS]" in line:

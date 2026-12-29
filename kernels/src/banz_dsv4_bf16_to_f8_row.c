@@ -133,6 +133,25 @@ static inline bfloat128 f8r_scale_clamp_rto_bf16(const bfloat128 x, const float6
   return convert_float128_to_bfloat128((float128){(float64)r0, (float64)r1}, SW_RZ);
 }
 
+// F8R_KPERM (banz_dsv4_bf16_to_f8_row_kperm.c, BANZ_DSV41_CM_SLUT_LU=1): full 256 stores convert without
+// SW_LINEAR (k = j in lane 2j, k = j + 128 in lane 2j + 1: the SLUT_LU weight order); a tail has no such
+// order and stores FP8 NaN, never natural-order bytes.
+#ifdef F8R_KPERM
+#define F8R_F8_LANES 0
+#else
+#define F8R_F8_LANES SW_LINEAR
+#endif
+
+// One tail half as `fp8_143` (lanes [0, 128) valid).
+static inline minifloat256 f8r_tail_f8(const bfloat128 q) {
+#ifdef F8R_KPERM
+  (void)q;
+  return (minifloat256)((uchar256)(unsigned char)0x7Fu);
+#else
+  return convert_bfloat256_to_minifloat256((bfloat256){q, q}, SW_LINEAR | SW_RHNE | SW_CLIP_FP);
+#endif
+}
+
 // Quantize & store full 256 elements (two `bfloat128` chunks) as native `fp8_143`.
 static inline void f8r_store_f8_256(tensor t_out,
                                     const int col,
@@ -144,7 +163,7 @@ static inline void f8r_store_f8_256(tensor t_out,
   const bfloat128 q0    = f8r_scale_clamp_rto_bf16(x0, isc);
   const bfloat128 q1    = f8r_scale_clamp_rto_bf16(x1, isc);
   const minifloat256 mf = convert_bfloat256_to_minifloat256(
-      (bfloat256){q0, q1}, SW_LINEAR | SW_RHNE | SW_CLIP_FP);
+      (bfloat256){q0, q1}, F8R_F8_LANES | SW_RHNE | SW_CLIP_FP);
   v_f8_st_tnsr((int5){col, row, b, 0, 0}, t_out, mf, 0);
 }
 
@@ -159,14 +178,12 @@ static inline void f8r_store_f8_tail(tensor t_out,
                                      const float64 isc) {
   const int v0          = s_i32_min(128, rem);
   const bfloat128 q0    = f8r_scale_clamp_rto_bf16(x0, isc);
-  const minifloat256 m0 = convert_bfloat256_to_minifloat256(
-      (bfloat256){q0, q0}, SW_LINEAR | SW_RHNE | SW_CLIP_FP);
+  const minifloat256 m0 = f8r_tail_f8(q0);
   v_f8_st_tnsr_partial((int5){col, row, b, 0, 0}, t_out, m0, (char)(v0 - 1), 0, 0);
   if (rem > 128) {
     const int v1          = rem - 128;  // strictly in [1..127]
     const bfloat128 q1    = f8r_scale_clamp_rto_bf16(x1, isc);
-    const minifloat256 m1 = convert_bfloat256_to_minifloat256(
-        (bfloat256){q1, q1}, SW_LINEAR | SW_RHNE | SW_CLIP_FP);
+    const minifloat256 m1 = f8r_tail_f8(q1);
     v_f8_st_tnsr_partial((int5){col + 128, row, b, 0, 0}, t_out, m1, (char)(v1 - 1), 0, 0);
   }
 }

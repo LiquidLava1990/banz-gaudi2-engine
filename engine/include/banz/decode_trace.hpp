@@ -12,6 +12,8 @@ namespace banz_trace {
 #ifdef BANZ_DEVICE_TIMELINE
 extern "C" void banz_device_snapshot(unsigned, unsigned, unsigned, long long);
 extern "C" bool banz_device_probe_enabled(bool);
+extern "C" void banz_device_capture_begin(unsigned);
+extern "C" void banz_device_capture_end(unsigned);
 struct ProbeScope {
     bool previous;
     explicit ProbeScope(bool enabled) : previous(banz_device_probe_enabled(enabled)) {}
@@ -85,6 +87,37 @@ struct Layer {
     explicit Layer(int id) : previous(state.layer) { state.layer = id; }
     ~Layer() { state.layer = previous; }
 };
+// Which calls of a (mode, batch) pair are sampled: BANZ_TRACE_SAMPLES="5,8,40" (up to 8 numbers), default 5 and 8.
+struct SampleCalls {
+    unsigned list[8]{5, 8};
+    unsigned count = 2;
+    static SampleCalls parse(const char* text) {
+        SampleCalls c{};
+        if (!text || !*text) return c;
+        c.count = 0;
+        unsigned value = 0;
+        for (const char* p = text;; ++p) {
+            if (*p >= '0' && *p <= '9') {
+                value = value * 10u + unsigned(*p - '0');
+                continue;
+            }
+            if (value > 0u && value < 1000000u && c.count < 8u) c.list[c.count++] = value;
+            value = 0;
+            if (!*p) break;
+        }
+        return c.count ? c : SampleCalls{};
+    }
+    bool contains(unsigned n) const {
+        for (unsigned i = 0; i < count; ++i) {
+            if (list[i] == n) return true;
+        }
+        return false;
+    }
+};
+inline const SampleCalls& sample_calls() {
+    static const SampleCalls calls = SampleCalls::parse(std::getenv("BANZ_TRACE_SAMPLES"));
+    return calls;
+}
 struct Step {
     unsigned module = 8;
     unsigned mode, batch, rank, sample = 0;
@@ -93,7 +126,7 @@ struct Step {
         auto& s = state;
         if (!enabled || !s.dir || !*s.dir || s.active || b > 64 || m >= 3) return;
         const unsigned n = ++s.calls[m][b];
-        if (n != 5 && n != 8) return;
+        if (!sample_calls().contains(n)) return;
         sample = n;
         s.events.clear();
         s.events.reserve(65536);
@@ -107,13 +140,24 @@ struct Step {
         s.active = true;
         start = now();
     }
+#ifdef BANZ_DEVICE_TIMELINE
+    // Names the card of this step; a sampled step then opens a device capture window on it (cleared slots, temp
+    // chains traced) that the destructor snapshots and closes.
+    void begin_device(unsigned m) {
+        module = m;
+        if (sample && mode && module < 8) banz_device_capture_begin(module);
+    }
+#endif
     ~Step() {
         if (!sample) return;
         const auto end = now();
         auto& s = state;
         s.active = false;
 #ifdef BANZ_DEVICE_TIMELINE
-        if (mode && module < 8) banz_device_snapshot(module, batch, sample, end);
+        if (mode && module < 8) {
+            banz_device_snapshot(module, batch, sample, end);
+            banz_device_capture_end(module);
+        }
 #endif
         char path[4096];
         int len = std::snprintf(path, sizeof(path), "%s/%s_b%u_r%u_s%u_%d.csv", s.dir,

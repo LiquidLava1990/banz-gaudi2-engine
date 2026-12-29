@@ -1,7 +1,7 @@
 // Banz F1 Engine: the activation plan (activation_plan.hpp). Pure: no card, no allocation outside the plan.
 #include "banz/activation_plan.hpp"
 
-#include "banz/dsv41_moe_layout.hpp"
+#include "banz/core/experts/rank_shard.hpp"
 #include "banz/layer_graph.hpp"
 
 #include <algorithm>
@@ -95,9 +95,17 @@ bool writes(Role r) noexcept {
 }
 
 // The view dims a kernel leaves to the executor, before the token dim: rope_tail {head_dim, heads, 1} of its node,
-// an OpActQuant node's own fake quant (FP8 or FP4) {width, rows_per_token}. Empty for every other parameter.
+// an OpActQuant node's own fake quant (FP8 or FP4) {width, rows_per_token}, the head rows and the gate of the fused
+// attention launches {head_dim, heads}. Empty for every other parameter.
 std::vector<uint32_t> kernel_view_dims(const std::string& kernel, const std::string& param,
                                        const ge::LayerOpNode& node) {
+    if (const auto* ap = std::get_if<ge::OpAttentionPayload>(&node.payload)) {
+        if (kernel == ge::kAttnDecodeGatedKernel && param == "gate") return {ap->head_dim, ap->num_q_heads_local};
+        if (kernel == ge::kHeadNormRopeKernel) {
+            if (param == "q" || param == "q_out") return {ap->head_dim, ap->num_q_heads_local};
+            if (param == "k" || param == "k_out" || param == "v") return {ap->head_dim, ap->num_kv_heads_local};
+        }
+    }
     if (param != "input" && param != "output") return {};
     if (kernel == "rope_tail_bf16") {
         if (const auto* rp = std::get_if<ge::OpRopePayload>(&node.payload)) return {rp->head_dim, rp->heads_local, 1u};
@@ -195,6 +203,8 @@ private:
     std::string layer_scoped(const std::string& name, int32_t layer) const;
     const PlannedBuffer* existing(const OpDispatchRecord& rec, const ParamRoute& pr) const;
     Role declared(const std::string& name) const;
+    void hold_inplace_sends();
+    void hold_reads();
     void place();
 
     const PlanInput&                                in_;
@@ -218,6 +228,8 @@ bool Builder::run() {
     for (uint32_t pos = 0u; pos < in_.trace->ops.size(); ++pos) {
         if (!record(pos)) return false;
     }
+    if (in_.hold_inplace_sends) hold_inplace_sends();
+    hold_reads();
     place();
     if (in_.require_complete && !plan_.unrouted.empty()) {
         return fail(err_, "activation plan: no route for " + plan_.unrouted.front());
@@ -467,7 +479,40 @@ bool Builder::use(uint32_t pos, const OpDispatchRecord& rec, const ParamRoute& p
     return true;
 }
 
+// An in place all-reduce sends its own buffer to the peers and may return before those sends end (a reader that
+// waits only for the peers' slots), so no later buffer may take its bytes until the next all-reduce record: a peer
+// sends that one only after its fence on this one, which needed our bytes, so its fence proves they all landed.
+// After the step's last all-reduce the bytes stay to the plan's end; across steps the plan cannot hold them (the
+// caller's last all-reduce must not send from the arena in place, or must wait for its own sends). An all-reduce
+// whose record says it waits for its own sends (OpDispatchRecord::returns_before_sent false) is not held.
+void Builder::hold_inplace_sends() {
+    std::vector<uint32_t> ars;
+    for (uint32_t pos = 0u; pos < in_.trace->ops.size(); ++pos) {
+        const StepOpKind k = in_.trace->ops[pos].op_kind;
+        if (k == StepOpKind::ALLREDUCE_NIC || k == StepOpKind::ALLREDUCE_SHM) ars.push_back(pos);
+    }
+    const auto end = static_cast<uint32_t>(plan_.records.empty() ? 0u : plan_.records.size() - 1u);
+    for (size_t i = 0u; i < ars.size(); ++i) {
+        if (!in_.trace->ops[ars[i]].returns_before_sent) continue;
+        const uint32_t hold_to = i + 1u < ars.size() ? ars[i + 1u] : end;
+        for (const ParamBinding& pb : plan_.records[ars[i]].params) {
+            if (pb.role != Role::InOut || pb.buffer >= plan_.buffers.size()) continue;
+            PlannedBuffer& b = plan_.buffers[pb.buffer];
+            b.last           = std::max(b.last, hold_to);
+        }
+    }
+}
+
 // A buffer on its first use: written here (Out), or a declared step input or gap read before any writer.
+void Builder::hold_reads() {
+    for (const auto& [at, until] : in_.holds) {
+        for (const ParamBinding& pb : plan_.records[at].params) {
+            if (pb.role != Role::In && pb.role != Role::InOut) continue;
+            plan_.buffers[pb.buffer].last = std::max(plan_.buffers[pb.buffer].last, until);
+        }
+    }
+}
+
 bool Builder::create(const OpDispatchRecord& rec, const ParamRoute& pr, const binders::TensorArg& seen, uint32_t pos,
                      uint64_t row_elems) {
     const std::string name = scoped(pr.buffer, rec);
@@ -515,8 +560,8 @@ void Builder::place() {
             if (m_exp < rows) {
                 const uint32_t ws = std::max(1u, in_.graph->world_size());
                 // The experts and the width this rank holds: experts / ws whole ones, or all of them at a slice.
-                const auto shard = dsv41::MoeRankShard::make(
-                    ws > 1u && spec.sharding.ep_mode == dsv41::kTpShardedExperts, ws, 0, spec.ffn.moe.n_routed_experts,
+                const auto shard = core::experts::MoeRankShard::make(
+                    ws > 1u && spec.sharding.ep_mode == core::experts::kTpShardedExperts, ws, 0, spec.ffn.moe.n_routed_experts,
                     spec.ffn.moe.moe_intermediate_size);
                 const uint32_t n_local = static_cast<uint32_t>(shard.moe_local_experts);
                 const uint32_t hidden = in_.hidden;
@@ -562,41 +607,6 @@ void Builder::place() {
                 for (const auto& [pfx, gi] : gu_idx) {
                     if (const auto it = rt_idx.find(pfx); it != rt_idx.end()) {
                         plan_.buffers[gi].last = std::max(plan_.buffers[gi].last, plan_.buffers[it->second].last);
-                    }
-                }
-            }
-        }
-    }
-    // Keep next-sublayer `hc_norm` outputs (`out`, `out_q`) disjoint from the immediate preceding
-    // `mhc_post_*_scatter/mhc_ms_post_bf16` inputs so post-to-next-pre super-kernel fusion (`mode=4`/`0x34`)
-    // fires cleanly on all `mhc_post_mixer_scatter` stages as well as `mhc_post_ffn_scatter`.
-    if (in_.graph != nullptr && in_.trace != nullptr &&
-        in_.graph->spec().hf_model_type == "deepseek_v41_text") {
-        const char* sp = std::getenv("BANZ_DSV41_HC_MIXES_SUPER_POST_NORM");
-        const bool super_on = (sp != nullptr && std::strcmp(sp, "1") == 0);
-        if (super_on) {
-            const auto& ops = in_.trace->ops;
-            for (size_t p = 0u; p + 3u < ops.size() && p + 3u < plan_.records.size(); ++p) {
-                const auto& op_p = ops[p];
-                if (op_p.op_kind != StepOpKind::TPC ||
-                    (op_p.op_name != "mhc_post_mixer_scatter" &&
-                     op_p.op_name != "mhc_post_attn_scatter" &&
-                     op_p.op_name != "mhc_post_mixer_scatter/mhc_ms_post_bf16" &&
-                     op_p.op_name != "mhc_post_attn_scatter/mhc_ms_post_bf16")) {
-                    continue;
-                }
-                if (op_p.tpc_kernel_name != "mhc_ms_post_bf16") continue;
-                const auto& op_n = ops[p + 3u];
-                if (op_n.op_kind != StepOpKind::TPC || op_n.tpc_kernel_name != "banz_dsv4_hc_norm_q32_bf16") {
-                    continue;
-                }
-                for (const ParamBinding& pb : plan_.records[p + 3u].params) {
-                    if (pb.role == Role::Out && pb.buffer < plan_.buffers.size() &&
-                        (pb.param == "out" || pb.param == "out_q")) {
-                        PlannedBuffer& buf = plan_.buffers[pb.buffer];
-                        if (buf.kind == Role::Out && buf.first > static_cast<uint32_t>(p)) {
-                            buf.first = static_cast<uint32_t>(p);
-                        }
                     }
                 }
             }
@@ -675,6 +685,14 @@ bool build_activation_plan(const PlanInput& in, ActivationPlan& out, std::string
     out = ActivationPlan{};
     Builder b(in, out, err);
     return b.run();
+}
+
+void mark_returns_before_sent(StepExecTrace& trace, uint32_t hidden, const ReturnsBeforeSent& fn) {
+    if (!fn) return;
+    for (OpDispatchRecord& op : trace.ops) {
+        const bool ar = op.op_kind == StepOpKind::ALLREDUCE_NIC || op.op_kind == StepOpKind::ALLREDUCE_SHM;
+        if (ar && op.rows > 0u) op.returns_before_sent = fn(op, static_cast<uint64_t>(op.rows) * hidden);
+    }
 }
 
 binders::TensorProvider make_plan_provider(const ActivationPlan& plan, uint64_t arena_va, WeightVa weight_va,

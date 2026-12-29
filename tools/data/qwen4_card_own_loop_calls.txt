@@ -1,0 +1,3246 @@
+# The calls and tokens of the one card runner's own loop (its callbacks at d709ad200281) for the cases of tools/test_qwen4_fake_engine.hpp.
+## lone chats
+reset s0
+read s0 @0 +3000 last taps
+ring s0 @0 +3000
+save s0 3000 ring
+draft s0 @3000x8
+cycle s0 @3000x8
+cycle s0 @3001x8
+cycle s0 @3003x8
+cycle s0 @3007x8
+cycle s0 @3015x8
+cycle s0 @3023x8
+cycle s0 @3031x8
+cycle s0 @3039x8
+trim
+restore s0 3000 ring
+mtp off s0
+index off s0
+read s0 @3000 +44 last taps
+ring s0 @3000 +44
+save s0 3044 ring
+draft s0 @3044x8
+cycle s0 @3044x8
+cycle s0 @3049x8
+cycle s0 @3051x8
+cycle s0 @3055x8
+cycle s0 @3063x8
+cycle s0 @3071x8
+cycle s0 @3079x8
+trim
+reset s0
+read s0 @0 +4096 taps
+ring s0 @0 +4096
+read s0 @4096 +4096 taps
+ring s0 @4096 +4096
+read s0 @8192 +808 last taps
+ring s0 @8192 +808
+save s0 9000 ring
+draft s0 @9000x8
+cycle s0 @9000x8
+cycle s0 @9001x8
+cycle s0 @9003x8
+cycle s0 @9007x8
+cycle s0 @9015x8
+cycle s0 @9023x8
+cycle s0 @9031x8
+cycle s0 @9039x8
+cycle s0 @9047x8
+trim
+reset s0
+read s0 @0 +600 last rows taps
+ring s0 @0 +600
+save s0 600 ring
+draft s0 @600x8
+cycle s0 @600x8 draws from 1
+cycle s0 @601x8 draws from 2
+cycle s0 @602x8 draws from 3
+cycle s0 @603x8 draws from 4
+cycle s0 @604x8 draws from 5
+cycle s0 @605x8 draws from 6
+cycle s0 @606x8 draws from 7
+cycle s0 @607x8 draws from 8
+cycle s0 @608x8 draws from 9
+cycle s0 @609x8 draws from 10
+cycle s0 @611x8 draws from 12
+cycle s0 @612x8 draws from 13
+cycle s0 @614x8 draws from 15
+cycle s0 @615x8 draws from 16
+cycle s0 @617x8 draws from 18
+cycle s0 @618x8 draws from 19
+cycle s0 @619x8 draws from 20
+cycle s0 @622x8 draws from 23
+cycle s0 @623x8 draws from 24
+cycle s0 @625x8 draws from 26
+cycle s0 @627x8 draws from 28
+cycle s0 @630x8 draws from 31
+cycle s0 @633x8 draws from 34
+cycle s0 @634x8 draws from 35
+cycle s0 @635x8 draws from 36
+cycle s0 @636x8 draws from 37
+cycle s0 @637x8 draws from 38
+cycle s0 @641x8 draws from 42
+cycle s0 @643x8 draws from 44
+cycle s0 @647x8 draws from 48
+cycle s0 @648x8 draws from 49
+cycle s0 @649x8 draws from 50
+cycle s0 @650x8 draws from 51
+cycle s0 @652x8 draws from 53
+cycle s0 @653x8 draws from 54
+cycle s0 @655x8 draws from 56
+cycle s0 @656x8 draws from 57
+cycle s0 @657x8 draws from 58
+cycle s0 @659x8 draws from 60
+cycle s0 @660x8 draws from 61
+trim
+reset s0
+read s0 @0 +100 last
+save s0 100
+trim
+reset s0
+read s0 @0 +1 last taps
+ring s0 @0 +1
+save s0 1 ring
+draft s0 @1x8
+cycle s0 @1x8
+cycle s0 @3x8
+cycle s0 @7x8
+cycle s0 @15x8
+cycle s0 @23x8
+cycle s0 @31x8
+cycle s0 @39x8
+cycle s0 @47x8
+cycle s0 @55x8
+cycle s0 @63x8
+cycle s0 @71x8
+trim
+> 1: 118 129 140 151 162 173 184 195 200 211 222 233 244 255 266 107 118 129 140 151 162 173 184 195 200 211 222 233 244 255 266 107 118 129 140 151 162 173 184 195 248046
+> 2: 244 255 266 107 118 129 140 151 162 173 184 195 200 211 222 233 244 255 266 107 118 129 140 151 162 173 184 195 200 211 222 233 244 255 266 107 118 129 140 151 248046
+> 3: 209 220 231 242 253 264 105 116 121 132 143 154 165 176 187 198 209 220 231 242 253 264 105 116 121 132 143 154 165 176 187 198 209 220 231 242 253 264 105 116 121 132 143 154 165 176 187 198 209 220 231 242 253 248046
+> 4: 665 106 917 528 539 1350 961 572 577 1388 199 210 1821 232 1043 1054 265 1706 917 1328 139 150 1761 572 177 988 199 1010 221 232 1843 254 265 506 517 528 1339 1350 161 172 177 588 199 210 221 232 243 254 665 106 517 128 539 1750 161 1372 577 188 199 610 1421 248046
+> 5: 142
+> 6: 130 141 152 163 174 185 196 207 218 229 240 251 262 103 114 119 130 141 152 163 174 185 196 207 218 229 240 251 262 103 114 119 130 141 152 163 174 185 196 207 218 229 240 251 262 103 114 119 130 141 152 163 174 185 196 207 218 229 240 251 262 103 114 119 130 141 152 163 174 185 196 207 218 229 240 251 262 248046
+## drawn chats
+reset s0
+read s0 @0 +600 last rows taps
+ring s0 @0 +600
+save s0 600 ring
+draft s0 @600x8
+cycle s0 @600x8 draws from 1
+cycle s0 @601x8 draws from 2
+cycle s0 @602x8 draws from 3
+cycle s0 @603x8 draws from 4
+cycle s0 @604x8 draws from 5
+cycle s0 @605x8 draws from 6
+cycle s0 @606x8 draws from 7
+cycle s0 @607x8 draws from 8
+cycle s0 @608x8 draws from 9
+cycle s0 @609x8 draws from 10
+cycle s0 @611x8 draws from 12
+cycle s0 @612x8 draws from 13
+cycle s0 @614x8 draws from 15
+cycle s0 @615x8 draws from 16
+cycle s0 @617x8 draws from 18
+cycle s0 @618x8 draws from 19
+cycle s0 @619x8 draws from 20
+cycle s0 @622x8 draws from 23
+cycle s0 @623x8 draws from 24
+cycle s0 @625x8 draws from 26
+cycle s0 @627x8 draws from 28
+cycle s0 @630x8 draws from 31
+cycle s0 @633x8 draws from 34
+cycle s0 @634x8 draws from 35
+cycle s0 @635x8 draws from 36
+cycle s0 @636x8 draws from 37
+cycle s0 @637x8 draws from 38
+cycle s0 @641x8 draws from 42
+cycle s0 @643x8 draws from 44
+cycle s0 @647x8 draws from 48
+cycle s0 @648x8 draws from 49
+cycle s0 @649x8 draws from 50
+cycle s0 @650x8 draws from 51
+draft s0 @652x8
+check s0 @652x8 taps reads rows no greedy
+keep s0 @652 1/8
+draft s0 @653x8
+check s0 @653x8 taps reads rows no greedy
+keep s0 @653 2/8
+draft s0 @655x8
+check s0 @655x8 taps reads rows no greedy
+keep s0 @655 1/8
+draft s0 @656x8
+check s0 @656x8 taps reads rows no greedy
+keep s0 @656 1/8
+draft s0 @657x8
+check s0 @657x8 taps reads rows no greedy
+keep s0 @657 2/8
+trim
+reset s0
+read s0 @0 +400 last rows taps
+ring s0 @0 +400
+save s0 400 ring
+draft s0 @400x8
+cycle s0 @400x8 draws from 1
+cycle s0 @401x8 draws from 2
+cycle s0 @403x8 draws from 4
+cycle s0 @404x8 draws from 5
+cycle s0 @405x8 draws from 6
+cycle s0 @408x8 draws from 9
+cycle s0 @409x8 draws from 10
+cycle s0 @410x8 draws from 11
+cycle s0 @413x8 draws from 14
+cycle s0 @415x8 draws from 16
+cycle s0 @416x8 draws from 17
+cycle s0 @417x8 draws from 18
+cycle s0 @419x8 draws from 20
+cycle s0 @421x8 draws from 22
+cycle s0 @422x8 draws from 23
+cycle s0 @424x8 draws from 25
+cycle s0 @425x8 draws from 26
+cycle s0 @426x8 draws from 27
+cycle s0 @429x8 draws from 30
+cycle s0 @430x8 draws from 31
+cycle s0 @431x8 draws from 32
+cycle s0 @432x8 draws from 33
+cycle s0 @433x8 draws from 34
+cycle s0 @434x8 draws from 35
+cycle s0 @436x8 draws from 37
+cycle s0 @437x8 draws from 38
+cycle s0 @439x8 draws from 40
+cycle s0 @440x8 draws from 41
+cycle s0 @441x8 draws from 42
+cycle s0 @442x8 draws from 43
+cycle s0 @443x8 draws from 44
+cycle s0 @444x8 draws from 45
+cycle s0 @446x8 draws from 47
+cycle s0 @448x8 draws from 49
+cycle s0 @449x8 draws from 50
+cycle s0 @451x8 draws from 52
+draft s0 @452x8
+check s0 @452x8 taps reads rows no greedy
+keep s0 @452 1/8
+draft s0 @453x8
+check s0 @453x8 taps reads rows no greedy
+keep s0 @453 1/8
+draft s0 @454x8
+check s0 @454x8 taps reads rows no greedy
+keep s0 @454 1/8
+draft s0 @455x8
+check s0 @455x8 taps reads rows no greedy
+keep s0 @455 1/8
+draft s0 @456x8
+check s0 @456x8 taps reads rows no greedy
+keep s0 @456 1/8
+draft s0 @457x8
+check s0 @457x8 taps reads rows no greedy
+keep s0 @457 2/8
+trim
+reset s0
+read s0 @0 +300 last rows taps
+ring s0 @0 +300
+save s0 300 ring
+draft s0 @300x8
+declined s0 @300x8 draws from 1
+check s0 @300x8 taps reads rows no greedy
+keep s0 @300 1/8
+draft s0 @301x8
+declined s0 @301x8 draws from 2
+check s0 @301x8 taps reads rows no greedy
+keep s0 @301 1/8
+draft s0 @302x8
+declined s0 @302x8 draws from 3
+check s0 @302x8 taps reads rows no greedy
+keep s0 @302 1/8
+draft s0 @303x8
+declined s0 @303x8 draws from 4
+check s0 @303x8 taps reads rows no greedy
+keep s0 @303 1/8
+draft s0 @304x8
+declined s0 @304x8 draws from 5
+check s0 @304x8 taps reads rows no greedy
+keep s0 @304 1/8
+draft s0 @305x8
+declined s0 @305x8 draws from 6
+check s0 @305x8 taps reads rows no greedy
+keep s0 @305 1/8
+draft s0 @306x8
+declined s0 @306x8 draws from 7
+check s0 @306x8 taps reads rows no greedy
+keep s0 @306 1/8
+draft s0 @307x8
+declined s0 @307x8 draws from 8
+check s0 @307x8 taps reads rows no greedy
+keep s0 @307 3/8
+draft s0 @310x8
+declined s0 @310x8 draws from 11
+check s0 @310x8 taps reads rows no greedy
+keep s0 @310 1/8
+draft s0 @311x8
+declined s0 @311x8 draws from 12
+check s0 @311x8 taps reads rows no greedy
+keep s0 @311 3/8
+draft s0 @314x8
+declined s0 @314x8 draws from 15
+check s0 @314x8 taps reads rows no greedy
+keep s0 @314 2/8
+draft s0 @316x8
+declined s0 @316x8 draws from 17
+check s0 @316x8 taps reads rows no greedy
+keep s0 @316 1/8
+draft s0 @317x8
+declined s0 @317x8 draws from 18
+check s0 @317x8 taps reads rows no greedy
+keep s0 @317 1/8
+draft s0 @318x8
+declined s0 @318x8 draws from 19
+check s0 @318x8 taps reads rows no greedy
+keep s0 @318 1/8
+draft s0 @319x8
+declined s0 @319x8 draws from 20
+check s0 @319x8 taps reads rows no greedy
+keep s0 @319 1/8
+draft s0 @320x8
+declined s0 @320x8 draws from 21
+check s0 @320x8 taps reads rows no greedy
+keep s0 @320 1/8
+draft s0 @321x8
+declined s0 @321x8 draws from 22
+check s0 @321x8 taps reads rows no greedy
+keep s0 @321 2/8
+draft s0 @323x8
+declined s0 @323x8 draws from 24
+check s0 @323x8 taps reads rows no greedy
+keep s0 @323 4/8
+draft s0 @327x8
+declined s0 @327x8 draws from 28
+check s0 @327x8 taps reads rows no greedy
+keep s0 @327 1/8
+draft s0 @328x8
+declined s0 @328x8 draws from 29
+check s0 @328x8 taps reads rows no greedy
+keep s0 @328 1/8
+draft s0 @329x8
+declined s0 @329x8 draws from 30
+check s0 @329x8 taps reads rows no greedy
+keep s0 @329 1/8
+draft s0 @330x8
+declined s0 @330x8 draws from 31
+check s0 @330x8 taps reads rows no greedy
+keep s0 @330 3/8
+draft s0 @333x8
+declined s0 @333x8 draws from 34
+check s0 @333x8 taps reads rows no greedy
+keep s0 @333 1/8
+draft s0 @334x8
+declined s0 @334x8 draws from 35
+check s0 @334x8 taps reads rows no greedy
+keep s0 @334 1/8
+draft s0 @335x8
+declined s0 @335x8 draws from 36
+check s0 @335x8 taps reads rows no greedy
+keep s0 @335 1/8
+draft s0 @336x8
+declined s0 @336x8 draws from 37
+check s0 @336x8 taps reads rows no greedy
+keep s0 @336 1/8
+draft s0 @337x8
+declined s0 @337x8 draws from 38
+check s0 @337x8 taps reads rows no greedy
+keep s0 @337 2/8
+draft s0 @339x8
+declined s0 @339x8 draws from 40
+check s0 @339x8 taps reads rows no greedy
+keep s0 @339 4/8
+draft s0 @343x8
+declined s0 @343x8 draws from 44
+check s0 @343x8 taps reads rows no greedy
+keep s0 @343 1/8
+draft s0 @344x8
+declined s0 @344x8 draws from 45
+check s0 @344x8 taps reads rows no greedy
+keep s0 @344 1/8
+draft s0 @345x8
+declined s0 @345x8 draws from 46
+check s0 @345x8 taps reads rows no greedy
+keep s0 @345 2/8
+draft s0 @347x8
+declined s0 @347x8 draws from 48
+check s0 @347x8 taps reads rows no greedy
+keep s0 @347 4/8
+draft s0 @351x8
+declined s0 @351x8 draws from 52
+check s0 @351x8 taps reads rows no greedy
+keep s0 @351 2/8
+draft s0 @353x8
+check s0 @353x8 taps reads rows no greedy
+keep s0 @353 2/8
+draft s0 @355x8
+check s0 @355x8 taps reads rows no greedy
+keep s0 @355 1/8
+draft s0 @356x8
+check s0 @356x8 taps reads rows no greedy
+keep s0 @356 1/8
+draft s0 @357x8
+check s0 @357x8 taps reads rows no greedy
+keep s0 @357 2/8
+trim
+reset s0
+read s0 @0 +90 last rows taps
+ring s0 @0 +90
+save s0 90 ring
+draft s0 @90x8
+cycle s0 @90x8 draws from 1 counts 91
+cycle s0 @92x8 draws from 3 counts 93
+cycle s0 @93x8 draws from 4 counts 94
+cycle s0 @94x8 draws from 5 counts 95
+cycle s0 @95x8 draws from 6 counts 96
+cycle s0 @96x8 draws from 7 counts 97
+cycle s0 @97x8 draws from 8 counts 98
+cycle s0 @98x8 draws from 9 counts 99
+cycle s0 @99x8 draws from 10 counts 100
+cycle s0 @102x8 draws from 13 counts 103
+cycle s0 @104x8 draws from 15 counts 105
+cycle s0 @105x8 draws from 16 counts 106
+cycle s0 @107x8 draws from 18 counts 108
+cycle s0 @108x8 draws from 19 counts 109
+cycle s0 @109x8 draws from 20 counts 110
+cycle s0 @112x8 draws from 23 counts 113
+cycle s0 @113x8 draws from 24 counts 114
+cycle s0 @115x8 draws from 26 counts 116
+cycle s0 @117x8 draws from 28 counts 118
+cycle s0 @120x8 draws from 31 counts 121
+cycle s0 @121x8 draws from 32 counts 122
+cycle s0 @123x8 draws from 34 counts 124
+cycle s0 @124x8 draws from 35 counts 125
+cycle s0 @125x8 draws from 36 counts 126
+cycle s0 @126x8 draws from 37 counts 127
+cycle s0 @127x8 draws from 38 counts 128
+cycle s0 @131x8 draws from 42 counts 132
+cycle s0 @135x8 draws from 46 counts 136
+cycle s0 @138x8 draws from 49 counts 139
+cycle s0 @140x8 draws from 51 counts 141
+draft s0 @142x8
+check s0 @142x8 taps reads rows no greedy
+keep s0 @142 1/8
+draft s0 @143x8
+check s0 @143x8 taps reads rows no greedy
+keep s0 @143 2/8
+draft s0 @145x8
+check s0 @145x8 taps reads rows no greedy
+keep s0 @145 1/8
+draft s0 @146x8
+check s0 @146x8 taps reads rows no greedy
+keep s0 @146 2/8
+draft s0 @148x8
+check s0 @148x8 taps reads rows no greedy
+keep s0 @148 1/8
+trim
+reset s0
+read s0 @0 +70 last rows taps
+ring s0 @0 +70
+save s0 70 ring
+draft s0 @70x8
+cycle s0 @70x8 draws from 1 counts 71
+cycle s0 @77x8 draws from 8 counts 78
+cycle s0 @83x8 draws from 14 counts 84
+cycle s0 @87x8 draws from 18 counts 88
+cycle s0 @95x8 draws from 26 counts 96
+draft s0 @103x8
+check s0 @103x8 taps reads rows no greedy
+keep s0 @103 1/8
+draft s0 @104x8
+check s0 @104x8 taps reads rows no greedy
+keep s0 @104 1/8
+draft s0 @105x8
+check s0 @105x8 taps reads rows no greedy
+keep s0 @105 1/8
+draft s0 @106x8
+check s0 @106x8 taps reads rows no greedy
+keep s0 @106 1/8
+draft s0 @107x8
+check s0 @107x8 taps reads rows no greedy
+keep s0 @107 1/8
+draft s0 @108x8
+check s0 @108x8 taps reads rows no greedy
+keep s0 @108 1/8
+trim
+> 11: 665 106 917 528 539 1350 961 572 577 1388 199 210 1821 232 1043 1054 265 1706 917 1328 139 150 1761 572 177 988 199 1010 221 232 1843 254 265 506 517 528 1339 1350 161 172 177 588 199 210 221 232 243 254 665 106 517 128 539 1750 161 1372 577 188 199 610
+> 12: 198 209 220 231 642 1053 264 105 516 127 538 149 160 171 182 993 598 609 220 231 242 653 664 105 516 927 538 149 160 171 982 993 998 209 620 231 1042 1053 264 505 916 527 538 949 560 171 982 193 598 209 220 631 642 653 1064 505 516 127 138 549
+> 13: 181 992 1003 1414 619 630 641 652 263 104 1315 1326 137 148 559 170 581 592 1003 614 1419 230 241 652 263 104 115 526 1337 948 959 170 181 992 1003 1414 619 230 241 252 263 104 115 926 937 148 159 970 181 192 203 614 219 1430 241 252 1063 504 115 526
+> 14: 566 177 988 599 610 1421 1026 637 648 1459 100 111 1722 133 944 955 166 1777 988 1399 210 221 1826 637 248 1059 100 911 122 133 1744 155 166 577 588 599 1410 1421 226 237 248 659 100 111 122 133 144 155 566 177 588 199 610 1821 226 1437 1048 259 500 911
+> 15: 129 140 151 162 173 184 195 206 217 228 233 244 255 266 107 118 129 140 151 162 173 184 195 206 217 228 233 244 255 266 107 118 129 140 551 562 973 584 595 606
+## drawn, bf16 head
+reset s0
+read s0 @0 +600 last rows taps
+ring s0 @0 +600
+save s0 600 ring
+draft s0 @600x8
+cycle s0 @600x8 draws from 1
+cycle s0 @601x8 draws from 2
+cycle s0 @602x8 draws from 3
+cycle s0 @603x8 draws from 4
+cycle s0 @604x8 draws from 5
+cycle s0 @605x8 draws from 6
+cycle s0 @606x8 draws from 7
+cycle s0 @607x8 draws from 8
+cycle s0 @608x8 draws from 9
+cycle s0 @609x8 draws from 10
+cycle s0 @611x8 draws from 12
+cycle s0 @612x8 draws from 13
+cycle s0 @614x8 draws from 15
+cycle s0 @615x8 draws from 16
+cycle s0 @617x8 draws from 18
+cycle s0 @618x8 draws from 19
+cycle s0 @619x8 draws from 20
+cycle s0 @622x8 draws from 23
+cycle s0 @623x8 draws from 24
+cycle s0 @625x8 draws from 26
+cycle s0 @627x8 draws from 28
+cycle s0 @630x8 draws from 31
+cycle s0 @633x8 draws from 34
+cycle s0 @634x8 draws from 35
+cycle s0 @635x8 draws from 36
+cycle s0 @636x8 draws from 37
+cycle s0 @637x8 draws from 38
+cycle s0 @641x8 draws from 42
+cycle s0 @643x8 draws from 44
+cycle s0 @647x8 draws from 48
+cycle s0 @648x8 draws from 49
+cycle s0 @649x8 draws from 50
+cycle s0 @650x8 draws from 51
+draft s0 @652x8
+check s0 @652x8 taps reads rows no greedy
+keep s0 @652 1/8
+draft s0 @653x8
+check s0 @653x8 taps reads rows no greedy
+keep s0 @653 2/8
+draft s0 @655x8
+check s0 @655x8 taps reads rows no greedy
+keep s0 @655 1/8
+draft s0 @656x8
+check s0 @656x8 taps reads rows no greedy
+keep s0 @656 1/8
+draft s0 @657x8
+check s0 @657x8 taps reads rows no greedy
+keep s0 @657 2/8
+trim
+reset s0
+read s0 @0 +400 last rows top taps
+ring s0 @0 +400
+top64 row 0 step 0
+save s0 400 ring
+draft s0 @400x8
+cycle s0 @400x8 draws from 1
+cycle s0 @401x8 draws from 2
+cycle s0 @403x8 draws from 4
+cycle s0 @404x8 draws from 5
+cycle s0 @405x8 draws from 6
+cycle s0 @408x8 draws from 9
+cycle s0 @409x8 draws from 10
+cycle s0 @410x8 draws from 11
+cycle s0 @413x8 draws from 14
+cycle s0 @415x8 draws from 16
+cycle s0 @416x8 draws from 17
+cycle s0 @417x8 draws from 18
+cycle s0 @419x8 draws from 20
+cycle s0 @421x8 draws from 22
+cycle s0 @422x8 draws from 23
+cycle s0 @424x8 draws from 25
+cycle s0 @425x8 draws from 26
+cycle s0 @426x8 draws from 27
+cycle s0 @429x8 draws from 30
+cycle s0 @430x8 draws from 31
+cycle s0 @431x8 draws from 32
+cycle s0 @432x8 draws from 33
+cycle s0 @433x8 draws from 34
+cycle s0 @434x8 draws from 35
+cycle s0 @436x8 draws from 37
+cycle s0 @437x8 draws from 38
+cycle s0 @439x8 draws from 40
+cycle s0 @440x8 draws from 41
+cycle s0 @441x8 draws from 42
+cycle s0 @442x8 draws from 43
+cycle s0 @443x8 draws from 44
+cycle s0 @444x8 draws from 45
+cycle s0 @446x8 draws from 47
+cycle s0 @448x8 draws from 49
+cycle s0 @449x8 draws from 50
+cycle s0 @451x8 draws from 52
+draft s0 @452x8
+check s0 @452x8 taps reads rows no greedy
+keep s0 @452 1/8
+draft s0 @453x8
+check s0 @453x8 taps reads rows no greedy
+keep s0 @453 1/8
+draft s0 @454x8
+check s0 @454x8 taps reads rows no greedy
+keep s0 @454 1/8
+draft s0 @455x8
+check s0 @455x8 taps reads rows no greedy
+keep s0 @455 1/8
+draft s0 @456x8
+check s0 @456x8 taps reads rows no greedy
+keep s0 @456 1/8
+draft s0 @457x8
+check s0 @457x8 taps reads rows no greedy
+keep s0 @457 2/8
+trim
+reset s0
+read s0 @0 +300 last rows taps
+ring s0 @0 +300
+save s0 300 ring
+draft s0 @300x8
+declined s0 @300x8 draws from 1
+check s0 @300x8 taps reads rows no greedy
+keep s0 @300 1/8
+draft s0 @301x8
+declined s0 @301x8 draws from 2
+check s0 @301x8 taps reads rows no greedy
+keep s0 @301 1/8
+draft s0 @302x8
+declined s0 @302x8 draws from 3
+check s0 @302x8 taps reads rows no greedy
+keep s0 @302 1/8
+draft s0 @303x8
+declined s0 @303x8 draws from 4
+check s0 @303x8 taps reads rows no greedy
+keep s0 @303 1/8
+draft s0 @304x8
+declined s0 @304x8 draws from 5
+check s0 @304x8 taps reads rows no greedy
+keep s0 @304 1/8
+draft s0 @305x8
+declined s0 @305x8 draws from 6
+check s0 @305x8 taps reads rows no greedy
+keep s0 @305 1/8
+draft s0 @306x8
+declined s0 @306x8 draws from 7
+check s0 @306x8 taps reads rows no greedy
+keep s0 @306 1/8
+draft s0 @307x8
+declined s0 @307x8 draws from 8
+check s0 @307x8 taps reads rows no greedy
+keep s0 @307 3/8
+draft s0 @310x8
+declined s0 @310x8 draws from 11
+check s0 @310x8 taps reads rows no greedy
+keep s0 @310 1/8
+draft s0 @311x8
+declined s0 @311x8 draws from 12
+check s0 @311x8 taps reads rows no greedy
+keep s0 @311 3/8
+draft s0 @314x8
+declined s0 @314x8 draws from 15
+check s0 @314x8 taps reads rows no greedy
+keep s0 @314 2/8
+draft s0 @316x8
+declined s0 @316x8 draws from 17
+check s0 @316x8 taps reads rows no greedy
+keep s0 @316 1/8
+draft s0 @317x8
+declined s0 @317x8 draws from 18
+check s0 @317x8 taps reads rows no greedy
+keep s0 @317 1/8
+draft s0 @318x8
+declined s0 @318x8 draws from 19
+check s0 @318x8 taps reads rows no greedy
+keep s0 @318 1/8
+draft s0 @319x8
+declined s0 @319x8 draws from 20
+check s0 @319x8 taps reads rows no greedy
+keep s0 @319 1/8
+draft s0 @320x8
+declined s0 @320x8 draws from 21
+check s0 @320x8 taps reads rows no greedy
+keep s0 @320 1/8
+draft s0 @321x8
+declined s0 @321x8 draws from 22
+check s0 @321x8 taps reads rows no greedy
+keep s0 @321 2/8
+draft s0 @323x8
+declined s0 @323x8 draws from 24
+check s0 @323x8 taps reads rows no greedy
+keep s0 @323 4/8
+draft s0 @327x8
+declined s0 @327x8 draws from 28
+check s0 @327x8 taps reads rows no greedy
+keep s0 @327 1/8
+draft s0 @328x8
+declined s0 @328x8 draws from 29
+check s0 @328x8 taps reads rows no greedy
+keep s0 @328 1/8
+draft s0 @329x8
+declined s0 @329x8 draws from 30
+check s0 @329x8 taps reads rows no greedy
+keep s0 @329 1/8
+draft s0 @330x8
+declined s0 @330x8 draws from 31
+check s0 @330x8 taps reads rows no greedy
+keep s0 @330 3/8
+draft s0 @333x8
+declined s0 @333x8 draws from 34
+check s0 @333x8 taps reads rows no greedy
+keep s0 @333 1/8
+draft s0 @334x8
+declined s0 @334x8 draws from 35
+check s0 @334x8 taps reads rows no greedy
+keep s0 @334 1/8
+draft s0 @335x8
+declined s0 @335x8 draws from 36
+check s0 @335x8 taps reads rows no greedy
+keep s0 @335 1/8
+draft s0 @336x8
+declined s0 @336x8 draws from 37
+check s0 @336x8 taps reads rows no greedy
+keep s0 @336 1/8
+draft s0 @337x8
+declined s0 @337x8 draws from 38
+check s0 @337x8 taps reads rows no greedy
+keep s0 @337 2/8
+draft s0 @339x8
+declined s0 @339x8 draws from 40
+check s0 @339x8 taps reads rows no greedy
+keep s0 @339 4/8
+draft s0 @343x8
+declined s0 @343x8 draws from 44
+check s0 @343x8 taps reads rows no greedy
+keep s0 @343 1/8
+draft s0 @344x8
+declined s0 @344x8 draws from 45
+check s0 @344x8 taps reads rows no greedy
+keep s0 @344 1/8
+draft s0 @345x8
+declined s0 @345x8 draws from 46
+check s0 @345x8 taps reads rows no greedy
+keep s0 @345 2/8
+draft s0 @347x8
+declined s0 @347x8 draws from 48
+check s0 @347x8 taps reads rows no greedy
+keep s0 @347 4/8
+draft s0 @351x8
+declined s0 @351x8 draws from 52
+check s0 @351x8 taps reads rows no greedy
+keep s0 @351 2/8
+draft s0 @353x8
+check s0 @353x8 taps reads rows no greedy
+keep s0 @353 2/8
+draft s0 @355x8
+check s0 @355x8 taps reads rows no greedy
+keep s0 @355 1/8
+draft s0 @356x8
+check s0 @356x8 taps reads rows no greedy
+keep s0 @356 1/8
+draft s0 @357x8
+check s0 @357x8 taps reads rows no greedy
+keep s0 @357 2/8
+trim
+reset s0
+read s0 @0 +90 last rows taps
+ring s0 @0 +90
+save s0 90 ring
+draft s0 @90x8
+cycle s0 @90x8 draws from 1 counts 91
+cycle s0 @92x8 draws from 3 counts 93
+cycle s0 @93x8 draws from 4 counts 94
+cycle s0 @94x8 draws from 5 counts 95
+cycle s0 @95x8 draws from 6 counts 96
+cycle s0 @96x8 draws from 7 counts 97
+cycle s0 @97x8 draws from 8 counts 98
+cycle s0 @98x8 draws from 9 counts 99
+cycle s0 @99x8 draws from 10 counts 100
+cycle s0 @102x8 draws from 13 counts 103
+cycle s0 @104x8 draws from 15 counts 105
+cycle s0 @105x8 draws from 16 counts 106
+cycle s0 @107x8 draws from 18 counts 108
+cycle s0 @108x8 draws from 19 counts 109
+cycle s0 @109x8 draws from 20 counts 110
+cycle s0 @112x8 draws from 23 counts 113
+cycle s0 @113x8 draws from 24 counts 114
+cycle s0 @115x8 draws from 26 counts 116
+cycle s0 @117x8 draws from 28 counts 118
+cycle s0 @120x8 draws from 31 counts 121
+cycle s0 @121x8 draws from 32 counts 122
+cycle s0 @123x8 draws from 34 counts 124
+cycle s0 @124x8 draws from 35 counts 125
+cycle s0 @125x8 draws from 36 counts 126
+cycle s0 @126x8 draws from 37 counts 127
+cycle s0 @127x8 draws from 38 counts 128
+cycle s0 @131x8 draws from 42 counts 132
+cycle s0 @135x8 draws from 46 counts 136
+cycle s0 @138x8 draws from 49 counts 139
+cycle s0 @140x8 draws from 51 counts 141
+draft s0 @142x8
+check s0 @142x8 taps reads rows no greedy
+keep s0 @142 1/8
+draft s0 @143x8
+check s0 @143x8 taps reads rows no greedy
+keep s0 @143 2/8
+draft s0 @145x8
+check s0 @145x8 taps reads rows no greedy
+keep s0 @145 1/8
+draft s0 @146x8
+check s0 @146x8 taps reads rows no greedy
+keep s0 @146 2/8
+draft s0 @148x8
+check s0 @148x8 taps reads rows no greedy
+keep s0 @148 1/8
+trim
+reset s0
+read s0 @0 +70 last rows taps
+ring s0 @0 +70
+save s0 70 ring
+draft s0 @70x8
+cycle s0 @70x8 draws from 1 counts 71
+cycle s0 @77x8 draws from 8 counts 78
+cycle s0 @83x8 draws from 14 counts 84
+cycle s0 @87x8 draws from 18 counts 88
+cycle s0 @95x8 draws from 26 counts 96
+draft s0 @103x8
+check s0 @103x8 taps reads rows no greedy
+keep s0 @103 1/8
+draft s0 @104x8
+check s0 @104x8 taps reads rows no greedy
+keep s0 @104 1/8
+draft s0 @105x8
+check s0 @105x8 taps reads rows no greedy
+keep s0 @105 1/8
+draft s0 @106x8
+check s0 @106x8 taps reads rows no greedy
+keep s0 @106 1/8
+draft s0 @107x8
+check s0 @107x8 taps reads rows no greedy
+keep s0 @107 1/8
+draft s0 @108x8
+check s0 @108x8 taps reads rows no greedy
+keep s0 @108 1/8
+trim
+> 11: 665 106 917 528 539 1350 961 572 577 1388 199 210 1821 232 1043 1054 265 1706 917 1328 139 150 1761 572 177 988 199 1010 221 232 1843 254 265 506 517 528 1339 1350 161 172 177 588 199 210 221 232 243 254 665 106 517 128 539 1750 161 1372 577 188 199 610
+> 12: 198 209 220 231 642 1053 264 105 516 127 538 149 160 171 182 993 598 609 220 231 242 653 664 105 516 927 538 149 160 171 982 993 998 209 620 231 1042 1053 264 505 916 527 538 949 560 171 982 193 598 209 220 631 642 653 1064 505 516 127 138 549
+> 13: 181 992 1003 1414 619 630 641 652 263 104 1315 1326 137 148 559 170 581 592 1003 614 1419 230 241 652 263 104 115 526 1337 948 959 170 181 992 1003 1414 619 230 241 252 263 104 115 926 937 148 159 970 181 192 203 614 219 1430 241 252 1063 504 115 526
+> 14: 566 177 988 599 610 1421 1026 637 648 1459 100 111 1722 133 944 955 166 1777 988 1399 210 221 1826 637 248 1059 100 911 122 133 1744 155 166 577 588 599 1410 1421 226 237 248 659 100 111 122 133 144 155 566 177 588 199 610 1821 226 1437 1048 259 500 911
+> 15: 129 140 151 162 173 184 195 206 217 228 233 244 255 266 107 118 129 140 151 162 173 184 195 206 217 228 233 244 255 266 107 118 129 140 551 562 973 584 595 606
+## drawn, card rows
+reset s0
+read s0 @0 +600 last rows taps
+ring s0 @0 +600
+save s0 600 ring
+draft s0 @600x8
+cycle s0 @600x8 draws from 1
+cycle s0 @601x8 draws from 2
+cycle s0 @602x8 draws from 3
+cycle s0 @603x8 draws from 4
+cycle s0 @604x8 draws from 5
+cycle s0 @605x8 draws from 6
+cycle s0 @606x8 draws from 7
+cycle s0 @607x8 draws from 8
+cycle s0 @608x8 draws from 9
+cycle s0 @609x8 draws from 10
+cycle s0 @611x8 draws from 12
+cycle s0 @612x8 draws from 13
+cycle s0 @614x8 draws from 15
+cycle s0 @615x8 draws from 16
+cycle s0 @617x8 draws from 18
+cycle s0 @618x8 draws from 19
+cycle s0 @619x8 draws from 20
+cycle s0 @622x8 draws from 23
+cycle s0 @623x8 draws from 24
+cycle s0 @625x8 draws from 26
+cycle s0 @627x8 draws from 28
+cycle s0 @630x8 draws from 31
+cycle s0 @633x8 draws from 34
+cycle s0 @634x8 draws from 35
+cycle s0 @635x8 draws from 36
+cycle s0 @636x8 draws from 37
+cycle s0 @637x8 draws from 38
+cycle s0 @641x8 draws from 42
+cycle s0 @643x8 draws from 44
+cycle s0 @647x8 draws from 48
+cycle s0 @648x8 draws from 49
+cycle s0 @649x8 draws from 50
+cycle s0 @650x8 draws from 51
+draft s0 @652x8
+check s0 @652x8 taps reads rows job no greedy
+keep s0 @652 5/8
+draft s0 @657x8
+check s0 @657x8 taps reads rows job no greedy
+keep s0 @657 2/8
+trim
+reset s0
+read s0 @0 +400 last rows top taps
+ring s0 @0 +400
+top64 row 0 step 0
+save s0 400 ring
+draft s0 @400x8
+cycle s0 @400x8 draws from 1
+cycle s0 @401x8 draws from 2
+cycle s0 @403x8 draws from 4
+cycle s0 @404x8 draws from 5
+cycle s0 @405x8 draws from 6
+cycle s0 @408x8 draws from 9
+cycle s0 @409x8 draws from 10
+cycle s0 @410x8 draws from 11
+cycle s0 @413x8 draws from 14
+cycle s0 @415x8 draws from 16
+cycle s0 @416x8 draws from 17
+cycle s0 @417x8 draws from 18
+cycle s0 @419x8 draws from 20
+cycle s0 @421x8 draws from 22
+cycle s0 @422x8 draws from 23
+cycle s0 @424x8 draws from 25
+cycle s0 @425x8 draws from 26
+cycle s0 @426x8 draws from 27
+cycle s0 @429x8 draws from 30
+cycle s0 @430x8 draws from 31
+cycle s0 @431x8 draws from 32
+cycle s0 @432x8 draws from 33
+cycle s0 @433x8 draws from 34
+cycle s0 @434x8 draws from 35
+cycle s0 @436x8 draws from 37
+cycle s0 @437x8 draws from 38
+cycle s0 @439x8 draws from 40
+cycle s0 @440x8 draws from 41
+cycle s0 @441x8 draws from 42
+cycle s0 @442x8 draws from 43
+cycle s0 @443x8 draws from 44
+cycle s0 @444x8 draws from 45
+cycle s0 @446x8 draws from 47
+cycle s0 @448x8 draws from 49
+cycle s0 @449x8 draws from 50
+cycle s0 @451x8 draws from 52
+draft s0 @452x8
+check s0 @452x8 taps reads rows job no greedy
+keep s0 @452 5/8
+draft s0 @457x8
+check s0 @457x8 taps reads rows job no greedy
+keep s0 @457 2/8
+trim
+reset s0
+read s0 @0 +300 last rows taps
+ring s0 @0 +300
+save s0 300 ring
+draft s0 @300x8
+declined s0 @300x8 draws from 1
+check s0 @300x8 taps reads rows job no greedy
+keep s0 @300 5/8
+draft s0 @305x8
+declined s0 @305x8 draws from 6
+check s0 @305x8 taps reads rows job no greedy
+keep s0 @305 2/8
+draft s0 @307x8
+declined s0 @307x8 draws from 8
+check s0 @307x8 taps reads rows job no greedy
+keep s0 @307 4/8
+draft s0 @311x8
+declined s0 @311x8 draws from 12
+check s0 @311x8 taps reads rows job no greedy
+keep s0 @311 8/8
+draft s0 @319x8
+declined s0 @319x8 draws from 20
+check s0 @319x8 taps reads rows job no greedy
+keep s0 @319 8/8
+draft s0 @327x8
+declined s0 @327x8 draws from 28
+check s0 @327x8 taps reads rows job no greedy
+keep s0 @327 8/8
+draft s0 @335x8
+declined s0 @335x8 draws from 36
+check s0 @335x8 taps reads rows job no greedy
+keep s0 @335 8/8
+draft s0 @343x8
+declined s0 @343x8 draws from 44
+check s0 @343x8 taps reads rows job no greedy
+keep s0 @343 8/8
+draft s0 @351x8
+declined s0 @351x8 draws from 52
+check s0 @351x8 taps reads rows job no greedy
+keep s0 @351 8/8
+trim
+reset s0
+read s0 @0 +90 last rows taps
+ring s0 @0 +90
+save s0 90 ring
+draft s0 @90x8
+cycle s0 @90x8 draws from 1 counts 91
+cycle s0 @92x8 draws from 3 counts 93
+cycle s0 @93x8 draws from 4 counts 94
+cycle s0 @94x8 draws from 5 counts 95
+cycle s0 @95x8 draws from 6 counts 96
+cycle s0 @96x8 draws from 7 counts 97
+cycle s0 @97x8 draws from 8 counts 98
+cycle s0 @98x8 draws from 9 counts 99
+cycle s0 @99x8 draws from 10 counts 100
+cycle s0 @102x8 draws from 13 counts 103
+cycle s0 @104x8 draws from 15 counts 105
+cycle s0 @105x8 draws from 16 counts 106
+cycle s0 @107x8 draws from 18 counts 108
+cycle s0 @108x8 draws from 19 counts 109
+cycle s0 @109x8 draws from 20 counts 110
+cycle s0 @112x8 draws from 23 counts 113
+cycle s0 @113x8 draws from 24 counts 114
+cycle s0 @115x8 draws from 26 counts 116
+cycle s0 @117x8 draws from 28 counts 118
+cycle s0 @120x8 draws from 31 counts 121
+cycle s0 @121x8 draws from 32 counts 122
+cycle s0 @123x8 draws from 34 counts 124
+cycle s0 @124x8 draws from 35 counts 125
+cycle s0 @125x8 draws from 36 counts 126
+cycle s0 @126x8 draws from 37 counts 127
+cycle s0 @127x8 draws from 38 counts 128
+cycle s0 @131x8 draws from 42 counts 132
+cycle s0 @135x8 draws from 46 counts 136
+cycle s0 @138x8 draws from 49 counts 139
+cycle s0 @140x8 draws from 51 counts 141
+draft s0 @142x8
+check s0 @142x8 taps reads rows no greedy
+keep s0 @142 1/8
+draft s0 @143x8
+check s0 @143x8 taps reads rows no greedy
+keep s0 @143 2/8
+draft s0 @145x8
+check s0 @145x8 taps reads rows no greedy
+keep s0 @145 1/8
+draft s0 @146x8
+check s0 @146x8 taps reads rows no greedy
+keep s0 @146 2/8
+draft s0 @148x8
+check s0 @148x8 taps reads rows no greedy
+keep s0 @148 1/8
+trim
+reset s0
+read s0 @0 +70 last rows taps
+ring s0 @0 +70
+save s0 70 ring
+draft s0 @70x8
+cycle s0 @70x8 draws from 1 counts 71
+cycle s0 @77x8 draws from 8 counts 78
+cycle s0 @83x8 draws from 14 counts 84
+cycle s0 @87x8 draws from 18 counts 88
+cycle s0 @95x8 draws from 26 counts 96
+draft s0 @103x8
+check s0 @103x8 taps reads rows no greedy
+keep s0 @103 1/8
+draft s0 @104x8
+check s0 @104x8 taps reads rows no greedy
+keep s0 @104 1/8
+draft s0 @105x8
+check s0 @105x8 taps reads rows no greedy
+keep s0 @105 1/8
+draft s0 @106x8
+check s0 @106x8 taps reads rows no greedy
+keep s0 @106 1/8
+draft s0 @107x8
+check s0 @107x8 taps reads rows no greedy
+keep s0 @107 1/8
+draft s0 @108x8
+check s0 @108x8 taps reads rows no greedy
+keep s0 @108 1/8
+trim
+> 11: 665 106 917 528 539 1350 961 572 577 1388 199 210 1821 232 1043 1054 265 1706 917 1328 139 150 1761 572 177 988 199 1010 221 232 1843 254 265 506 517 528 1339 1350 161 172 177 588 199 210 221 232 243 254 665 106 517 128 539 150 161 172 177 188 199 210
+> 12: 198 209 220 231 642 1053 264 105 516 127 538 149 160 171 182 993 598 609 220 231 242 653 664 105 516 927 538 149 160 171 982 993 998 209 620 231 1042 1053 264 505 916 527 538 949 560 171 982 193 598 209 220 631 642 253 264 105 116 127 138 149
+> 13: 181 192 203 214 219 230 241 252 263 104 115 126 137 148 159 170 181 192 203 214 219 230 241 252 263 104 115 126 137 148 159 170 181 192 203 214 219 230 241 252 263 104 115 126 137 148 159 170 181 192 203 214 219 230 241 252 263 104 115 126
+> 14: 566 177 988 599 610 1421 1026 637 648 1459 100 111 1722 133 944 955 166 1777 988 1399 210 221 1826 637 248 1059 100 911 122 133 1744 155 166 577 588 599 1410 1421 226 237 248 659 100 111 122 133 144 155 566 177 588 199 610 1821 226 1437 1048 259 500 911
+> 15: 129 140 151 162 173 184 195 206 217 228 233 244 255 266 107 118 129 140 151 162 173 184 195 206 217 228 233 244 255 266 107 118 129 140 551 562 973 584 595 606
+## drawn, no fused cycle
+reset s0
+read s0 @0 +600 last rows taps
+ring s0 @0 +600
+save s0 600 ring
+draft s0 @600x8
+check s0 @600x8 taps reads rows no greedy
+keep s0 @600 1/8
+draft s0 @601x8
+check s0 @601x8 taps reads rows no greedy
+keep s0 @601 1/8
+draft s0 @602x8
+check s0 @602x8 taps reads rows no greedy
+keep s0 @602 1/8
+draft s0 @603x8
+check s0 @603x8 taps reads rows no greedy
+keep s0 @603 1/8
+draft s0 @604x8
+check s0 @604x8 taps reads rows no greedy
+keep s0 @604 1/8
+draft s0 @605x8
+check s0 @605x8 taps reads rows no greedy
+keep s0 @605 1/8
+draft s0 @606x8
+check s0 @606x8 taps reads rows no greedy
+keep s0 @606 1/8
+draft s0 @607x8
+check s0 @607x8 taps reads rows no greedy
+keep s0 @607 1/8
+draft s0 @608x8
+check s0 @608x8 taps reads rows no greedy
+keep s0 @608 1/8
+draft s0 @609x8
+check s0 @609x8 taps reads rows no greedy
+keep s0 @609 2/8
+draft s0 @611x8
+check s0 @611x8 taps reads rows no greedy
+keep s0 @611 1/8
+draft s0 @612x8
+check s0 @612x8 taps reads rows no greedy
+keep s0 @612 2/8
+draft s0 @614x8
+check s0 @614x8 taps reads rows no greedy
+keep s0 @614 1/8
+draft s0 @615x8
+check s0 @615x8 taps reads rows no greedy
+keep s0 @615 2/8
+draft s0 @617x8
+check s0 @617x8 taps reads rows no greedy
+keep s0 @617 1/8
+draft s0 @618x8
+check s0 @618x8 taps reads rows no greedy
+keep s0 @618 1/8
+draft s0 @619x8
+check s0 @619x8 taps reads rows no greedy
+keep s0 @619 3/8
+draft s0 @622x8
+check s0 @622x8 taps reads rows no greedy
+keep s0 @622 1/8
+draft s0 @623x8
+check s0 @623x8 taps reads rows no greedy
+keep s0 @623 2/8
+draft s0 @625x8
+check s0 @625x8 taps reads rows no greedy
+keep s0 @625 2/8
+draft s0 @627x8
+check s0 @627x8 taps reads rows no greedy
+keep s0 @627 3/8
+draft s0 @630x8
+check s0 @630x8 taps reads rows no greedy
+keep s0 @630 3/8
+draft s0 @633x8
+check s0 @633x8 taps reads rows no greedy
+keep s0 @633 1/8
+draft s0 @634x8
+check s0 @634x8 taps reads rows no greedy
+keep s0 @634 1/8
+draft s0 @635x8
+check s0 @635x8 taps reads rows no greedy
+keep s0 @635 1/8
+draft s0 @636x8
+check s0 @636x8 taps reads rows no greedy
+keep s0 @636 1/8
+draft s0 @637x8
+check s0 @637x8 taps reads rows no greedy
+keep s0 @637 4/8
+draft s0 @641x8
+check s0 @641x8 taps reads rows no greedy
+keep s0 @641 2/8
+draft s0 @643x8
+check s0 @643x8 taps reads rows no greedy
+keep s0 @643 4/8
+draft s0 @647x8
+check s0 @647x8 taps reads rows no greedy
+keep s0 @647 1/8
+draft s0 @648x8
+check s0 @648x8 taps reads rows no greedy
+keep s0 @648 1/8
+draft s0 @649x8
+check s0 @649x8 taps reads rows no greedy
+keep s0 @649 1/8
+draft s0 @650x8
+check s0 @650x8 taps reads rows no greedy
+keep s0 @650 2/8
+draft s0 @652x8
+check s0 @652x8 taps reads rows no greedy
+keep s0 @652 1/8
+draft s0 @653x8
+check s0 @653x8 taps reads rows no greedy
+keep s0 @653 2/8
+draft s0 @655x8
+check s0 @655x8 taps reads rows no greedy
+keep s0 @655 1/8
+draft s0 @656x8
+check s0 @656x8 taps reads rows no greedy
+keep s0 @656 1/8
+draft s0 @657x8
+check s0 @657x8 taps reads rows no greedy
+keep s0 @657 2/8
+trim
+reset s0
+read s0 @0 +400 last rows taps
+ring s0 @0 +400
+save s0 400 ring
+draft s0 @400x8
+check s0 @400x8 taps reads rows no greedy
+keep s0 @400 1/8
+draft s0 @401x8
+check s0 @401x8 taps reads rows no greedy
+keep s0 @401 2/8
+draft s0 @403x8
+check s0 @403x8 taps reads rows no greedy
+keep s0 @403 1/8
+draft s0 @404x8
+check s0 @404x8 taps reads rows no greedy
+keep s0 @404 1/8
+draft s0 @405x8
+check s0 @405x8 taps reads rows no greedy
+keep s0 @405 3/8
+draft s0 @408x8
+check s0 @408x8 taps reads rows no greedy
+keep s0 @408 1/8
+draft s0 @409x8
+check s0 @409x8 taps reads rows no greedy
+keep s0 @409 1/8
+draft s0 @410x8
+check s0 @410x8 taps reads rows no greedy
+keep s0 @410 3/8
+draft s0 @413x8
+check s0 @413x8 taps reads rows no greedy
+keep s0 @413 2/8
+draft s0 @415x8
+check s0 @415x8 taps reads rows no greedy
+keep s0 @415 1/8
+draft s0 @416x8
+check s0 @416x8 taps reads rows no greedy
+keep s0 @416 1/8
+draft s0 @417x8
+check s0 @417x8 taps reads rows no greedy
+keep s0 @417 2/8
+draft s0 @419x8
+check s0 @419x8 taps reads rows no greedy
+keep s0 @419 2/8
+draft s0 @421x8
+check s0 @421x8 taps reads rows no greedy
+keep s0 @421 1/8
+draft s0 @422x8
+check s0 @422x8 taps reads rows no greedy
+keep s0 @422 2/8
+draft s0 @424x8
+check s0 @424x8 taps reads rows no greedy
+keep s0 @424 1/8
+draft s0 @425x8
+check s0 @425x8 taps reads rows no greedy
+keep s0 @425 1/8
+draft s0 @426x8
+check s0 @426x8 taps reads rows no greedy
+keep s0 @426 3/8
+draft s0 @429x8
+check s0 @429x8 taps reads rows no greedy
+keep s0 @429 1/8
+draft s0 @430x8
+check s0 @430x8 taps reads rows no greedy
+keep s0 @430 1/8
+draft s0 @431x8
+check s0 @431x8 taps reads rows no greedy
+keep s0 @431 1/8
+draft s0 @432x8
+check s0 @432x8 taps reads rows no greedy
+keep s0 @432 1/8
+draft s0 @433x8
+check s0 @433x8 taps reads rows no greedy
+keep s0 @433 1/8
+draft s0 @434x8
+check s0 @434x8 taps reads rows no greedy
+keep s0 @434 2/8
+draft s0 @436x8
+check s0 @436x8 taps reads rows no greedy
+keep s0 @436 1/8
+draft s0 @437x8
+check s0 @437x8 taps reads rows no greedy
+keep s0 @437 2/8
+draft s0 @439x8
+check s0 @439x8 taps reads rows no greedy
+keep s0 @439 1/8
+draft s0 @440x8
+check s0 @440x8 taps reads rows no greedy
+keep s0 @440 1/8
+draft s0 @441x8
+check s0 @441x8 taps reads rows no greedy
+keep s0 @441 1/8
+draft s0 @442x8
+check s0 @442x8 taps reads rows no greedy
+keep s0 @442 1/8
+draft s0 @443x8
+check s0 @443x8 taps reads rows no greedy
+keep s0 @443 1/8
+draft s0 @444x8
+check s0 @444x8 taps reads rows no greedy
+keep s0 @444 2/8
+draft s0 @446x8
+check s0 @446x8 taps reads rows no greedy
+keep s0 @446 2/8
+draft s0 @448x8
+check s0 @448x8 taps reads rows no greedy
+keep s0 @448 1/8
+draft s0 @449x8
+check s0 @449x8 taps reads rows no greedy
+keep s0 @449 2/8
+draft s0 @451x8
+check s0 @451x8 taps reads rows no greedy
+keep s0 @451 1/8
+draft s0 @452x8
+check s0 @452x8 taps reads rows no greedy
+keep s0 @452 1/8
+draft s0 @453x8
+check s0 @453x8 taps reads rows no greedy
+keep s0 @453 1/8
+draft s0 @454x8
+check s0 @454x8 taps reads rows no greedy
+keep s0 @454 1/8
+draft s0 @455x8
+check s0 @455x8 taps reads rows no greedy
+keep s0 @455 1/8
+draft s0 @456x8
+check s0 @456x8 taps reads rows no greedy
+keep s0 @456 1/8
+draft s0 @457x8
+check s0 @457x8 taps reads rows no greedy
+keep s0 @457 2/8
+trim
+reset s0
+read s0 @0 +300 last rows taps
+ring s0 @0 +300
+save s0 300 ring
+draft s0 @300x8
+check s0 @300x8 taps reads rows no greedy
+keep s0 @300 1/8
+draft s0 @301x8
+check s0 @301x8 taps reads rows no greedy
+keep s0 @301 1/8
+draft s0 @302x8
+check s0 @302x8 taps reads rows no greedy
+keep s0 @302 1/8
+draft s0 @303x8
+check s0 @303x8 taps reads rows no greedy
+keep s0 @303 1/8
+draft s0 @304x8
+check s0 @304x8 taps reads rows no greedy
+keep s0 @304 1/8
+draft s0 @305x8
+check s0 @305x8 taps reads rows no greedy
+keep s0 @305 1/8
+draft s0 @306x8
+check s0 @306x8 taps reads rows no greedy
+keep s0 @306 1/8
+draft s0 @307x8
+check s0 @307x8 taps reads rows no greedy
+keep s0 @307 3/8
+draft s0 @310x8
+check s0 @310x8 taps reads rows no greedy
+keep s0 @310 1/8
+draft s0 @311x8
+check s0 @311x8 taps reads rows no greedy
+keep s0 @311 3/8
+draft s0 @314x8
+check s0 @314x8 taps reads rows no greedy
+keep s0 @314 2/8
+draft s0 @316x8
+check s0 @316x8 taps reads rows no greedy
+keep s0 @316 1/8
+draft s0 @317x8
+check s0 @317x8 taps reads rows no greedy
+keep s0 @317 1/8
+draft s0 @318x8
+check s0 @318x8 taps reads rows no greedy
+keep s0 @318 1/8
+draft s0 @319x8
+check s0 @319x8 taps reads rows no greedy
+keep s0 @319 1/8
+draft s0 @320x8
+check s0 @320x8 taps reads rows no greedy
+keep s0 @320 1/8
+draft s0 @321x8
+check s0 @321x8 taps reads rows no greedy
+keep s0 @321 2/8
+draft s0 @323x8
+check s0 @323x8 taps reads rows no greedy
+keep s0 @323 4/8
+draft s0 @327x8
+check s0 @327x8 taps reads rows no greedy
+keep s0 @327 1/8
+draft s0 @328x8
+check s0 @328x8 taps reads rows no greedy
+keep s0 @328 1/8
+draft s0 @329x8
+check s0 @329x8 taps reads rows no greedy
+keep s0 @329 1/8
+draft s0 @330x8
+check s0 @330x8 taps reads rows no greedy
+keep s0 @330 3/8
+draft s0 @333x8
+check s0 @333x8 taps reads rows no greedy
+keep s0 @333 1/8
+draft s0 @334x8
+check s0 @334x8 taps reads rows no greedy
+keep s0 @334 1/8
+draft s0 @335x8
+check s0 @335x8 taps reads rows no greedy
+keep s0 @335 1/8
+draft s0 @336x8
+check s0 @336x8 taps reads rows no greedy
+keep s0 @336 1/8
+draft s0 @337x8
+check s0 @337x8 taps reads rows no greedy
+keep s0 @337 2/8
+draft s0 @339x8
+check s0 @339x8 taps reads rows no greedy
+keep s0 @339 4/8
+draft s0 @343x8
+check s0 @343x8 taps reads rows no greedy
+keep s0 @343 1/8
+draft s0 @344x8
+check s0 @344x8 taps reads rows no greedy
+keep s0 @344 1/8
+draft s0 @345x8
+check s0 @345x8 taps reads rows no greedy
+keep s0 @345 2/8
+draft s0 @347x8
+check s0 @347x8 taps reads rows no greedy
+keep s0 @347 4/8
+draft s0 @351x8
+check s0 @351x8 taps reads rows no greedy
+keep s0 @351 2/8
+draft s0 @353x8
+check s0 @353x8 taps reads rows no greedy
+keep s0 @353 2/8
+draft s0 @355x8
+check s0 @355x8 taps reads rows no greedy
+keep s0 @355 1/8
+draft s0 @356x8
+check s0 @356x8 taps reads rows no greedy
+keep s0 @356 1/8
+draft s0 @357x8
+check s0 @357x8 taps reads rows no greedy
+keep s0 @357 2/8
+trim
+reset s0
+read s0 @0 +90 last rows taps
+ring s0 @0 +90
+save s0 90 ring
+draft s0 @90x8
+check s0 @90x8 taps reads rows no greedy
+keep s0 @90 2/8
+draft s0 @92x8
+check s0 @92x8 taps reads rows no greedy
+keep s0 @92 1/8
+draft s0 @93x8
+check s0 @93x8 taps reads rows no greedy
+keep s0 @93 1/8
+draft s0 @94x8
+check s0 @94x8 taps reads rows no greedy
+keep s0 @94 1/8
+draft s0 @95x8
+check s0 @95x8 taps reads rows no greedy
+keep s0 @95 1/8
+draft s0 @96x8
+check s0 @96x8 taps reads rows no greedy
+keep s0 @96 1/8
+draft s0 @97x8
+check s0 @97x8 taps reads rows no greedy
+keep s0 @97 1/8
+draft s0 @98x8
+check s0 @98x8 taps reads rows no greedy
+keep s0 @98 1/8
+draft s0 @99x8
+check s0 @99x8 taps reads rows no greedy
+keep s0 @99 3/8
+draft s0 @102x8
+check s0 @102x8 taps reads rows no greedy
+keep s0 @102 2/8
+draft s0 @104x8
+check s0 @104x8 taps reads rows no greedy
+keep s0 @104 1/8
+draft s0 @105x8
+check s0 @105x8 taps reads rows no greedy
+keep s0 @105 2/8
+draft s0 @107x8
+check s0 @107x8 taps reads rows no greedy
+keep s0 @107 1/8
+draft s0 @108x8
+check s0 @108x8 taps reads rows no greedy
+keep s0 @108 1/8
+draft s0 @109x8
+check s0 @109x8 taps reads rows no greedy
+keep s0 @109 3/8
+draft s0 @112x8
+check s0 @112x8 taps reads rows no greedy
+keep s0 @112 1/8
+draft s0 @113x8
+check s0 @113x8 taps reads rows no greedy
+keep s0 @113 2/8
+draft s0 @115x8
+check s0 @115x8 taps reads rows no greedy
+keep s0 @115 1/8
+draft s0 @116x8
+check s0 @116x8 taps reads rows no greedy
+keep s0 @116 1/8
+draft s0 @117x8
+check s0 @117x8 taps reads rows no greedy
+keep s0 @117 2/8
+draft s0 @119x8
+check s0 @119x8 taps reads rows no greedy
+keep s0 @119 1/8
+draft s0 @120x8
+check s0 @120x8 taps reads rows no greedy
+keep s0 @120 1/8
+draft s0 @121x8
+check s0 @121x8 taps reads rows no greedy
+keep s0 @121 2/8
+draft s0 @123x8
+check s0 @123x8 taps reads rows no greedy
+keep s0 @123 1/8
+draft s0 @124x8
+check s0 @124x8 taps reads rows no greedy
+keep s0 @124 1/8
+draft s0 @125x8
+check s0 @125x8 taps reads rows no greedy
+keep s0 @125 1/8
+draft s0 @126x8
+check s0 @126x8 taps reads rows no greedy
+keep s0 @126 1/8
+draft s0 @127x8
+check s0 @127x8 taps reads rows no greedy
+keep s0 @127 3/8
+draft s0 @130x8
+check s0 @130x8 taps reads rows no greedy
+keep s0 @130 1/8
+draft s0 @131x8
+check s0 @131x8 taps reads rows no greedy
+keep s0 @131 1/8
+draft s0 @132x8
+check s0 @132x8 taps reads rows no greedy
+keep s0 @132 2/8
+draft s0 @134x8
+check s0 @134x8 taps reads rows no greedy
+keep s0 @134 4/8
+draft s0 @138x8
+check s0 @138x8 taps reads rows no greedy
+keep s0 @138 3/8
+draft s0 @141x8
+check s0 @141x8 taps reads rows no greedy
+keep s0 @141 1/8
+draft s0 @142x8
+check s0 @142x8 taps reads rows no greedy
+keep s0 @142 1/8
+draft s0 @143x8
+check s0 @143x8 taps reads rows no greedy
+keep s0 @143 2/8
+draft s0 @145x8
+check s0 @145x8 taps reads rows no greedy
+keep s0 @145 1/8
+draft s0 @146x8
+check s0 @146x8 taps reads rows no greedy
+keep s0 @146 3/8
+trim
+reset s0
+read s0 @0 +70 last rows taps
+ring s0 @0 +70
+save s0 70 ring
+draft s0 @70x8
+check s0 @70x8 taps reads rows no greedy
+keep s0 @70 7/8
+draft s0 @77x8
+check s0 @77x8 taps reads rows no greedy
+keep s0 @77 6/8
+draft s0 @83x8
+check s0 @83x8 taps reads rows no greedy
+keep s0 @83 3/8
+draft s0 @86x8
+check s0 @86x8 taps reads rows no greedy
+keep s0 @86 1/8
+draft s0 @87x8
+check s0 @87x8 taps reads rows no greedy
+keep s0 @87 1/8
+draft s0 @88x8
+check s0 @88x8 taps reads rows no greedy
+keep s0 @88 1/8
+draft s0 @89x8
+check s0 @89x8 taps reads rows no greedy
+keep s0 @89 1/8
+draft s0 @90x8
+check s0 @90x8 taps reads rows no greedy
+keep s0 @90 1/8
+draft s0 @91x8
+check s0 @91x8 taps reads rows no greedy
+keep s0 @91 1/8
+draft s0 @92x8
+check s0 @92x8 taps reads rows no greedy
+keep s0 @92 1/8
+draft s0 @93x8
+check s0 @93x8 taps reads rows no greedy
+keep s0 @93 1/8
+draft s0 @94x8
+check s0 @94x8 taps reads rows no greedy
+keep s0 @94 1/8
+draft s0 @95x8
+check s0 @95x8 taps reads rows no greedy
+keep s0 @95 1/8
+draft s0 @96x8
+check s0 @96x8 taps reads rows no greedy
+keep s0 @96 1/8
+draft s0 @97x8
+check s0 @97x8 taps reads rows no greedy
+keep s0 @97 1/8
+draft s0 @98x8
+check s0 @98x8 taps reads rows no greedy
+keep s0 @98 1/8
+draft s0 @99x8
+check s0 @99x8 taps reads rows no greedy
+keep s0 @99 1/8
+draft s0 @100x8
+check s0 @100x8 taps reads rows no greedy
+keep s0 @100 1/8
+draft s0 @101x8
+check s0 @101x8 taps reads rows no greedy
+keep s0 @101 1/8
+draft s0 @102x8
+check s0 @102x8 taps reads rows no greedy
+keep s0 @102 1/8
+draft s0 @103x8
+check s0 @103x8 taps reads rows no greedy
+keep s0 @103 1/8
+draft s0 @104x8
+check s0 @104x8 taps reads rows no greedy
+keep s0 @104 1/8
+draft s0 @105x8
+check s0 @105x8 taps reads rows no greedy
+keep s0 @105 2/8
+draft s0 @107x8
+check s0 @107x8 taps reads rows no greedy
+keep s0 @107 1/8
+draft s0 @108x8
+check s0 @108x8 taps reads rows no greedy
+keep s0 @108 1/8
+trim
+> 11: 665 106 917 528 539 1350 961 572 577 1388 199 210 1821 232 1043 1054 265 1706 917 1328 139 150 1761 572 177 988 199 1010 221 232 1843 254 265 506 517 528 1339 1350 161 172 177 588 199 210 221 232 243 254 665 106 517 128 539 1750 161 1372 577 188 199 610
+> 12: 198 209 220 231 642 1053 264 105 516 127 538 149 160 171 182 993 598 609 220 231 242 653 664 105 516 927 538 149 160 171 982 993 998 209 620 231 1042 1053 264 505 916 527 538 949 560 171 982 193 598 209 220 631 642 653 1064 505 516 127 138 549
+> 13: 181 992 1003 1414 619 630 641 652 263 104 1315 1326 137 148 559 170 581 592 1003 614 1419 230 241 652 263 104 115 526 1337 948 959 170 181 992 1003 1414 619 230 241 252 263 104 115 926 937 148 159 970 181 192 203 614 219 1430 241 252 1063 504 115 526
+> 14: 566 177 1388 599 610 1421 1026 237 648 1459 100 111 1722 133 944 955 166 1777 988 1399 210 221 1826 1037 248 1059 500 1311 122 533 1744 155 166 577 588 599 1410 1421 226 237 648 659 500 111 522 133 144 155 966 177 188 199 1010 1821 226 1837 1048 259 100 911
+> 15: 129 140 151 162 173 184 195 206 217 228 233 244 255 266 107 118 529 540 551 562 973 584 595 606 617 628 633 644 655 666 507 518 929 940 951 962 173 984 995 1006
+## drawn, no drafter
+reset s0
+read s0 @0 +600 last rows
+save s0 600
+write s0 @600 rows no greedy
+write s0 @601 rows no greedy
+write s0 @602 rows no greedy
+write s0 @603 rows no greedy
+write s0 @604 rows no greedy
+write s0 @605 rows no greedy
+write s0 @606 rows no greedy
+write s0 @607 rows no greedy
+write s0 @608 rows no greedy
+write s0 @609 rows no greedy
+write s0 @610 rows no greedy
+write s0 @611 rows no greedy
+write s0 @612 rows no greedy
+write s0 @613 rows no greedy
+write s0 @614 rows no greedy
+write s0 @615 rows no greedy
+write s0 @616 rows no greedy
+write s0 @617 rows no greedy
+write s0 @618 rows no greedy
+write s0 @619 rows no greedy
+write s0 @620 rows no greedy
+write s0 @621 rows no greedy
+write s0 @622 rows no greedy
+write s0 @623 rows no greedy
+write s0 @624 rows no greedy
+write s0 @625 rows no greedy
+write s0 @626 rows no greedy
+write s0 @627 rows no greedy
+write s0 @628 rows no greedy
+write s0 @629 rows no greedy
+write s0 @630 rows no greedy
+write s0 @631 rows no greedy
+write s0 @632 rows no greedy
+write s0 @633 rows no greedy
+write s0 @634 rows no greedy
+write s0 @635 rows no greedy
+write s0 @636 rows no greedy
+write s0 @637 rows no greedy
+write s0 @638 rows no greedy
+write s0 @639 rows no greedy
+write s0 @640 rows no greedy
+write s0 @641 rows no greedy
+write s0 @642 rows no greedy
+write s0 @643 rows no greedy
+write s0 @644 rows no greedy
+write s0 @645 rows no greedy
+write s0 @646 rows no greedy
+write s0 @647 rows no greedy
+write s0 @648 rows no greedy
+write s0 @649 rows no greedy
+write s0 @650 rows no greedy
+write s0 @651 rows no greedy
+write s0 @652 rows no greedy
+write s0 @653 rows no greedy
+write s0 @654 rows no greedy
+write s0 @655 rows no greedy
+write s0 @656 rows no greedy
+write s0 @657 rows no greedy
+write s0 @658 rows no greedy
+trim
+reset s0
+read s0 @0 +400 last rows
+save s0 400
+write s0 @400 rows no greedy
+write s0 @401 rows no greedy
+write s0 @402 rows no greedy
+write s0 @403 rows no greedy
+write s0 @404 rows no greedy
+write s0 @405 rows no greedy
+write s0 @406 rows no greedy
+write s0 @407 rows no greedy
+write s0 @408 rows no greedy
+write s0 @409 rows no greedy
+write s0 @410 rows no greedy
+write s0 @411 rows no greedy
+write s0 @412 rows no greedy
+write s0 @413 rows no greedy
+write s0 @414 rows no greedy
+write s0 @415 rows no greedy
+write s0 @416 rows no greedy
+write s0 @417 rows no greedy
+write s0 @418 rows no greedy
+write s0 @419 rows no greedy
+write s0 @420 rows no greedy
+write s0 @421 rows no greedy
+write s0 @422 rows no greedy
+write s0 @423 rows no greedy
+write s0 @424 rows no greedy
+write s0 @425 rows no greedy
+write s0 @426 rows no greedy
+write s0 @427 rows no greedy
+write s0 @428 rows no greedy
+write s0 @429 rows no greedy
+write s0 @430 rows no greedy
+write s0 @431 rows no greedy
+write s0 @432 rows no greedy
+write s0 @433 rows no greedy
+write s0 @434 rows no greedy
+write s0 @435 rows no greedy
+write s0 @436 rows no greedy
+write s0 @437 rows no greedy
+write s0 @438 rows no greedy
+write s0 @439 rows no greedy
+write s0 @440 rows no greedy
+write s0 @441 rows no greedy
+write s0 @442 rows no greedy
+write s0 @443 rows no greedy
+write s0 @444 rows no greedy
+write s0 @445 rows no greedy
+write s0 @446 rows no greedy
+write s0 @447 rows no greedy
+write s0 @448 rows no greedy
+write s0 @449 rows no greedy
+write s0 @450 rows no greedy
+write s0 @451 rows no greedy
+write s0 @452 rows no greedy
+write s0 @453 rows no greedy
+write s0 @454 rows no greedy
+write s0 @455 rows no greedy
+write s0 @456 rows no greedy
+write s0 @457 rows no greedy
+write s0 @458 rows no greedy
+trim
+reset s0
+read s0 @0 +300 last rows
+save s0 300
+write s0 @300 rows no greedy
+write s0 @301 rows no greedy
+write s0 @302 rows no greedy
+write s0 @303 rows no greedy
+write s0 @304 rows no greedy
+write s0 @305 rows no greedy
+write s0 @306 rows no greedy
+write s0 @307 rows no greedy
+write s0 @308 rows no greedy
+write s0 @309 rows no greedy
+write s0 @310 rows no greedy
+write s0 @311 rows no greedy
+write s0 @312 rows no greedy
+write s0 @313 rows no greedy
+write s0 @314 rows no greedy
+write s0 @315 rows no greedy
+write s0 @316 rows no greedy
+write s0 @317 rows no greedy
+write s0 @318 rows no greedy
+write s0 @319 rows no greedy
+write s0 @320 rows no greedy
+write s0 @321 rows no greedy
+write s0 @322 rows no greedy
+write s0 @323 rows no greedy
+write s0 @324 rows no greedy
+write s0 @325 rows no greedy
+write s0 @326 rows no greedy
+write s0 @327 rows no greedy
+write s0 @328 rows no greedy
+write s0 @329 rows no greedy
+write s0 @330 rows no greedy
+write s0 @331 rows no greedy
+write s0 @332 rows no greedy
+write s0 @333 rows no greedy
+write s0 @334 rows no greedy
+write s0 @335 rows no greedy
+write s0 @336 rows no greedy
+write s0 @337 rows no greedy
+write s0 @338 rows no greedy
+write s0 @339 rows no greedy
+write s0 @340 rows no greedy
+write s0 @341 rows no greedy
+write s0 @342 rows no greedy
+write s0 @343 rows no greedy
+write s0 @344 rows no greedy
+write s0 @345 rows no greedy
+write s0 @346 rows no greedy
+write s0 @347 rows no greedy
+write s0 @348 rows no greedy
+write s0 @349 rows no greedy
+write s0 @350 rows no greedy
+write s0 @351 rows no greedy
+write s0 @352 rows no greedy
+write s0 @353 rows no greedy
+write s0 @354 rows no greedy
+write s0 @355 rows no greedy
+write s0 @356 rows no greedy
+write s0 @357 rows no greedy
+write s0 @358 rows no greedy
+trim
+reset s0
+read s0 @0 +90 last rows
+save s0 90
+write s0 @90 rows no greedy
+write s0 @91 rows no greedy
+write s0 @92 rows no greedy
+write s0 @93 rows no greedy
+write s0 @94 rows no greedy
+write s0 @95 rows no greedy
+write s0 @96 rows no greedy
+write s0 @97 rows no greedy
+write s0 @98 rows no greedy
+write s0 @99 rows no greedy
+write s0 @100 rows no greedy
+write s0 @101 rows no greedy
+write s0 @102 rows no greedy
+write s0 @103 rows no greedy
+write s0 @104 rows no greedy
+write s0 @105 rows no greedy
+write s0 @106 rows no greedy
+write s0 @107 rows no greedy
+write s0 @108 rows no greedy
+write s0 @109 rows no greedy
+write s0 @110 rows no greedy
+write s0 @111 rows no greedy
+write s0 @112 rows no greedy
+write s0 @113 rows no greedy
+write s0 @114 rows no greedy
+write s0 @115 rows no greedy
+write s0 @116 rows no greedy
+write s0 @117 rows no greedy
+write s0 @118 rows no greedy
+write s0 @119 rows no greedy
+write s0 @120 rows no greedy
+write s0 @121 rows no greedy
+write s0 @122 rows no greedy
+write s0 @123 rows no greedy
+write s0 @124 rows no greedy
+write s0 @125 rows no greedy
+write s0 @126 rows no greedy
+write s0 @127 rows no greedy
+write s0 @128 rows no greedy
+write s0 @129 rows no greedy
+write s0 @130 rows no greedy
+write s0 @131 rows no greedy
+write s0 @132 rows no greedy
+write s0 @133 rows no greedy
+write s0 @134 rows no greedy
+write s0 @135 rows no greedy
+write s0 @136 rows no greedy
+write s0 @137 rows no greedy
+write s0 @138 rows no greedy
+write s0 @139 rows no greedy
+write s0 @140 rows no greedy
+write s0 @141 rows no greedy
+write s0 @142 rows no greedy
+write s0 @143 rows no greedy
+write s0 @144 rows no greedy
+write s0 @145 rows no greedy
+write s0 @146 rows no greedy
+write s0 @147 rows no greedy
+write s0 @148 rows no greedy
+trim
+reset s0
+read s0 @0 +70 last rows
+save s0 70
+write s0 @70 rows no greedy
+write s0 @71 rows no greedy
+write s0 @72 rows no greedy
+write s0 @73 rows no greedy
+write s0 @74 rows no greedy
+write s0 @75 rows no greedy
+write s0 @76 rows no greedy
+write s0 @77 rows no greedy
+write s0 @78 rows no greedy
+write s0 @79 rows no greedy
+write s0 @80 rows no greedy
+write s0 @81 rows no greedy
+write s0 @82 rows no greedy
+write s0 @83 rows no greedy
+write s0 @84 rows no greedy
+write s0 @85 rows no greedy
+write s0 @86 rows no greedy
+write s0 @87 rows no greedy
+write s0 @88 rows no greedy
+write s0 @89 rows no greedy
+write s0 @90 rows no greedy
+write s0 @91 rows no greedy
+write s0 @92 rows no greedy
+write s0 @93 rows no greedy
+write s0 @94 rows no greedy
+write s0 @95 rows no greedy
+write s0 @96 rows no greedy
+write s0 @97 rows no greedy
+write s0 @98 rows no greedy
+write s0 @99 rows no greedy
+write s0 @100 rows no greedy
+write s0 @101 rows no greedy
+write s0 @102 rows no greedy
+write s0 @103 rows no greedy
+write s0 @104 rows no greedy
+write s0 @105 rows no greedy
+write s0 @106 rows no greedy
+write s0 @107 rows no greedy
+write s0 @108 rows no greedy
+trim
+> 11: 665 106 917 528 539 1350 961 572 577 1388 199 210 1821 232 1043 1054 265 1706 917 1328 139 150 1761 572 177 988 199 1010 221 232 1843 254 265 506 517 528 1339 1350 161 172 177 588 199 210 221 232 243 254 665 106 517 128 539 1750 161 1372 577 188 199 610
+> 12: 198 209 220 231 642 1053 264 105 516 127 538 149 160 171 182 993 598 609 220 231 242 653 664 105 516 927 538 149 160 171 982 993 998 209 620 231 1042 1053 264 505 916 527 538 949 560 171 982 193 598 209 220 631 642 653 1064 505 516 127 138 549
+> 13: 181 992 1003 1414 619 630 641 652 263 104 1315 1326 137 148 559 170 581 592 1003 614 1419 230 241 652 263 104 115 526 1337 948 959 170 181 992 1003 1414 619 230 241 252 263 104 115 926 937 148 159 970 181 192 203 614 219 1430 241 252 1063 504 115 526
+> 14: 566 177 1388 599 610 1421 1026 237 648 1459 100 111 1722 133 944 955 166 1777 988 1399 210 221 1826 1037 248 1059 500 1311 122 533 1744 155 166 577 588 599 1410 1421 226 237 648 659 500 111 522 133 144 155 966 177 188 199 1010 1821 226 1837 1048 259 100 911
+> 15: 129 140 151 162 173 184 195 206 217 228 233 244 255 266 107 118 529 540 551 562 973 584 595 606 617 628 633 644 655 666 507 518 929 940 951 962 173 984 995 1006
+## lone, no fused cycle
+reset s0
+read s0 @0 +300 last taps
+ring s0 @0 +300
+save s0 300 ring
+draft s0 @300x8
+check s0 @300x8 taps reads
+keep s0 @300 5/8
+draft s0 @305x8
+check s0 @305x8 taps reads
+keep s0 @305 2/8
+draft s0 @307x8
+check s0 @307x8 taps reads
+keep s0 @307 4/8
+draft s0 @311x8
+check s0 @311x8 taps reads
+keep s0 @311 8/8
+draft s0 @319x8
+check s0 @319x8 taps reads
+keep s0 @319 8/8
+draft s0 @327x8
+check s0 @327x8 taps reads
+keep s0 @327 8/8
+draft s0 @335x8
+check s0 @335x8 taps reads
+keep s0 @335 8/8
+trim
+reset s0
+read s0 @0 +4096 taps
+ring s0 @0 +4096
+read s0 @4096 +4096 taps
+ring s0 @4096 +4096
+read s0 @8192 +808 last taps
+ring s0 @8192 +808
+save s0 9000 ring
+draft s0 @9000x8
+check s0 @9000x8 taps reads
+keep s0 @9000 1/8
+draft s0 @9001x8
+check s0 @9001x8 taps reads
+keep s0 @9001 2/8
+draft s0 @9003x8
+check s0 @9003x8 taps reads
+keep s0 @9003 4/8
+draft s0 @9007x8
+check s0 @9007x8 taps reads
+keep s0 @9007 8/8
+draft s0 @9015x8
+check s0 @9015x8 taps reads
+keep s0 @9015 8/8
+draft s0 @9023x8
+check s0 @9023x8 taps reads
+keep s0 @9023 8/8
+draft s0 @9031x8
+check s0 @9031x8 taps reads
+keep s0 @9031 8/8
+draft s0 @9039x8
+check s0 @9039x8 taps reads
+keep s0 @9039 8/8
+draft s0 @9047x8
+check s0 @9047x8 taps reads
+keep s0 @9047 8/8
+draft s0 @9055x8
+check s0 @9055x8 taps reads
+keep s0 @9055 8/8
+trim
+> 1: 162 173 184 195 200 211 222 233 244 255 266 107 118 129 140 151 162 173 184 195 200 211 222 233 244 255 266 107 118 129 140 151 162 173 184 195 200 211 222 233 248046
+> 2: 109 120 131 142 153 164 175 186 191 202 213 224 235 246 257 268 109 120 131 142 153 164 175 186 191 202 213 224 235 246 257 268 109 120 131 142 153 164 175 186 191 202 213 224 235 246 257 268 109 120 131 142 153 164 175 186 191 202 213 224 235 246 257 248046
+## mtp
+reset s0
+read s0 @0 +300 last
+save s0 300
+mtp @300
+check s0 @300x3
+keep s0 @300 2/3
+mtp @302
+check s0 @302x3
+keep s0 @302 2/3
+mtp @304
+check s0 @304x3
+keep s0 @304 2/3
+mtp @306
+check s0 @306x3
+keep s0 @306 2/3
+mtp @308
+check s0 @308x3
+keep s0 @308 2/3
+mtp @310
+check s0 @310x3
+keep s0 @310 2/3
+mtp @312
+check s0 @312x3
+keep s0 @312 2/3
+mtp @314
+check s0 @314x3
+keep s0 @314 2/3
+mtp @316
+check s0 @316x3
+keep s0 @316 2/3
+mtp @318
+check s0 @318x3
+keep s0 @318 2/3
+mtp @320
+check s0 @320x3
+keep s0 @320 2/3
+mtp @322
+check s0 @322x3
+keep s0 @322 2/3
+mtp @324
+check s0 @324x3
+keep s0 @324 2/3
+mtp @326
+check s0 @326x3
+keep s0 @326 2/3
+mtp @328
+check s0 @328x3
+keep s0 @328 2/3
+mtp @330
+check s0 @330x3
+keep s0 @330 2/3
+mtp @332
+check s0 @332x3
+keep s0 @332 2/3
+mtp @334
+check s0 @334x3
+keep s0 @334 2/3
+mtp @336
+check s0 @336x3
+keep s0 @336 2/3
+mtp @338
+check s0 @338x3
+keep s0 @338 2/3
+trim
+> 1: 162 173 184 195 200 211 222 233 244 255 266 107 118 129 140 151 162 173 184 195 200 211 222 233 244 255 266 107 118 129 140 151 162 173 184 195 200 211 222 233 248046
+## patched
+reset s0
+read s0 @0 +30 last taps
+ring s0 @0 +30
+save s0 30 ring
+draft s0 @30x8
+cycle s0 @30x8
+cycle s0 @37x8
+cycle s0 @43x8
+cycle s0 @47x8
+cycle s0 @55x8
+cycle s0 @63x8
+trim
+reset s0
+read s0 @0 +40 last taps
+ring s0 @0 +40
+save s0 40 ring
+draft s0 @40x8
+cycle s0 @40x8
+cycle s0 @41x8
+cycle s0 @43x8
+cycle s0 @47x8
+cycle s0 @55x8
+cycle s0 @63x8
+cycle s0 @71x8
+cycle s0 @79x8
+cycle s0 @87x8
+draft s0 @95x8
+check s0 @95x8 taps reads
+keep s0 @95 8/8
+trim
+> 1: 184 195 200 211 222 233 244 255 266 107 118 129 140 151 162 173 184 195 200 211 222 233 244 255 266 107 118 129 140 151 162 173 184 195 200 211 222 233 244 255 248046
+> 2: 109 120 131 142 153 164 175 186 191 202 213 224 235 246 257 268 109 120 131 142 153 164 175 186 191 202 213 224 235 246 257 268 109 120 131 142 153 164 175 186 191 202 213 224 235 246 257 268 109 120 131 142 153 164 175 186 191 202 213 224
+## marks
+reset s0
+read s0 @0 +1024 taps
+ring s0 @0 +1024
+save s0 1024 ring
+read s0 @1024 +1024 taps
+ring s0 @1024 +1024
+save s0 2048 ring
+read s0 @2048 +4096 taps
+ring s0 @2048 +4096
+read s0 @6144 +856 last taps
+ring s0 @6144 +856
+save s0 7000 ring
+draft s0 @7000x8
+cycle s0 @7000x8
+cycle s0 @7001x8
+cycle s0 @7003x8
+cycle s0 @7007x8
+cycle s0 @7015x8
+cycle s0 @7023x8
+cycle s0 @7031x8
+cycle s0 @7039x8
+trim
+restore s0 2048 ring
+mtp off s0
+index off s0
+read s0 @2048 +2952 last taps
+ring s0 @2048 +2952
+save s0 5000 ring
+draft s0 @5000x8
+cycle s0 @5000x8
+cycle s0 @5001x8
+cycle s0 @5003x8
+cycle s0 @5007x8
+cycle s0 @5015x8
+cycle s0 @5023x8
+cycle s0 @5031x8
+cycle s0 @5039x8
+trim
+> 1: 118 129 140 151 162 173 184 195 200 211 222 233 244 255 266 107 118 129 140 151 162 173 184 195 200 211 222 233 244 255 266 107 118 129 140 151 162 173 184 195 248046
+> 2: 118 129 140 151 162 173 184 195 200 211 222 233 244 255 266 107 118 129 140 151 162 173 184 195 200 211 222 233 244 255 266 107 118 129 140 151 162 173 184 195 248046
+## two
+reset s0
+reset s1
+together s0 @0 +40 s1 @0 +340 taps 380
+ring s0 @0 +40
+ring s1 @0 +340
+save s0 40 ring
+save s1 340 ring
+draft s0 @40x4 s1 @340x4
+check s0 @40x4 s1 @340x4 taps reads
+keep s0 @40 1/4 s1 @340 4/4
+draft s0 @41x4 s1 @344x4
+check s0 @41x4 s1 @344x4 taps reads
+keep s0 @41 2/4 s1 @344 1/4
+draft s0 @43x4 s1 @345x4
+check s0 @43x4 s1 @345x4 taps reads
+keep s0 @43 4/4 s1 @345 2/4
+draft s0 @47x4 s1 @347x4
+check s0 @47x4 s1 @347x4 taps reads
+keep s0 @47 4/4 s1 @347 4/4
+draft s0 @51x4 s1 @351x4
+check s0 @51x4 s1 @351x4 taps reads
+keep s0 @51 4/4 s1 @351 4/4
+draft s0 @55x4 s1 @355x4
+check s0 @55x4 s1 @355x4 taps reads
+keep s0 @55 4/4 s1 @355 4/4
+draft s0 @59x4 s1 @359x4
+check s0 @59x4 s1 @359x4 taps reads
+keep s0 @59 4/4 s1 @359 4/4
+draft s0 @63x4 s1 @363x4
+check s0 @63x4 s1 @363x4 taps reads
+keep s0 @63 4/4 s1 @363 4/4
+draft s0 @67x4 s1 @367x4
+check s0 @67x4 s1 @367x4 taps reads
+keep s0 @67 4/4 s1 @367 4/4
+draft s0 @71x4 s1 @371x4
+check s0 @71x4 s1 @371x4 taps reads
+keep s0 @71 4/4 s1 @371 4/4
+draft s0 @75x4 s1 @375x4
+check s0 @75x4 s1 @375x4 taps reads
+keep s0 @75 4/4 s1 @375 4/4
+draft s0 @79x4 s1 @379x4
+check s0 @79x4 s1 @379x4 taps reads
+keep s0 @79 4/4 s1 @379 4/4
+draft s1 @383x8
+cycle s1 @383x8
+trim
+> 21: 118 129 140 151 162 173 184 195 200 211 222 233 244 255 266 107 118 129 140 151 162 173 184 195 200 211 222 233 244 255 266 107 118 129 140 151 162 173 184 195 248046
+> 22: 123 134 145 156 167 178 189 200 211 222 233 244 249 260 101 112 123 134 145 156 167 178 189 200 211 222 233 244 249 260 101 112 123 134 145 156 167 178 189 200 211 222 233 244 249 260 101 248046
+## two, one drawn
+reset s0
+reset s1
+together s0 @0 +40 s1 @0 +340 rows taps 380
+ring s0 @0 +40
+ring s1 @0 +340
+save s0 40 ring
+save s1 340 ring
+draft s0 @40x4 s1 @340x4
+check s0 @40x4 s1 @340x4 taps reads rows
+keep s0 @40 1/4 s1 @340 2/4
+draft s0 @41x4 s1 @342x4
+check s0 @41x4 s1 @342x4 taps reads rows
+keep s0 @41 2/4 s1 @342 1/4
+draft s0 @43x4 s1 @343x4
+check s0 @43x4 s1 @343x4 taps reads rows
+keep s0 @43 4/4 s1 @343 1/4
+draft s0 @47x4 s1 @344x4
+check s0 @47x4 s1 @344x4 taps reads rows
+keep s0 @47 4/4 s1 @344 1/4
+draft s0 @51x4 s1 @345x4
+check s0 @51x4 s1 @345x4 taps reads rows
+keep s0 @51 4/4 s1 @345 1/4
+draft s0 @55x4 s1 @346x4
+check s0 @55x4 s1 @346x4 taps reads rows
+keep s0 @55 4/4 s1 @346 1/4
+draft s0 @59x4 s1 @347x4
+check s0 @59x4 s1 @347x4 taps reads rows
+keep s0 @59 4/4 s1 @347 1/4
+draft s0 @63x4 s1 @348x4
+check s0 @63x4 s1 @348x4 taps reads rows
+keep s0 @63 4/4 s1 @348 1/4
+draft s0 @67x4 s1 @349x4
+check s0 @67x4 s1 @349x4 taps reads rows
+keep s0 @67 4/4 s1 @349 3/4
+draft s0 @71x4 s1 @352x4
+check s0 @71x4 s1 @352x4 taps reads rows
+keep s0 @71 4/4 s1 @352 1/4
+draft s0 @75x4 s1 @353x4
+check s0 @75x4 s1 @353x4 taps reads rows
+keep s0 @75 4/4 s1 @353 1/4
+draft s0 @79x4 s1 @354x4
+check s0 @79x4 s1 @354x4 taps reads rows
+keep s0 @79 4/4 s1 @354 1/4
+draft s1 @355x8
+cycle s1 @355x8 draws from 16
+cycle s1 @357x8 draws from 18
+cycle s1 @358x8 draws from 19
+cycle s1 @359x8 draws from 20
+cycle s1 @362x8 draws from 23
+cycle s1 @363x8 draws from 24
+cycle s1 @365x8 draws from 26
+cycle s1 @367x8 draws from 28
+cycle s1 @370x8 draws from 31
+cycle s1 @373x8 draws from 34
+cycle s1 @374x8 draws from 35
+cycle s1 @375x8 draws from 36
+cycle s1 @376x8 draws from 37
+cycle s1 @377x8 draws from 38
+cycle s1 @379x8 draws from 40
+cycle s1 @381x8 draws from 42
+trim
+> 21: 118 129 140 151 162 173 184 195 200 211 222 233 244 255 266 107 118 129 140 151 162 173 184 195 200 211 222 233 244 255 266 107 118 129 140 151 162 173 184 195 248046
+> 22: 523 134 945 556 567 1378 989 600 611 1422 233 244 1849 260 901 912 123 1734 945 1356 167 178 1789 600 211 1022 233 1044 249 260 1701 112 123 534 545 556 1367 1378 189 200 211 622 233 244 249 260 101 248046
+## four
+reset s0
+reset s1
+reset s2
+together s0 @0 +40 s1 @0 +340 s2 @0 +640 rows taps 1020
+ring s0 @0 +40
+ring s1 @0 +340
+ring s2 @0 +640
+save s0 40 ring
+save s1 340 ring
+save s2 640 ring
+draft s0 @40x4 s1 @340x4 s2 @640x4
+check s0 @40x4 s1 @340x4 s2 @640x4 taps reads rows
+keep s0 @40 1/4 s1 @340 2/4 s2 @640 1/4
+reset s3
+read s3 @0 +940 last rows taps
+ring s3 @0 +940
+save s3 940 ring
+draft s0 @41x4 s1 @342x4 s2 @641x4 s3 @940x4
+check s0 @41x4 s1 @342x4 s2 @641x4 s3 @940x4 taps reads rows
+keep s0 @41 2/4 s1 @342 1/4 s2 @641 2/4 s3 @940 2/4
+draft s0 @43x4 s1 @343x4 s2 @643x4 s3 @942x4
+check s0 @43x4 s1 @343x4 s2 @643x4 s3 @942x4 taps reads rows
+keep s0 @43 4/4 s1 @343 1/4 s2 @643 4/4 s3 @942 1/4
+draft s0 @47x4 s1 @344x4 s2 @647x4 s3 @943x4
+check s0 @47x4 s1 @344x4 s2 @647x4 s3 @943x4 taps reads rows
+keep s0 @47 4/4 s1 @344 1/4 s2 @647 4/4 s3 @943 1/4
+draft s0 @51x4 s1 @345x4 s2 @651x4 s3 @944x4
+check s0 @51x4 s1 @345x4 s2 @651x4 s3 @944x4 taps reads rows
+keep s0 @51 4/4 s1 @345 1/4 s2 @651 4/4 s3 @944 1/4
+draft s0 @55x4 s1 @346x4 s2 @655x4 s3 @945x4
+check s0 @55x4 s1 @346x4 s2 @655x4 s3 @945x4 taps reads rows
+keep s0 @55 4/4 s1 @346 1/4 s2 @655 4/4 s3 @945 1/4
+draft s0 @59x4 s1 @347x4 s2 @659x4 s3 @946x4
+check s0 @59x4 s1 @347x4 s2 @659x4 s3 @946x4 taps reads rows
+keep s0 @59 4/4 s1 @347 1/4 s2 @659 4/4 s3 @946 1/4
+draft s0 @63x4 s1 @348x4 s2 @663x4 s3 @947x4
+check s0 @63x4 s1 @348x4 s2 @663x4 s3 @947x4 taps reads rows
+keep s0 @63 4/4 s1 @348 1/4 s2 @663 4/4 s3 @947 1/4
+draft s0 @67x4 s1 @349x4 s2 @667x4 s3 @948x4
+check s0 @67x4 s1 @349x4 s2 @667x4 s3 @948x4 taps reads rows
+keep s0 @67 4/4 s1 @349 3/4 s2 @667 4/4 s3 @948 1/4
+draft s0 @71x4 s1 @352x4 s2 @671x4 s3 @949x4
+check s0 @71x4 s1 @352x4 s2 @671x4 s3 @949x4 taps reads rows
+keep s0 @71 4/4 s1 @352 1/4 s2 @671 4/4 s3 @949 3/4
+draft s0 @75x4 s1 @353x4 s2 @675x4 s3 @952x4
+check s0 @75x4 s1 @353x4 s2 @675x4 s3 @952x4 taps reads rows
+keep s0 @75 4/4 s1 @353 1/4 s2 @675 4/4 s3 @952 1/4
+draft s0 @79x4 s1 @354x4 s2 @679x4 s3 @953x4
+check s0 @79x4 s1 @354x4 s2 @679x4 s3 @953x4 taps reads rows
+keep s0 @79 4/4 s1 @354 1/4 s2 @679 4/4 s3 @953 1/4
+draft s1 @355x4 s2 @683x4 s3 @954x4
+check s1 @355x4 s2 @683x4 s3 @954x4 taps reads rows
+keep s1 @355 2/4 s2 @683 4/4 s3 @954 1/4
+draft s1 @357x4 s2 @687x4 s3 @955x4
+check s1 @357x4 s2 @687x4 s3 @955x4 taps reads rows
+keep s1 @357 1/4 s2 @687 4/4 s3 @955 2/4
+draft s1 @358x4 s2 @691x4 s3 @957x4
+check s1 @358x4 s2 @691x4 s3 @957x4 taps reads rows
+keep s1 @358 1/4 s2 @691 4/4 s3 @957 1/4
+draft s1 @359x4 s3 @958x4
+check s1 @359x4 s3 @958x4 taps reads rows no greedy
+keep s1 @359 3/4 s3 @958 1/4
+draft s1 @362x4 s3 @959x4
+check s1 @362x4 s3 @959x4 taps reads rows no greedy
+keep s1 @362 1/4 s3 @959 3/4
+draft s1 @363x4 s3 @962x4
+check s1 @363x4 s3 @962x4 taps reads rows no greedy
+keep s1 @363 2/4 s3 @962 1/4
+draft s1 @365x4 s3 @963x4
+check s1 @365x4 s3 @963x4 taps reads rows no greedy
+keep s1 @365 2/4 s3 @963 2/4
+draft s1 @367x4 s3 @965x4
+check s1 @367x4 s3 @965x4 taps reads rows no greedy
+keep s1 @367 3/4 s3 @965 2/4
+draft s1 @370x4 s3 @967x4
+check s1 @370x4 s3 @967x4 taps reads rows no greedy
+keep s1 @370 3/4 s3 @967 3/4
+draft s1 @373x4 s3 @970x4
+check s1 @373x4 s3 @970x4 taps reads rows no greedy
+keep s1 @373 1/4 s3 @970 3/4
+draft s1 @374x4 s3 @973x4
+check s1 @374x4 s3 @973x4 taps reads rows no greedy
+keep s1 @374 1/4 s3 @973 1/4
+draft s1 @375x4 s3 @974x4
+check s1 @375x4 s3 @974x4 taps reads rows no greedy
+keep s1 @375 1/4 s3 @974 1/4
+draft s1 @376x4 s3 @975x4
+check s1 @376x4 s3 @975x4 taps reads rows no greedy
+keep s1 @376 1/4 s3 @975 1/4
+draft s1 @377x4 s3 @976x4
+check s1 @377x4 s3 @976x4 taps reads rows no greedy
+keep s1 @377 2/4 s3 @976 1/4
+draft s1 @379x4 s3 @977x4
+check s1 @379x4 s3 @977x4 taps reads rows no greedy
+keep s1 @379 2/4 s3 @977 2/4
+draft s1 @381x4 s3 @979x4
+check s1 @381x4 s3 @979x4 taps reads rows no greedy
+keep s1 @381 4/4 s3 @979 2/4
+draft s1 @385x4 s3 @981x4
+check s1 @385x4 s3 @981x4 taps reads rows no greedy
+keep s1 @385 2/4 s3 @981 4/4
+draft s3 @985x8
+cycle s3 @985x8 draws from 46
+cycle s3 @987x8 draws from 48
+cycle s3 @988x8 draws from 49
+cycle s3 @990x8 draws from 51
+cycle s3 @992x8 draws from 53
+cycle s3 @993x8 draws from 54
+cycle s3 @995x8 draws from 56
+cycle s3 @996x8 draws from 57
+cycle s3 @999x8 draws from 60
+cycle s3 @1000x8 draws from 61
+trim
+> 21: 118 129 140 151 162 173 184 195 200 211 222 233 244 255 266 107 118 129 140 151 162 173 184 195 200 211 222 233 244 255 266 107 118 129 140 151 162 173 184 195 248046
+> 22: 523 134 945 556 567 1378 989 600 611 1422 233 244 1849 260 901 912 123 1734 945 1356 167 178 1789 600 211 1022 233 1044 249 260 1701 112 123 534 545 556 1367 1378 189 200 211 622 233 244 249 260 101 248046
+> 23: 128 139 150 161 172 183 194 205 216 227 238 249 260 101 112 123 128 139 150 161 172 183 194 205 216 227 238 249 260 101 112 123 128 139 150 161 172 183 194 205 216 227 238 249 260 101 112 123 128 139 150 161 172 183 248046
+> 24: 539 150 961 572 577 1388 999 610 621 1432 243 254 1865 106 917 928 139 1750 961 1372 177 188 1799 610 221 1032 243 1054 265 106 1717 128 139 550 561 572 1377 1388 199 210 221 632 243 254 265 106 117 128 539 150 561 172 577 1788 199 1410 621 232 243 654 1465 248046
+## eight
+reset s0
+reset s1
+reset s2
+together s0 @0 +40 s1 @0 +340 s2 @0 +640 rows taps 1020
+ring s0 @0 +40
+ring s1 @0 +340
+ring s2 @0 +640
+save s0 40 ring
+save s1 340 ring
+save s2 640 ring
+draft s0 @40x4 s1 @340x4 s2 @640x4
+check s0 @40x4 s1 @340x4 s2 @640x4 taps reads rows
+keep s0 @40 1/4 s1 @340 2/4 s2 @640 1/4
+reset s3
+reset s4
+reset s5
+reset s6
+reset s7
+read s3 @0 +940 last rows taps
+ring s3 @0 +940
+save s3 940 ring
+draft s0 @41x4 s1 @342x4 s2 @641x4 s3 @940x4
+check s0 @41x4 s1 @342x4 s2 @641x4 s3 @940x4 taps reads rows
+keep s0 @41 2/4 s1 @342 1/4 s2 @641 2/4 s3 @940 2/4
+read s4 @0 +1024 taps
+ring s4 @0 +1024
+draft s0 @43x4 s1 @343x4 s2 @643x4 s3 @942x4
+check s0 @43x4 s1 @343x4 s2 @643x4 s3 @942x4 taps reads rows
+keep s0 @43 4/4 s1 @343 1/4 s2 @643 4/4 s3 @942 1/4
+read s4 @1024 +216 last taps
+ring s4 @1024 +216
+save s4 1240 ring
+draft s0 @47x4 s1 @344x4 s2 @647x4 s3 @943x4 s4 @1240x4
+check s0 @47x4 s1 @344x4 s2 @647x4 s3 @943x4 s4 @1240x4 taps reads rows
+keep s0 @47 4/4 s1 @344 1/4 s2 @647 4/4 s3 @943 1/4 s4 @1240 1/4
+read s5 @0 +256 taps
+ring s5 @0 +256
+draft s0 @51x4 s1 @345x4 s2 @651x4 s3 @944x4 s4 @1241x4
+check s0 @51x4 s1 @345x4 s2 @651x4 s3 @944x4 s4 @1241x4 taps reads rows
+keep s0 @51 4/4 s1 @345 1/4 s2 @651 4/4 s3 @944 1/4 s4 @1241 2/4
+read s5 @256 +256 taps
+ring s5 @256 +256
+draft s0 @55x4 s1 @346x4 s2 @655x4 s3 @945x4 s4 @1243x4
+check s0 @55x4 s1 @346x4 s2 @655x4 s3 @945x4 s4 @1243x4 taps reads rows
+keep s0 @55 4/4 s1 @346 1/4 s2 @655 4/4 s3 @945 1/4 s4 @1243 4/4
+read s5 @512 +256 taps
+ring s5 @512 +256
+draft s0 @59x4 s1 @347x4 s2 @659x4 s3 @946x4 s4 @1247x4
+check s0 @59x4 s1 @347x4 s2 @659x4 s3 @946x4 s4 @1247x4 taps reads rows
+keep s0 @59 4/4 s1 @347 1/4 s2 @659 4/4 s3 @946 1/4 s4 @1247 4/4
+read s5 @768 +256 taps
+ring s5 @768 +256
+draft s0 @63x4 s1 @348x4 s2 @663x4 s3 @947x4 s4 @1251x4
+check s0 @63x4 s1 @348x4 s2 @663x4 s3 @947x4 s4 @1251x4 taps reads rows
+keep s0 @63 4/4 s1 @348 1/4 s2 @663 4/4 s3 @947 1/4 s4 @1251 4/4
+read s5 @1024 +256 taps
+ring s5 @1024 +256
+draft s0 @67x4 s1 @349x4 s2 @667x4 s3 @948x4 s4 @1255x4
+check s0 @67x4 s1 @349x4 s2 @667x4 s3 @948x4 s4 @1255x4 taps reads rows
+keep s0 @67 4/4 s1 @349 3/4 s2 @667 4/4 s3 @948 1/4 s4 @1255 4/4
+read s5 @1280 +256 taps
+ring s5 @1280 +256
+draft s0 @71x4 s1 @352x4 s2 @671x4 s3 @949x4 s4 @1259x4
+check s0 @71x4 s1 @352x4 s2 @671x4 s3 @949x4 s4 @1259x4 taps reads rows
+keep s0 @71 4/4 s1 @352 1/4 s2 @671 4/4 s3 @949 3/4 s4 @1259 4/4
+read s5 @1536 +4 last rows taps
+ring s5 @1536 +4
+save s5 1540 ring
+draft s0 @75x4 s1 @353x4 s2 @675x4 s3 @952x4 s4 @1263x4 s5 @1540x4
+check s0 @75x4 s1 @353x4 s2 @675x4 s3 @952x4 s4 @1263x4 s5 @1540x4 taps reads rows
+keep s0 @75 4/4 s1 @353 1/4 s2 @675 4/4 s3 @952 1/4 s4 @1263 4/4 s5 @1540 2/4
+read s6 @0 +256 taps
+ring s6 @0 +256
+draft s0 @79x4 s1 @354x4 s2 @679x4 s3 @953x4 s4 @1267x4 s5 @1542x4
+check s0 @79x4 s1 @354x4 s2 @679x4 s3 @953x4 s4 @1267x4 s5 @1542x4 taps reads rows
+keep s0 @79 4/4 s1 @354 1/4 s2 @679 4/4 s3 @953 1/4 s4 @1267 4/4 s5 @1542 1/4
+read s6 @256 +256 taps
+ring s6 @256 +256
+draft s1 @355x4 s2 @683x4 s3 @954x4 s4 @1271x4 s5 @1543x4
+check s1 @355x4 s2 @683x4 s3 @954x4 s4 @1271x4 s5 @1543x4 taps reads rows
+keep s1 @355 2/4 s2 @683 4/4 s3 @954 1/4 s4 @1271 4/4 s5 @1543 1/4
+read s6 @512 +256 taps
+ring s6 @512 +256
+draft s1 @357x4 s2 @687x4 s3 @955x4 s4 @1275x4 s5 @1544x4
+check s1 @357x4 s2 @687x4 s3 @955x4 s4 @1275x4 s5 @1544x4 taps reads rows
+keep s1 @357 1/4 s2 @687 4/4 s3 @955 2/4 s4 @1275 4/4 s5 @1544 1/4
+read s6 @768 +256 taps
+ring s6 @768 +256
+draft s1 @358x4 s2 @691x4 s3 @957x4 s4 @1279x4 s5 @1545x4
+check s1 @358x4 s2 @691x4 s3 @957x4 s4 @1279x4 s5 @1545x4 taps reads rows
+keep s1 @358 1/4 s2 @691 4/4 s3 @957 1/4 s4 @1279 4/4 s5 @1545 1/4
+read s6 @1024 +816 last taps
+ring s6 @1024 +816
+save s6 1840 ring
+draft s1 @359x4 s3 @958x4 s4 @1283x4 s5 @1546x4 s6 @1840x4
+check s1 @359x4 s3 @958x4 s4 @1283x4 s5 @1546x4 s6 @1840x4 taps reads rows
+keep s1 @359 3/4 s3 @958 1/4 s4 @1283 4/4 s5 @1546 1/4 s6 @1840 1/4
+read s7 @0 +256 taps
+ring s7 @0 +256
+draft s1 @362x4 s3 @959x4 s4 @1287x4 s5 @1547x4 s6 @1841x4
+check s1 @362x4 s3 @959x4 s4 @1287x4 s5 @1547x4 s6 @1841x4 taps reads rows
+keep s1 @362 1/4 s3 @959 3/4 s4 @1287 4/4 s5 @1547 1/4 s6 @1841 2/4
+read s7 @256 +256 taps
+ring s7 @256 +256
+draft s1 @363x4 s3 @962x4 s4 @1291x4 s5 @1548x4 s6 @1843x4
+check s1 @363x4 s3 @962x4 s4 @1291x4 s5 @1548x4 s6 @1843x4 taps reads rows
+keep s1 @363 2/4 s3 @962 1/4 s4 @1291 4/4 s5 @1548 1/4 s6 @1843 4/4
+read s7 @512 +256 taps
+ring s7 @512 +256
+draft s1 @365x4 s3 @963x4 s4 @1295x4 s5 @1549x4 s6 @1847x4
+check s1 @365x4 s3 @963x4 s4 @1295x4 s5 @1549x4 s6 @1847x4 taps reads rows
+keep s1 @365 2/4 s3 @963 2/4 s4 @1295 4/4 s5 @1549 3/4 s6 @1847 4/4
+read s7 @768 +256 taps
+ring s7 @768 +256
+draft s1 @367x4 s3 @965x4 s4 @1299x4 s5 @1552x4 s6 @1851x4
+check s1 @367x4 s3 @965x4 s4 @1299x4 s5 @1552x4 s6 @1851x4 taps reads rows
+keep s1 @367 3/4 s3 @965 2/4 s4 @1299 4/4 s5 @1552 1/4 s6 @1851 4/4
+read s7 @1024 +256 taps
+ring s7 @1024 +256
+draft s1 @370x4 s3 @967x4 s4 @1303x4 s5 @1553x4 s6 @1855x4
+check s1 @370x4 s3 @967x4 s4 @1303x4 s5 @1553x4 s6 @1855x4 taps reads rows
+keep s1 @370 3/4 s3 @967 3/4 s4 @1303 4/4 s5 @1553 1/4 s6 @1855 4/4
+read s7 @1280 +256 taps
+ring s7 @1280 +256
+draft s1 @373x4 s3 @970x4 s4 @1307x4 s5 @1554x4 s6 @1859x4
+check s1 @373x4 s3 @970x4 s4 @1307x4 s5 @1554x4 s6 @1859x4 taps reads rows
+keep s1 @373 1/4 s3 @970 3/4 s4 @1307 4/4 s5 @1554 1/4 s6 @1859 4/4
+read s7 @1536 +604 last rows taps
+ring s7 @1536 +604
+save s7 2140 ring
+draft s1 @374x4 s3 @973x4 s5 @1555x4 s6 @1863x4 s7 @2140x4
+check s1 @374x4 s3 @973x4 s5 @1555x4 s6 @1863x4 s7 @2140x4 taps reads rows
+keep s1 @374 1/4 s3 @973 1/4 s5 @1555 2/4 s6 @1863 4/4 s7 @2140 2/4
+draft s1 @375x4 s3 @974x4 s5 @1557x4 s6 @1867x4 s7 @2142x4
+check s1 @375x4 s3 @974x4 s5 @1557x4 s6 @1867x4 s7 @2142x4 taps reads rows
+keep s1 @375 1/4 s3 @974 1/4 s5 @1557 1/4 s6 @1867 4/4 s7 @2142 1/4
+draft s1 @376x4 s3 @975x4 s5 @1558x4 s6 @1871x4 s7 @2143x4
+check s1 @376x4 s3 @975x4 s5 @1558x4 s6 @1871x4 s7 @2143x4 taps reads rows
+keep s1 @376 1/4 s3 @975 1/4 s5 @1558 1/4 s6 @1871 4/4 s7 @2143 1/4
+draft s1 @377x4 s3 @976x4 s5 @1559x4 s7 @2144x4
+check s1 @377x4 s3 @976x4 s5 @1559x4 s7 @2144x4 taps reads rows no greedy
+keep s1 @377 2/4 s3 @976 1/4 s5 @1559 3/4 s7 @2144 1/4
+draft s1 @379x4 s3 @977x4 s5 @1562x4 s7 @2145x4
+check s1 @379x4 s3 @977x4 s5 @1562x4 s7 @2145x4 taps reads rows no greedy
+keep s1 @379 2/4 s3 @977 2/4 s5 @1562 1/4 s7 @2145 1/4
+draft s1 @381x4 s3 @979x4 s5 @1563x4 s7 @2146x4
+check s1 @381x4 s3 @979x4 s5 @1563x4 s7 @2146x4 taps reads rows no greedy
+keep s1 @381 4/4 s3 @979 2/4 s5 @1563 2/4 s7 @2146 1/4
+draft s1 @385x4 s3 @981x4 s5 @1565x4 s7 @2147x4
+check s1 @385x4 s3 @981x4 s5 @1565x4 s7 @2147x4 taps reads rows no greedy
+keep s1 @385 2/4 s3 @981 4/4 s5 @1565 2/4 s7 @2147 1/4
+draft s3 @985x4 s5 @1567x4 s7 @2148x4
+check s3 @985x4 s5 @1567x4 s7 @2148x4 taps reads rows no greedy
+keep s3 @985 2/4 s5 @1567 3/4 s7 @2148 1/4
+draft s3 @987x4 s5 @1570x4 s7 @2149x4
+check s3 @987x4 s5 @1570x4 s7 @2149x4 taps reads rows no greedy
+keep s3 @987 1/4 s5 @1570 3/4 s7 @2149 3/4
+draft s3 @988x4 s5 @1573x4 s7 @2152x4
+check s3 @988x4 s5 @1573x4 s7 @2152x4 taps reads rows no greedy
+keep s3 @988 2/4 s5 @1573 1/4 s7 @2152 1/4
+draft s3 @990x4 s5 @1574x4 s7 @2153x4
+check s3 @990x4 s5 @1574x4 s7 @2153x4 taps reads rows no greedy
+keep s3 @990 2/4 s5 @1574 1/4 s7 @2153 1/4
+draft s3 @992x4 s5 @1575x4 s7 @2154x4
+check s3 @992x4 s5 @1575x4 s7 @2154x4 taps reads rows no greedy
+keep s3 @992 1/4 s5 @1575 1/4 s7 @2154 1/4
+draft s3 @993x4 s5 @1576x4 s7 @2155x4
+check s3 @993x4 s5 @1576x4 s7 @2155x4 taps reads rows no greedy
+keep s3 @993 2/4 s5 @1576 1/4 s7 @2155 2/4
+draft s3 @995x4 s5 @1577x4 s7 @2157x4
+check s3 @995x4 s5 @1577x4 s7 @2157x4 taps reads rows no greedy
+keep s3 @995 1/4 s5 @1577 2/4 s7 @2157 1/4
+draft s3 @996x4 s5 @1579x4 s7 @2158x4
+check s3 @996x4 s5 @1579x4 s7 @2158x4 taps reads rows no greedy
+keep s3 @996 3/4 s5 @1579 2/4 s7 @2158 1/4
+draft s3 @999x4 s5 @1581x4 s7 @2159x4
+check s3 @999x4 s5 @1581x4 s7 @2159x4 taps reads rows no greedy
+keep s3 @999 1/4 s5 @1581 4/4 s7 @2159 3/4
+draft s3 @1000x4 s5 @1585x4 s7 @2162x4
+check s3 @1000x4 s5 @1585x4 s7 @2162x4 taps reads rows no greedy
+keep s3 @1000 1/4 s5 @1585 2/4 s7 @2162 1/4
+draft s5 @1587x4 s7 @2163x4
+check s5 @1587x4 s7 @2163x4 taps reads rows no greedy
+keep s5 @1587 1/4 s7 @2163 2/4
+draft s5 @1588x4 s7 @2165x4
+check s5 @1588x4 s7 @2165x4 taps reads rows no greedy
+keep s5 @1588 2/4 s7 @2165 2/4
+draft s5 @1590x4 s7 @2167x4
+check s5 @1590x4 s7 @2167x4 taps reads rows no greedy
+keep s5 @1590 2/4 s7 @2167 3/4
+draft s5 @1592x4 s7 @2170x4
+check s5 @1592x4 s7 @2170x4 taps reads rows no greedy
+keep s5 @1592 1/4 s7 @2170 3/4
+draft s5 @1593x4 s7 @2173x4
+check s5 @1593x4 s7 @2173x4 taps reads rows no greedy
+keep s5 @1593 2/4 s7 @2173 1/4
+draft s5 @1595x4 s7 @2174x4
+check s5 @1595x4 s7 @2174x4 taps reads rows no greedy
+keep s5 @1595 1/4 s7 @2174 1/4
+draft s5 @1596x4 s7 @2175x4
+check s5 @1596x4 s7 @2175x4 taps reads rows no greedy
+keep s5 @1596 3/4 s7 @2175 1/4
+draft s5 @1599x4 s7 @2176x4
+check s5 @1599x4 s7 @2176x4 taps reads rows no greedy
+keep s5 @1599 1/4 s7 @2176 1/4
+draft s5 @1600x4 s7 @2177x4
+check s5 @1600x4 s7 @2177x4 taps reads rows no greedy
+keep s5 @1600 1/4 s7 @2177 2/4
+draft s5 @1601x8
+cycle s5 @1601x8 draws from 62
+cycle s5 @1602x8 draws from 63
+cycle s5 @1604x8 draws from 65
+cycle s5 @1605x8 draws from 66
+cycle s5 @1606x8 draws from 67
+cycle s5 @1607x8 draws from 68
+cycle s5 @1609x8 draws from 70
+cycle s5 @1611x8 draws from 72
+cycle s5 @1612x8 draws from 73
+cycle s5 @1614x8 draws from 75
+trim
+> 21: 118 129 140 151 162 173 184 195 200 211 222 233 244 255 266 107 118 129 140 151 162 173 184 195 200 211 222 233 244 255 266 107 118 129 140 151 162 173 184 195 248046
+> 22: 523 134 945 556 567 1378 989 600 611 1422 233 244 1849 260 901 912 123 1734 945 1356 167 178 1789 600 211 1022 233 1044 249 260 1701 112 123 534 545 556 1367 1378 189 200 211 622 233 244 249 260 101 248046
+> 23: 128 139 150 161 172 183 194 205 216 227 238 249 260 101 112 123 128 139 150 161 172 183 194 205 216 227 238 249 260 101 112 123 128 139 150 161 172 183 194 205 216 227 238 249 260 101 112 123 128 139 150 161 172 183 248046
+> 24: 539 150 961 572 577 1388 999 610 621 1432 243 254 1865 106 917 928 139 1750 961 1372 177 188 1799 610 221 1032 243 1054 265 106 1717 128 139 550 561 572 1377 1388 199 210 221 632 243 254 265 106 117 128 539 150 561 172 577 1788 199 1410 621 232 243 654 1465 248046
+> 25: 144 155 166 177 188 199 210 221 226 237 248 259 100 111 122 133 144 155 166 177 188 199 210 221 226 237 248 259 100 111 122 133 144 155 166 177 188 199 210 221 226 237 248 259 100 111 122 133 144 155 166 177 188 199 210 221 226 237 248 259 100 111 122 133 144 155 166 177 248046
+> 26: 549 160 971 582 593 1404 1015 626 637 1448 259 100 1705 116 927 938 149 1760 971 1382 193 204 1815 626 237 1048 259 900 105 116 1727 138 149 560 571 582 1393 1404 215 226 237 648 259 100 105 116 127 138 549 160 571 182 593 1804 215 1426 637 248 259 500 1305 916 527 138 949 560 571 582 193 604 215 626 1437 248 1059 248046
+> 27: 154 165 176 187 198 209 220 231 242 253 264 105 116 127 138 149 154 165 176 187 198 209 220 231 242 253 264 105 116 127 138 149 248046
+> 28: 565 176 987 598 603 1414 1025 636 647 1458 269 110 1721 132 943 954 165 1776 987 1398 203 214 1825 636 247 1058 269 910 121 132 1743 154 165 576 587 598 1403 1414 225 248046
+## eight, bf16 head
+reset s0
+reset s1
+reset s2
+together s0 @0 +40 s1 @0 +340 s2 @0 +640 rows taps 1020
+ring s0 @0 +40
+ring s1 @0 +340
+ring s2 @0 +640
+save s0 40 ring
+save s1 340 ring
+save s2 640 ring
+draft s0 @40x4 s1 @340x4 s2 @640x4
+check s0 @40x4 s1 @340x4 s2 @640x4 taps reads rows
+keep s0 @40 1/4 s1 @340 2/4 s2 @640 1/4
+reset s3
+reset s4
+reset s5
+reset s6
+reset s7
+read s3 @0 +940 last rows taps
+ring s3 @0 +940
+save s3 940 ring
+draft s0 @41x4 s1 @342x4 s2 @641x4 s3 @940x4
+check s0 @41x4 s1 @342x4 s2 @641x4 s3 @940x4 taps reads rows
+keep s0 @41 2/4 s1 @342 1/4 s2 @641 2/4 s3 @940 2/4
+read s4 @0 +1024 taps
+ring s4 @0 +1024
+draft s0 @43x4 s1 @343x4 s2 @643x4 s3 @942x4
+check s0 @43x4 s1 @343x4 s2 @643x4 s3 @942x4 taps reads rows
+keep s0 @43 4/4 s1 @343 1/4 s2 @643 4/4 s3 @942 1/4
+read s4 @1024 +216 last taps
+ring s4 @1024 +216
+save s4 1240 ring
+draft s0 @47x4 s1 @344x4 s2 @647x4 s3 @943x4 s4 @1240x4
+check s0 @47x4 s1 @344x4 s2 @647x4 s3 @943x4 s4 @1240x4 taps reads rows
+keep s0 @47 4/4 s1 @344 1/4 s2 @647 4/4 s3 @943 1/4 s4 @1240 1/4
+read s5 @0 +256 taps
+ring s5 @0 +256
+draft s0 @51x4 s1 @345x4 s2 @651x4 s3 @944x4 s4 @1241x4
+check s0 @51x4 s1 @345x4 s2 @651x4 s3 @944x4 s4 @1241x4 taps reads rows
+keep s0 @51 4/4 s1 @345 1/4 s2 @651 4/4 s3 @944 1/4 s4 @1241 2/4
+read s5 @256 +256 taps
+ring s5 @256 +256
+draft s0 @55x4 s1 @346x4 s2 @655x4 s3 @945x4 s4 @1243x4
+check s0 @55x4 s1 @346x4 s2 @655x4 s3 @945x4 s4 @1243x4 taps reads rows
+keep s0 @55 4/4 s1 @346 1/4 s2 @655 4/4 s3 @945 1/4 s4 @1243 4/4
+read s5 @512 +256 taps
+ring s5 @512 +256
+draft s0 @59x4 s1 @347x4 s2 @659x4 s3 @946x4 s4 @1247x4
+check s0 @59x4 s1 @347x4 s2 @659x4 s3 @946x4 s4 @1247x4 taps reads rows
+keep s0 @59 4/4 s1 @347 1/4 s2 @659 4/4 s3 @946 1/4 s4 @1247 4/4
+read s5 @768 +256 taps
+ring s5 @768 +256
+draft s0 @63x4 s1 @348x4 s2 @663x4 s3 @947x4 s4 @1251x4
+check s0 @63x4 s1 @348x4 s2 @663x4 s3 @947x4 s4 @1251x4 taps reads rows
+keep s0 @63 4/4 s1 @348 1/4 s2 @663 4/4 s3 @947 1/4 s4 @1251 4/4
+read s5 @1024 +256 taps
+ring s5 @1024 +256
+draft s0 @67x4 s1 @349x4 s2 @667x4 s3 @948x4 s4 @1255x4
+check s0 @67x4 s1 @349x4 s2 @667x4 s3 @948x4 s4 @1255x4 taps reads rows
+keep s0 @67 4/4 s1 @349 3/4 s2 @667 4/4 s3 @948 1/4 s4 @1255 4/4
+read s5 @1280 +256 taps
+ring s5 @1280 +256
+draft s0 @71x4 s1 @352x4 s2 @671x4 s3 @949x4 s4 @1259x4
+check s0 @71x4 s1 @352x4 s2 @671x4 s3 @949x4 s4 @1259x4 taps reads rows
+keep s0 @71 4/4 s1 @352 1/4 s2 @671 4/4 s3 @949 3/4 s4 @1259 4/4
+read s5 @1536 +4 last rows taps
+ring s5 @1536 +4
+save s5 1540 ring
+draft s0 @75x4 s1 @353x4 s2 @675x4 s3 @952x4 s4 @1263x4 s5 @1540x4
+check s0 @75x4 s1 @353x4 s2 @675x4 s3 @952x4 s4 @1263x4 s5 @1540x4 taps reads rows
+keep s0 @75 4/4 s1 @353 1/4 s2 @675 4/4 s3 @952 1/4 s4 @1263 4/4 s5 @1540 2/4
+read s6 @0 +256 taps
+ring s6 @0 +256
+draft s0 @79x4 s1 @354x4 s2 @679x4 s3 @953x4 s4 @1267x4 s5 @1542x4
+check s0 @79x4 s1 @354x4 s2 @679x4 s3 @953x4 s4 @1267x4 s5 @1542x4 taps reads rows
+keep s0 @79 4/4 s1 @354 1/4 s2 @679 4/4 s3 @953 1/4 s4 @1267 4/4 s5 @1542 1/4
+read s6 @256 +256 taps
+ring s6 @256 +256
+draft s1 @355x4 s2 @683x4 s3 @954x4 s4 @1271x4 s5 @1543x4
+check s1 @355x4 s2 @683x4 s3 @954x4 s4 @1271x4 s5 @1543x4 taps reads rows
+keep s1 @355 2/4 s2 @683 4/4 s3 @954 1/4 s4 @1271 4/4 s5 @1543 1/4
+read s6 @512 +256 taps
+ring s6 @512 +256
+draft s1 @357x4 s2 @687x4 s3 @955x4 s4 @1275x4 s5 @1544x4
+check s1 @357x4 s2 @687x4 s3 @955x4 s4 @1275x4 s5 @1544x4 taps reads rows
+keep s1 @357 1/4 s2 @687 4/4 s3 @955 2/4 s4 @1275 4/4 s5 @1544 1/4
+read s6 @768 +256 taps
+ring s6 @768 +256
+draft s1 @358x4 s2 @691x4 s3 @957x4 s4 @1279x4 s5 @1545x4
+check s1 @358x4 s2 @691x4 s3 @957x4 s4 @1279x4 s5 @1545x4 taps reads rows
+keep s1 @358 1/4 s2 @691 4/4 s3 @957 1/4 s4 @1279 4/4 s5 @1545 1/4
+read s6 @1024 +816 last taps
+ring s6 @1024 +816
+save s6 1840 ring
+draft s1 @359x4 s3 @958x4 s4 @1283x4 s5 @1546x4 s6 @1840x4
+check s1 @359x4 s3 @958x4 s4 @1283x4 s5 @1546x4 s6 @1840x4 taps reads rows
+keep s1 @359 3/4 s3 @958 1/4 s4 @1283 4/4 s5 @1546 1/4 s6 @1840 1/4
+read s7 @0 +256 taps
+ring s7 @0 +256
+draft s1 @362x4 s3 @959x4 s4 @1287x4 s5 @1547x4 s6 @1841x4
+check s1 @362x4 s3 @959x4 s4 @1287x4 s5 @1547x4 s6 @1841x4 taps reads rows
+keep s1 @362 1/4 s3 @959 3/4 s4 @1287 4/4 s5 @1547 1/4 s6 @1841 2/4
+read s7 @256 +256 taps
+ring s7 @256 +256
+draft s1 @363x4 s3 @962x4 s4 @1291x4 s5 @1548x4 s6 @1843x4
+check s1 @363x4 s3 @962x4 s4 @1291x4 s5 @1548x4 s6 @1843x4 taps reads rows
+keep s1 @363 2/4 s3 @962 1/4 s4 @1291 4/4 s5 @1548 1/4 s6 @1843 4/4
+read s7 @512 +256 taps
+ring s7 @512 +256
+draft s1 @365x4 s3 @963x4 s4 @1295x4 s5 @1549x4 s6 @1847x4
+check s1 @365x4 s3 @963x4 s4 @1295x4 s5 @1549x4 s6 @1847x4 taps reads rows
+keep s1 @365 2/4 s3 @963 2/4 s4 @1295 4/4 s5 @1549 3/4 s6 @1847 4/4
+read s7 @768 +256 taps
+ring s7 @768 +256
+draft s1 @367x4 s3 @965x4 s4 @1299x4 s5 @1552x4 s6 @1851x4
+check s1 @367x4 s3 @965x4 s4 @1299x4 s5 @1552x4 s6 @1851x4 taps reads rows
+keep s1 @367 3/4 s3 @965 2/4 s4 @1299 4/4 s5 @1552 1/4 s6 @1851 4/4
+read s7 @1024 +256 taps
+ring s7 @1024 +256
+draft s1 @370x4 s3 @967x4 s4 @1303x4 s5 @1553x4 s6 @1855x4
+check s1 @370x4 s3 @967x4 s4 @1303x4 s5 @1553x4 s6 @1855x4 taps reads rows
+keep s1 @370 3/4 s3 @967 3/4 s4 @1303 4/4 s5 @1553 1/4 s6 @1855 4/4
+read s7 @1280 +256 taps
+ring s7 @1280 +256
+draft s1 @373x4 s3 @970x4 s4 @1307x4 s5 @1554x4 s6 @1859x4
+check s1 @373x4 s3 @970x4 s4 @1307x4 s5 @1554x4 s6 @1859x4 taps reads rows
+keep s1 @373 1/4 s3 @970 3/4 s4 @1307 4/4 s5 @1554 1/4 s6 @1859 4/4
+read s7 @1536 +604 last rows taps
+ring s7 @1536 +604
+save s7 2140 ring
+draft s1 @374x4 s3 @973x4 s5 @1555x4 s6 @1863x4 s7 @2140x4
+check s1 @374x4 s3 @973x4 s5 @1555x4 s6 @1863x4 s7 @2140x4 taps reads rows
+keep s1 @374 1/4 s3 @973 1/4 s5 @1555 2/4 s6 @1863 4/4 s7 @2140 2/4
+draft s1 @375x4 s3 @974x4 s5 @1557x4 s6 @1867x4 s7 @2142x4
+check s1 @375x4 s3 @974x4 s5 @1557x4 s6 @1867x4 s7 @2142x4 taps reads rows
+keep s1 @375 1/4 s3 @974 1/4 s5 @1557 1/4 s6 @1867 4/4 s7 @2142 1/4
+draft s1 @376x4 s3 @975x4 s5 @1558x4 s6 @1871x4 s7 @2143x4
+check s1 @376x4 s3 @975x4 s5 @1558x4 s6 @1871x4 s7 @2143x4 taps reads rows
+keep s1 @376 1/4 s3 @975 1/4 s5 @1558 1/4 s6 @1871 4/4 s7 @2143 1/4
+draft s1 @377x4 s3 @976x4 s5 @1559x4 s7 @2144x4
+check s1 @377x4 s3 @976x4 s5 @1559x4 s7 @2144x4 taps reads rows no greedy
+keep s1 @377 2/4 s3 @976 1/4 s5 @1559 3/4 s7 @2144 1/4
+draft s1 @379x4 s3 @977x4 s5 @1562x4 s7 @2145x4
+check s1 @379x4 s3 @977x4 s5 @1562x4 s7 @2145x4 taps reads rows no greedy
+keep s1 @379 2/4 s3 @977 2/4 s5 @1562 1/4 s7 @2145 1/4
+draft s1 @381x4 s3 @979x4 s5 @1563x4 s7 @2146x4
+check s1 @381x4 s3 @979x4 s5 @1563x4 s7 @2146x4 taps reads rows no greedy
+keep s1 @381 4/4 s3 @979 2/4 s5 @1563 2/4 s7 @2146 1/4
+draft s1 @385x4 s3 @981x4 s5 @1565x4 s7 @2147x4
+check s1 @385x4 s3 @981x4 s5 @1565x4 s7 @2147x4 taps reads rows no greedy
+keep s1 @385 2/4 s3 @981 4/4 s5 @1565 2/4 s7 @2147 1/4
+draft s3 @985x4 s5 @1567x4 s7 @2148x4
+check s3 @985x4 s5 @1567x4 s7 @2148x4 taps reads rows no greedy
+keep s3 @985 2/4 s5 @1567 3/4 s7 @2148 1/4
+draft s3 @987x4 s5 @1570x4 s7 @2149x4
+check s3 @987x4 s5 @1570x4 s7 @2149x4 taps reads rows no greedy
+keep s3 @987 1/4 s5 @1570 3/4 s7 @2149 3/4
+draft s3 @988x4 s5 @1573x4 s7 @2152x4
+check s3 @988x4 s5 @1573x4 s7 @2152x4 taps reads rows no greedy
+keep s3 @988 2/4 s5 @1573 1/4 s7 @2152 1/4
+draft s3 @990x4 s5 @1574x4 s7 @2153x4
+check s3 @990x4 s5 @1574x4 s7 @2153x4 taps reads rows no greedy
+keep s3 @990 2/4 s5 @1574 1/4 s7 @2153 1/4
+draft s3 @992x4 s5 @1575x4 s7 @2154x4
+check s3 @992x4 s5 @1575x4 s7 @2154x4 taps reads rows no greedy
+keep s3 @992 1/4 s5 @1575 1/4 s7 @2154 1/4
+draft s3 @993x4 s5 @1576x4 s7 @2155x4
+check s3 @993x4 s5 @1576x4 s7 @2155x4 taps reads rows no greedy
+keep s3 @993 2/4 s5 @1576 1/4 s7 @2155 2/4
+draft s3 @995x4 s5 @1577x4 s7 @2157x4
+check s3 @995x4 s5 @1577x4 s7 @2157x4 taps reads rows no greedy
+keep s3 @995 1/4 s5 @1577 2/4 s7 @2157 1/4
+draft s3 @996x4 s5 @1579x4 s7 @2158x4
+check s3 @996x4 s5 @1579x4 s7 @2158x4 taps reads rows no greedy
+keep s3 @996 3/4 s5 @1579 2/4 s7 @2158 1/4
+draft s3 @999x4 s5 @1581x4 s7 @2159x4
+check s3 @999x4 s5 @1581x4 s7 @2159x4 taps reads rows no greedy
+keep s3 @999 1/4 s5 @1581 4/4 s7 @2159 3/4
+draft s3 @1000x4 s5 @1585x4 s7 @2162x4
+check s3 @1000x4 s5 @1585x4 s7 @2162x4 taps reads rows no greedy
+keep s3 @1000 1/4 s5 @1585 2/4 s7 @2162 1/4
+draft s5 @1587x4 s7 @2163x4
+check s5 @1587x4 s7 @2163x4 taps reads rows no greedy
+keep s5 @1587 1/4 s7 @2163 2/4
+draft s5 @1588x4 s7 @2165x4
+check s5 @1588x4 s7 @2165x4 taps reads rows no greedy
+keep s5 @1588 2/4 s7 @2165 2/4
+draft s5 @1590x4 s7 @2167x4
+check s5 @1590x4 s7 @2167x4 taps reads rows no greedy
+keep s5 @1590 2/4 s7 @2167 3/4
+draft s5 @1592x4 s7 @2170x4
+check s5 @1592x4 s7 @2170x4 taps reads rows no greedy
+keep s5 @1592 1/4 s7 @2170 3/4
+draft s5 @1593x4 s7 @2173x4
+check s5 @1593x4 s7 @2173x4 taps reads rows no greedy
+keep s5 @1593 2/4 s7 @2173 1/4
+draft s5 @1595x4 s7 @2174x4
+check s5 @1595x4 s7 @2174x4 taps reads rows no greedy
+keep s5 @1595 1/4 s7 @2174 1/4
+draft s5 @1596x4 s7 @2175x4
+check s5 @1596x4 s7 @2175x4 taps reads rows no greedy
+keep s5 @1596 3/4 s7 @2175 1/4
+draft s5 @1599x4 s7 @2176x4
+check s5 @1599x4 s7 @2176x4 taps reads rows no greedy
+keep s5 @1599 1/4 s7 @2176 1/4
+draft s5 @1600x4 s7 @2177x4
+check s5 @1600x4 s7 @2177x4 taps reads rows no greedy
+keep s5 @1600 1/4 s7 @2177 2/4
+draft s5 @1601x8
+cycle s5 @1601x8 draws from 62
+cycle s5 @1602x8 draws from 63
+cycle s5 @1604x8 draws from 65
+cycle s5 @1605x8 draws from 66
+cycle s5 @1606x8 draws from 67
+cycle s5 @1607x8 draws from 68
+cycle s5 @1609x8 draws from 70
+cycle s5 @1611x8 draws from 72
+cycle s5 @1612x8 draws from 73
+cycle s5 @1614x8 draws from 75
+trim
+> 21: 118 129 140 151 162 173 184 195 200 211 222 233 244 255 266 107 118 129 140 151 162 173 184 195 200 211 222 233 244 255 266 107 118 129 140 151 162 173 184 195 248046
+> 22: 523 134 945 556 567 1378 989 600 611 1422 233 244 1849 260 901 912 123 1734 945 1356 167 178 1789 600 211 1022 233 1044 249 260 1701 112 123 534 545 556 1367 1378 189 200 211 622 233 244 249 260 101 248046
+> 23: 128 139 150 161 172 183 194 205 216 227 238 249 260 101 112 123 128 139 150 161 172 183 194 205 216 227 238 249 260 101 112 123 128 139 150 161 172 183 194 205 216 227 238 249 260 101 112 123 128 139 150 161 172 183 248046
+> 24: 539 150 961 572 577 1388 999 610 621 1432 243 254 1865 106 917 928 139 1750 961 1372 177 188 1799 610 221 1032 243 1054 265 106 1717 128 139 550 561 572 1377 1388 199 210 221 632 243 254 265 106 117 128 539 150 561 172 577 1788 199 1410 621 232 243 654 1465 248046
+> 25: 144 155 166 177 188 199 210 221 226 237 248 259 100 111 122 133 144 155 166 177 188 199 210 221 226 237 248 259 100 111 122 133 144 155 166 177 188 199 210 221 226 237 248 259 100 111 122 133 144 155 166 177 188 199 210 221 226 237 248 259 100 111 122 133 144 155 166 177 248046
+> 26: 549 160 971 582 593 1404 1015 626 637 1448 259 100 1705 116 927 938 149 1760 971 1382 193 204 1815 626 237 1048 259 900 105 116 1727 138 149 560 571 582 1393 1404 215 226 237 648 259 100 105 116 127 138 549 160 571 182 593 1804 215 1426 637 248 259 500 1305 916 527 138 949 560 571 582 193 604 215 626 1437 248 1059 248046
+> 27: 154 165 176 187 198 209 220 231 242 253 264 105 116 127 138 149 154 165 176 187 198 209 220 231 242 253 264 105 116 127 138 149 248046
+> 28: 565 176 987 598 603 1414 1025 636 647 1458 269 110 1721 132 943 954 165 1776 987 1398 203 214 1825 636 247 1058 269 910 121 132 1743 154 165 576 587 598 1403 1414 225 248046
+## twelve
+reset s0
+reset s1
+reset s2
+together s0 @0 +40 s1 @0 +340 s2 @0 +640 rows taps 1020
+ring s0 @0 +40
+ring s1 @0 +340
+ring s2 @0 +640
+save s0 40 ring
+save s1 340 ring
+save s2 640 ring
+draft s0 @40x4 s1 @340x4 s2 @640x4
+check s0 @40x4 s1 @340x4 s2 @640x4 taps reads rows
+keep s0 @40 1/4 s1 @340 2/4 s2 @640 1/4
+reset s3
+reset s4
+reset s5
+reset s6
+reset s7
+read s3 @0 +940 last rows taps
+ring s3 @0 +940
+save s3 940 ring
+draft s0 @41x4 s1 @342x4 s2 @641x4 s3 @940x4
+check s0 @41x4 s1 @342x4 s2 @641x4 s3 @940x4 taps reads rows
+keep s0 @41 2/4 s1 @342 1/4 s2 @641 2/4 s3 @940 2/4
+read s4 @0 +1024 taps
+ring s4 @0 +1024
+draft s0 @43x4 s1 @343x4 s2 @643x4 s3 @942x4
+check s0 @43x4 s1 @343x4 s2 @643x4 s3 @942x4 taps reads rows
+keep s0 @43 4/4 s1 @343 1/4 s2 @643 4/4 s3 @942 1/4
+read s4 @1024 +216 last taps
+ring s4 @1024 +216
+save s4 1240 ring
+draft s0 @47x4 s1 @344x4 s2 @647x4 s3 @943x4 s4 @1240x4
+check s0 @47x4 s1 @344x4 s2 @647x4 s3 @943x4 s4 @1240x4 taps reads rows
+keep s0 @47 4/4 s1 @344 1/4 s2 @647 4/4 s3 @943 1/4 s4 @1240 1/4
+read s5 @0 +256 taps
+ring s5 @0 +256
+draft s0 @51x4 s1 @345x4 s2 @651x4 s3 @944x4 s4 @1241x4
+check s0 @51x4 s1 @345x4 s2 @651x4 s3 @944x4 s4 @1241x4 taps reads rows
+keep s0 @51 4/4 s1 @345 1/4 s2 @651 4/4 s3 @944 1/4 s4 @1241 2/4
+read s5 @256 +256 taps
+ring s5 @256 +256
+draft s0 @55x4 s1 @346x4 s2 @655x4 s3 @945x4 s4 @1243x4
+check s0 @55x4 s1 @346x4 s2 @655x4 s3 @945x4 s4 @1243x4 taps reads rows
+keep s0 @55 4/4 s1 @346 1/4 s2 @655 4/4 s3 @945 1/4 s4 @1243 4/4
+read s5 @512 +256 taps
+ring s5 @512 +256
+draft s0 @59x4 s1 @347x4 s2 @659x4 s3 @946x4 s4 @1247x4
+check s0 @59x4 s1 @347x4 s2 @659x4 s3 @946x4 s4 @1247x4 taps reads rows
+keep s0 @59 4/4 s1 @347 1/4 s2 @659 4/4 s3 @946 1/4 s4 @1247 4/4
+read s5 @768 +256 taps
+ring s5 @768 +256
+draft s0 @63x4 s1 @348x4 s2 @663x4 s3 @947x4 s4 @1251x4
+check s0 @63x4 s1 @348x4 s2 @663x4 s3 @947x4 s4 @1251x4 taps reads rows
+keep s0 @63 4/4 s1 @348 1/4 s2 @663 4/4 s3 @947 1/4 s4 @1251 4/4
+read s5 @1024 +256 taps
+ring s5 @1024 +256
+draft s0 @67x4 s1 @349x4 s2 @667x4 s3 @948x4 s4 @1255x4
+check s0 @67x4 s1 @349x4 s2 @667x4 s3 @948x4 s4 @1255x4 taps reads rows
+keep s0 @67 4/4 s1 @349 3/4 s2 @667 4/4 s3 @948 1/4 s4 @1255 4/4
+read s5 @1280 +256 taps
+ring s5 @1280 +256
+draft s0 @71x4 s1 @352x4 s2 @671x4 s3 @949x4 s4 @1259x4
+check s0 @71x4 s1 @352x4 s2 @671x4 s3 @949x4 s4 @1259x4 taps reads rows
+keep s0 @71 4/4 s1 @352 1/4 s2 @671 4/4 s3 @949 3/4 s4 @1259 4/4
+read s5 @1536 +4 last rows taps
+ring s5 @1536 +4
+save s5 1540 ring
+draft s0 @75x4 s1 @353x4 s2 @675x4 s3 @952x4 s4 @1263x4 s5 @1540x4
+check s0 @75x4 s1 @353x4 s2 @675x4 s3 @952x4 s4 @1263x4 s5 @1540x4 taps reads rows
+keep s0 @75 4/4 s1 @353 1/4 s2 @675 4/4 s3 @952 1/4 s4 @1263 4/4 s5 @1540 2/4
+read s6 @0 +256 taps
+ring s6 @0 +256
+draft s0 @79x4 s1 @354x4 s2 @679x4 s3 @953x4 s4 @1267x4 s5 @1542x4
+check s0 @79x4 s1 @354x4 s2 @679x4 s3 @953x4 s4 @1267x4 s5 @1542x4 taps reads rows
+keep s0 @79 4/4 s1 @354 1/4 s2 @679 4/4 s3 @953 1/4 s4 @1267 4/4 s5 @1542 1/4
+reset s0
+read s6 @256 +256 taps
+ring s6 @256 +256
+draft s1 @355x4 s2 @683x4 s3 @954x4 s4 @1271x4 s5 @1543x4
+check s1 @355x4 s2 @683x4 s3 @954x4 s4 @1271x4 s5 @1543x4 taps reads rows
+keep s1 @355 2/4 s2 @683 4/4 s3 @954 1/4 s4 @1271 4/4 s5 @1543 1/4
+read s6 @512 +256 taps
+ring s6 @512 +256
+draft s1 @357x4 s2 @687x4 s3 @955x4 s4 @1275x4 s5 @1544x4
+check s1 @357x4 s2 @687x4 s3 @955x4 s4 @1275x4 s5 @1544x4 taps reads rows
+keep s1 @357 1/4 s2 @687 4/4 s3 @955 2/4 s4 @1275 4/4 s5 @1544 1/4
+read s6 @768 +256 taps
+ring s6 @768 +256
+draft s1 @358x4 s2 @691x4 s3 @957x4 s4 @1279x4 s5 @1545x4
+check s1 @358x4 s2 @691x4 s3 @957x4 s4 @1279x4 s5 @1545x4 taps reads rows
+keep s1 @358 1/4 s2 @691 4/4 s3 @957 1/4 s4 @1279 4/4 s5 @1545 1/4
+reset s2
+read s6 @1024 +816 last taps
+ring s6 @1024 +816
+save s6 1840 ring
+draft s1 @359x4 s3 @958x4 s4 @1283x4 s5 @1546x4 s6 @1840x4
+check s1 @359x4 s3 @958x4 s4 @1283x4 s5 @1546x4 s6 @1840x4 taps reads rows
+keep s1 @359 3/4 s3 @958 1/4 s4 @1283 4/4 s5 @1546 1/4 s6 @1840 1/4
+read s7 @0 +256 taps
+ring s7 @0 +256
+draft s1 @362x4 s3 @959x4 s4 @1287x4 s5 @1547x4 s6 @1841x4
+check s1 @362x4 s3 @959x4 s4 @1287x4 s5 @1547x4 s6 @1841x4 taps reads rows
+keep s1 @362 1/4 s3 @959 3/4 s4 @1287 4/4 s5 @1547 1/4 s6 @1841 2/4
+read s7 @256 +256 taps
+ring s7 @256 +256
+draft s1 @363x4 s3 @962x4 s4 @1291x4 s5 @1548x4 s6 @1843x4
+check s1 @363x4 s3 @962x4 s4 @1291x4 s5 @1548x4 s6 @1843x4 taps reads rows
+keep s1 @363 2/4 s3 @962 1/4 s4 @1291 4/4 s5 @1548 1/4 s6 @1843 4/4
+read s7 @512 +256 taps
+ring s7 @512 +256
+draft s1 @365x4 s3 @963x4 s4 @1295x4 s5 @1549x4 s6 @1847x4
+check s1 @365x4 s3 @963x4 s4 @1295x4 s5 @1549x4 s6 @1847x4 taps reads rows
+keep s1 @365 2/4 s3 @963 2/4 s4 @1295 4/4 s5 @1549 3/4 s6 @1847 4/4
+read s7 @768 +256 taps
+ring s7 @768 +256
+draft s1 @367x4 s3 @965x4 s4 @1299x4 s5 @1552x4 s6 @1851x4
+check s1 @367x4 s3 @965x4 s4 @1299x4 s5 @1552x4 s6 @1851x4 taps reads rows
+keep s1 @367 3/4 s3 @965 2/4 s4 @1299 4/4 s5 @1552 1/4 s6 @1851 4/4
+read s7 @1024 +256 taps
+ring s7 @1024 +256
+draft s1 @370x4 s3 @967x4 s4 @1303x4 s5 @1553x4 s6 @1855x4
+check s1 @370x4 s3 @967x4 s4 @1303x4 s5 @1553x4 s6 @1855x4 taps reads rows
+keep s1 @370 3/4 s3 @967 3/4 s4 @1303 4/4 s5 @1553 1/4 s6 @1855 4/4
+read s7 @1280 +256 taps
+ring s7 @1280 +256
+draft s1 @373x4 s3 @970x4 s4 @1307x4 s5 @1554x4 s6 @1859x4
+check s1 @373x4 s3 @970x4 s4 @1307x4 s5 @1554x4 s6 @1859x4 taps reads rows
+keep s1 @373 1/4 s3 @970 3/4 s4 @1307 4/4 s5 @1554 1/4 s6 @1859 4/4
+reset s4
+read s7 @1536 +604 last rows taps
+ring s7 @1536 +604
+save s7 2140 ring
+draft s1 @374x4 s3 @973x4 s5 @1555x4 s6 @1863x4 s7 @2140x4
+check s1 @374x4 s3 @973x4 s5 @1555x4 s6 @1863x4 s7 @2140x4 taps reads rows
+keep s1 @374 1/4 s3 @973 1/4 s5 @1555 2/4 s6 @1863 4/4 s7 @2140 2/4
+read s0 @0 +256 taps
+ring s0 @0 +256
+draft s1 @375x4 s3 @974x4 s5 @1557x4 s6 @1867x4 s7 @2142x4
+check s1 @375x4 s3 @974x4 s5 @1557x4 s6 @1867x4 s7 @2142x4 taps reads rows
+keep s1 @375 1/4 s3 @974 1/4 s5 @1557 1/4 s6 @1867 4/4 s7 @2142 1/4
+read s0 @256 +256 taps
+ring s0 @256 +256
+draft s1 @376x4 s3 @975x4 s5 @1558x4 s6 @1871x4 s7 @2143x4
+check s1 @376x4 s3 @975x4 s5 @1558x4 s6 @1871x4 s7 @2143x4 taps reads rows
+keep s1 @376 1/4 s3 @975 1/4 s5 @1558 1/4 s6 @1871 4/4 s7 @2143 1/4
+reset s6
+read s0 @512 +1024 taps
+ring s0 @512 +1024
+draft s1 @377x4 s3 @976x4 s5 @1559x4 s7 @2144x4
+check s1 @377x4 s3 @976x4 s5 @1559x4 s7 @2144x4 taps reads rows no greedy
+keep s1 @377 2/4 s3 @976 1/4 s5 @1559 3/4 s7 @2144 1/4
+read s0 @1536 +904 last taps
+ring s0 @1536 +904
+save s0 2440 ring
+draft s0 @2440x4 s1 @379x4 s3 @977x4 s5 @1562x4 s7 @2145x4
+check s0 @2440x4 s1 @379x4 s3 @977x4 s5 @1562x4 s7 @2145x4 taps reads rows
+keep s0 @2440 1/4 s1 @379 2/4 s3 @977 2/4 s5 @1562 1/4 s7 @2145 1/4
+read s2 @0 +256 taps
+ring s2 @0 +256
+draft s0 @2441x4 s1 @381x4 s3 @979x4 s5 @1563x4 s7 @2146x4
+check s0 @2441x4 s1 @381x4 s3 @979x4 s5 @1563x4 s7 @2146x4 taps reads rows
+keep s0 @2441 2/4 s1 @381 4/4 s3 @979 2/4 s5 @1563 2/4 s7 @2146 1/4
+read s2 @256 +256 taps
+ring s2 @256 +256
+draft s0 @2443x4 s1 @385x4 s3 @981x4 s5 @1565x4 s7 @2147x4
+check s0 @2443x4 s1 @385x4 s3 @981x4 s5 @1565x4 s7 @2147x4 taps reads rows
+keep s0 @2443 4/4 s1 @385 2/4 s3 @981 4/4 s5 @1565 2/4 s7 @2147 1/4
+read s2 @512 +1024 taps
+ring s2 @512 +1024
+draft s0 @2447x4 s3 @985x4 s5 @1567x4 s7 @2148x4
+check s0 @2447x4 s3 @985x4 s5 @1567x4 s7 @2148x4 taps reads rows
+keep s0 @2447 4/4 s3 @985 2/4 s5 @1567 3/4 s7 @2148 1/4
+read s2 @1536 +1024 taps
+ring s2 @1536 +1024
+draft s0 @2451x4 s3 @987x4 s5 @1570x4 s7 @2149x4
+check s0 @2451x4 s3 @987x4 s5 @1570x4 s7 @2149x4 taps reads rows
+keep s0 @2451 4/4 s3 @987 1/4 s5 @1570 3/4 s7 @2149 3/4
+read s2 @2560 +180 last rows taps
+ring s2 @2560 +180
+save s2 2740 ring
+draft s0 @2455x4 s2 @2740x4 s3 @988x4 s5 @1573x4 s7 @2152x4
+check s0 @2455x4 s2 @2740x4 s3 @988x4 s5 @1573x4 s7 @2152x4 taps reads rows
+keep s0 @2455 4/4 s2 @2740 2/4 s3 @988 2/4 s5 @1573 1/4 s7 @2152 1/4
+read s4 @0 +256 taps
+ring s4 @0 +256
+draft s0 @2459x4 s2 @2742x4 s3 @990x4 s5 @1574x4 s7 @2153x4
+check s0 @2459x4 s2 @2742x4 s3 @990x4 s5 @1574x4 s7 @2153x4 taps reads rows
+keep s0 @2459 4/4 s2 @2742 1/4 s3 @990 2/4 s5 @1574 1/4 s7 @2153 1/4
+read s4 @256 +256 taps
+ring s4 @256 +256
+draft s0 @2463x4 s2 @2743x4 s3 @992x4 s5 @1575x4 s7 @2154x4
+check s0 @2463x4 s2 @2743x4 s3 @992x4 s5 @1575x4 s7 @2154x4 taps reads rows
+keep s0 @2463 4/4 s2 @2743 1/4 s3 @992 1/4 s5 @1575 1/4 s7 @2154 1/4
+read s4 @512 +256 taps
+ring s4 @512 +256
+draft s0 @2467x4 s2 @2744x4 s3 @993x4 s5 @1576x4 s7 @2155x4
+check s0 @2467x4 s2 @2744x4 s3 @993x4 s5 @1576x4 s7 @2155x4 taps reads rows
+keep s0 @2467 4/4 s2 @2744 1/4 s3 @993 2/4 s5 @1576 1/4 s7 @2155 2/4
+read s4 @768 +256 taps
+ring s4 @768 +256
+draft s0 @2471x4 s2 @2745x4 s3 @995x4 s5 @1577x4 s7 @2157x4
+check s0 @2471x4 s2 @2745x4 s3 @995x4 s5 @1577x4 s7 @2157x4 taps reads rows
+keep s0 @2471 4/4 s2 @2745 1/4 s3 @995 1/4 s5 @1577 2/4 s7 @2157 1/4
+read s4 @1024 +256 taps
+ring s4 @1024 +256
+draft s0 @2475x4 s2 @2746x4 s3 @996x4 s5 @1579x4 s7 @2158x4
+check s0 @2475x4 s2 @2746x4 s3 @996x4 s5 @1579x4 s7 @2158x4 taps reads rows
+keep s0 @2475 4/4 s2 @2746 1/4 s3 @996 3/4 s5 @1579 2/4 s7 @2158 1/4
+read s4 @1280 +256 taps
+ring s4 @1280 +256
+draft s0 @2479x4 s2 @2747x4 s3 @999x4 s5 @1581x4 s7 @2159x4
+check s0 @2479x4 s2 @2747x4 s3 @999x4 s5 @1581x4 s7 @2159x4 taps reads rows
+keep s0 @2479 4/4 s2 @2747 1/4 s3 @999 1/4 s5 @1581 4/4 s7 @2159 3/4
+read s4 @1536 +256 taps
+ring s4 @1536 +256
+draft s0 @2483x4 s2 @2748x4 s3 @1000x4 s5 @1585x4 s7 @2162x4
+check s0 @2483x4 s2 @2748x4 s3 @1000x4 s5 @1585x4 s7 @2162x4 taps reads rows
+keep s0 @2483 4/4 s2 @2748 1/4 s3 @1000 1/4 s5 @1585 2/4 s7 @2162 1/4
+read s4 @1792 +1024 taps
+ring s4 @1792 +1024
+draft s2 @2749x4 s5 @1587x4 s7 @2163x4
+check s2 @2749x4 s5 @1587x4 s7 @2163x4 taps reads rows no greedy
+keep s2 @2749 3/4 s5 @1587 1/4 s7 @2163 2/4
+read s4 @2816 +224 last taps
+ring s4 @2816 +224
+save s4 3040 ring
+draft s2 @2752x4 s4 @3040x4 s5 @1588x4 s7 @2165x4
+check s2 @2752x4 s4 @3040x4 s5 @1588x4 s7 @2165x4 taps reads rows
+keep s2 @2752 1/4 s4 @3040 1/4 s5 @1588 2/4 s7 @2165 2/4
+read s6 @0 +1024 taps
+ring s6 @0 +1024
+draft s2 @2753x4 s4 @3041x4 s5 @1590x4 s7 @2167x4
+check s2 @2753x4 s4 @3041x4 s5 @1590x4 s7 @2167x4 taps reads rows
+keep s2 @2753 1/4 s4 @3041 2/4 s5 @1590 2/4 s7 @2167 3/4
+read s6 @1024 +1024 taps
+ring s6 @1024 +1024
+draft s2 @2754x4 s4 @3043x4 s5 @1592x4 s7 @2170x4
+check s2 @2754x4 s4 @3043x4 s5 @1592x4 s7 @2170x4 taps reads rows
+keep s2 @2754 1/4 s4 @3043 4/4 s5 @1592 1/4 s7 @2170 3/4
+read s6 @2048 +1024 taps
+ring s6 @2048 +1024
+draft s2 @2755x4 s4 @3047x4 s5 @1593x4 s7 @2173x4
+check s2 @2755x4 s4 @3047x4 s5 @1593x4 s7 @2173x4 taps reads rows
+keep s2 @2755 2/4 s4 @3047 4/4 s5 @1593 2/4 s7 @2173 1/4
+read s6 @3072 +268 last rows taps
+ring s6 @3072 +268
+save s6 3340 ring
+draft s2 @2757x4 s4 @3051x4 s5 @1595x4 s6 @3340x4 s7 @2174x4
+check s2 @2757x4 s4 @3051x4 s5 @1595x4 s6 @3340x4 s7 @2174x4 taps reads rows
+keep s2 @2757 1/4 s4 @3051 4/4 s5 @1595 1/4 s6 @3340 2/4 s7 @2174 1/4
+draft s2 @2758x4 s4 @3055x4 s5 @1596x4 s6 @3342x4 s7 @2175x4
+check s2 @2758x4 s4 @3055x4 s5 @1596x4 s6 @3342x4 s7 @2175x4 taps reads rows
+keep s2 @2758 1/4 s4 @3055 4/4 s5 @1596 3/4 s6 @3342 1/4 s7 @2175 1/4
+draft s2 @2759x4 s4 @3059x4 s5 @1599x4 s6 @3343x4 s7 @2176x4
+check s2 @2759x4 s4 @3059x4 s5 @1599x4 s6 @3343x4 s7 @2176x4 taps reads rows
+keep s2 @2759 3/4 s4 @3059 4/4 s5 @1599 1/4 s6 @3343 1/4 s7 @2176 1/4
+draft s2 @2762x4 s4 @3063x4 s5 @1600x4 s6 @3344x4 s7 @2177x4
+check s2 @2762x4 s4 @3063x4 s5 @1600x4 s6 @3344x4 s7 @2177x4 taps reads rows
+keep s2 @2762 1/4 s4 @3063 4/4 s5 @1600 1/4 s6 @3344 1/4 s7 @2177 2/4
+draft s2 @2763x4 s4 @3067x4 s5 @1601x4 s6 @3345x4
+check s2 @2763x4 s4 @3067x4 s5 @1601x4 s6 @3345x4 taps reads rows
+keep s2 @2763 2/4 s4 @3067 4/4 s5 @1601 1/4 s6 @3345 1/4
+draft s2 @2765x4 s4 @3071x4 s5 @1602x4 s6 @3346x4
+check s2 @2765x4 s4 @3071x4 s5 @1602x4 s6 @3346x4 taps reads rows
+keep s2 @2765 2/4 s4 @3071 4/4 s5 @1602 2/4 s6 @3346 1/4
+draft s2 @2767x4 s4 @3075x4 s5 @1604x4 s6 @3347x4
+check s2 @2767x4 s4 @3075x4 s5 @1604x4 s6 @3347x4 taps reads rows
+keep s2 @2767 3/4 s4 @3075 4/4 s5 @1604 1/4 s6 @3347 1/4
+draft s2 @2770x4 s4 @3079x4 s5 @1605x4 s6 @3348x4
+check s2 @2770x4 s4 @3079x4 s5 @1605x4 s6 @3348x4 taps reads rows
+keep s2 @2770 3/4 s4 @3079 4/4 s5 @1605 1/4 s6 @3348 1/4
+draft s2 @2773x4 s4 @3083x4 s5 @1606x4 s6 @3349x4
+check s2 @2773x4 s4 @3083x4 s5 @1606x4 s6 @3349x4 taps reads rows
+keep s2 @2773 1/4 s4 @3083 4/4 s5 @1606 1/4 s6 @3349 3/4
+draft s2 @2774x4 s4 @3087x4 s5 @1607x4 s6 @3352x4
+check s2 @2774x4 s4 @3087x4 s5 @1607x4 s6 @3352x4 taps reads rows
+keep s2 @2774 1/4 s4 @3087 4/4 s5 @1607 2/4 s6 @3352 1/4
+draft s2 @2775x4 s4 @3091x4 s5 @1609x4 s6 @3353x4
+check s2 @2775x4 s4 @3091x4 s5 @1609x4 s6 @3353x4 taps reads rows
+keep s2 @2775 1/4 s4 @3091 4/4 s5 @1609 2/4 s6 @3353 1/4
+draft s2 @2776x4 s4 @3095x4 s5 @1611x4 s6 @3354x4
+check s2 @2776x4 s4 @3095x4 s5 @1611x4 s6 @3354x4 taps reads rows
+keep s2 @2776 1/4 s4 @3095 4/4 s5 @1611 1/4 s6 @3354 1/4
+draft s2 @2777x4 s4 @3099x4 s5 @1612x4 s6 @3355x4
+check s2 @2777x4 s4 @3099x4 s5 @1612x4 s6 @3355x4 taps reads rows
+keep s2 @2777 2/4 s4 @3099 4/4 s5 @1612 2/4 s6 @3355 2/4
+draft s2 @2779x4 s5 @1614x4 s6 @3357x4
+check s2 @2779x4 s5 @1614x4 s6 @3357x4 taps reads rows no greedy
+keep s2 @2779 2/4 s5 @1614 1/4 s6 @3357 1/4
+draft s2 @2781x4 s6 @3358x4
+check s2 @2781x4 s6 @3358x4 taps reads rows no greedy
+keep s2 @2781 4/4 s6 @3358 1/4
+draft s2 @2785x4 s6 @3359x4
+check s2 @2785x4 s6 @3359x4 taps reads rows no greedy
+keep s2 @2785 2/4 s6 @3359 3/4
+draft s2 @2787x4 s6 @3362x4
+check s2 @2787x4 s6 @3362x4 taps reads rows no greedy
+keep s2 @2787 1/4 s6 @3362 1/4
+draft s2 @2788x4 s6 @3363x4
+check s2 @2788x4 s6 @3363x4 taps reads rows no greedy
+keep s2 @2788 2/4 s6 @3363 2/4
+draft s2 @2790x4 s6 @3365x4
+check s2 @2790x4 s6 @3365x4 taps reads rows no greedy
+keep s2 @2790 2/4 s6 @3365 2/4
+draft s2 @2792x4 s6 @3367x4
+check s2 @2792x4 s6 @3367x4 taps reads rows no greedy
+keep s2 @2792 1/4 s6 @3367 3/4
+draft s6 @3370x8
+cycle s6 @3370x8 draws from 31
+cycle s6 @3373x8 draws from 34
+cycle s6 @3374x8 draws from 35
+cycle s6 @3375x8 draws from 36
+cycle s6 @3376x8 draws from 37
+cycle s6 @3377x8 draws from 38
+cycle s6 @3379x8 draws from 40
+cycle s6 @3381x8 draws from 42
+cycle s6 @3387x8 draws from 48
+cycle s6 @3388x8 draws from 49
+cycle s6 @3390x8 draws from 51
+cycle s6 @3392x8 draws from 53
+cycle s6 @3393x8 draws from 54
+cycle s6 @3395x8 draws from 56
+cycle s6 @3396x8 draws from 57
+cycle s6 @3399x8 draws from 60
+cycle s6 @3400x8 draws from 61
+cycle s6 @3401x8 draws from 62
+cycle s6 @3402x8 draws from 63
+cycle s6 @3404x8 draws from 65
+cycle s6 @3405x8 draws from 66
+cycle s6 @3406x8 draws from 67
+trim
+> 21: 118 129 140 151 162 173 184 195 200 211 222 233 244 255 266 107 118 129 140 151 162 173 184 195 200 211 222 233 244 255 266 107 118 129 140 151 162 173 184 195 248046
+> 22: 523 134 945 556 567 1378 989 600 611 1422 233 244 1849 260 901 912 123 1734 945 1356 167 178 1789 600 211 1022 233 1044 249 260 1701 112 123 534 545 556 1367 1378 189 200 211 622 233 244 249 260 101 248046
+> 23: 128 139 150 161 172 183 194 205 216 227 238 249 260 101 112 123 128 139 150 161 172 183 194 205 216 227 238 249 260 101 112 123 128 139 150 161 172 183 194 205 216 227 238 249 260 101 112 123 128 139 150 161 172 183 248046
+> 24: 539 150 961 572 577 1388 999 610 621 1432 243 254 1865 106 917 928 139 1750 961 1372 177 188 1799 610 221 1032 243 1054 265 106 1717 128 139 550 561 572 1377 1388 199 210 221 632 243 254 265 106 117 128 539 150 561 172 577 1788 199 1410 621 232 243 654 1465 248046
+> 25: 144 155 166 177 188 199 210 221 226 237 248 259 100 111 122 133 144 155 166 177 188 199 210 221 226 237 248 259 100 111 122 133 144 155 166 177 188 199 210 221 226 237 248 259 100 111 122 133 144 155 166 177 188 199 210 221 226 237 248 259 100 111 122 133 144 155 166 177 248046
+> 26: 549 160 971 582 593 1404 1015 626 637 1448 259 100 1705 116 927 938 149 1760 971 1382 193 204 1815 626 237 1048 259 900 105 116 1727 138 149 560 571 582 1393 1404 215 226 237 648 259 100 105 116 127 138 549 160 571 182 593 1804 215 1426 637 248 259 500 1305 916 527 138 949 560 571 582 193 604 215 226 1437 248 659 248046
+> 27: 154 165 176 187 198 209 220 231 242 253 264 105 116 127 138 149 154 165 176 187 198 209 220 231 242 253 264 105 116 127 138 149 248046
+> 28: 565 176 987 598 603 1414 1025 636 647 1458 269 110 1721 132 943 954 165 1776 987 1398 203 214 1825 636 247 1058 269 910 121 132 1743 154 165 576 587 598 1403 1414 225 248046
+> 29: 170 181 192 203 214 225 236 247 252 263 104 115 126 137 148 159 170 181 192 203 214 225 236 247 252 263 104 115 126 137 148 159 170 181 192 203 214 225 236 247 252 263 104 115 126 137 248046
+> 30: 575 186 997 608 619 1430 1041 652 663 1304 115 126 1731 142 953 964 175 1786 997 1408 219 230 1841 652 263 904 115 926 131 142 1753 164 175 586 597 608 1419 1430 241 252 263 504 115 126 131 142 153 164 575 186 597 208 619 248046
+> 31: 180 191 202 213 224 235 246 257 268 109 120 131 142 153 164 175 180 191 202 213 224 235 246 257 268 109 120 131 142 153 164 175 180 191 202 213 224 235 246 257 268 109 120 131 142 153 164 175 180 191 202 213 224 235 246 257 268 109 120 131 248046
+> 32: 591 202 1013 624 629 1440 1051 662 503 1314 125 136 1747 158 969 980 191 1802 1013 1424 229 240 1851 662 103 914 125 936 147 158 1769 180 191 602 613 624 1429 1440 251 262 103 514 125 136 147 158 169 180 591 202 613 224 629 1840 251 1462 503 114 125 536 1347 958 569 180 991 602 613 248046
+## long
+reset s0
+read s0 @0 +4096 taps
+ring s0 @0 +4096
+reset s1
+read s0 @4096 +1904 last taps
+ring s0 @4096 +1904
+save s0 6000 ring
+draft s0 @6000x8
+cycle s0 @6000x8
+read s1 @0 +1024 taps
+ring s1 @0 +1024
+cycle s0 @6001x8
+read s1 @1024 +1024 taps
+ring s1 @1024 +1024
+cycle s0 @6003x8
+read s1 @2048 +1024 taps
+ring s1 @2048 +1024
+cycle s0 @6007x8
+read s1 @3072 +1024 taps
+ring s1 @3072 +1024
+cycle s0 @6015x8
+read s1 @4096 +1024 taps
+ring s1 @4096 +1024
+cycle s0 @6023x8
+read s1 @5120 +1024 taps
+ring s1 @5120 +1024
+cycle s0 @6031x8
+read s1 @6144 +856 last taps
+ring s1 @6144 +856
+save s1 7000 ring
+write s0 @6039 s1 @7000 pad pad
+rearm s1 7000 to 7001
+draft s1 @7001x8
+cycle s1 @7001x8
+cycle s1 @7003x8
+cycle s1 @7007x8
+cycle s1 @7015x8
+cycle s1 @7023x8
+cycle s1 @7031x8
+cycle s1 @7039x8
+trim
+> 1: 200 211 222 233 244 255 266 107 118 129 140 151 162 173 184 195 200 211 222 233 244 255 266 107 118 129 140 151 162 173 184 195 200 211 222 233 244 255 266 107 248046
+> 2: 167 178 189 200 211 222 233 244 249 260 101 112 123 134 145 156 167 178 189 200 211 222 233 244 249 260 101 112 123 134 145 156 167 178 189 200 211 222 233 244 249 260 101 112 123 134 145 248046
+## long rule
+reset s0
+read s0 @0 +4096 taps
+ring s0 @0 +4096
+reset s1
+read s0 @4096 +1904 last taps
+ring s0 @4096 +1904
+save s0 6000 ring
+draft s0 @6000x8
+cycle s0 @6000x8
+read s1 @0 +1024 taps
+ring s1 @0 +1024
+cycle s0 @6001x8
+read s1 @1024 +1024 taps
+ring s1 @1024 +1024
+cycle s0 @6003x8
+read s1 @2048 +1024 taps
+ring s1 @2048 +1024
+cycle s0 @6007x8
+read s1 @3072 +1024 taps
+ring s1 @3072 +1024
+cycle s0 @6015x8
+read s1 @4096 +1024 taps
+ring s1 @4096 +1024
+cycle s0 @6023x8
+read s1 @5120 +1024 taps
+ring s1 @5120 +1024
+cycle s0 @6031x8
+read s1 @6144 +856 last taps
+ring s1 @6144 +856
+save s1 7000 ring
+draft s0 @6039x4 s1 @7000x4
+check s0 @6039x4 s1 @7000x4 taps reads
+keep s0 @6039 4/4 s1 @7000 1/4
+draft s1 @7001x8
+cycle s1 @7001x8
+cycle s1 @7003x8
+cycle s1 @7007x8
+cycle s1 @7015x8
+cycle s1 @7023x8
+cycle s1 @7031x8
+cycle s1 @7039x8
+trim
+> 1: 200 211 222 233 244 255 266 107 118 129 140 151 162 173 184 195 200 211 222 233 244 255 266 107 118 129 140 151 162 173 184 195 200 211 222 233 244 255 266 107 248046
+> 2: 167 178 189 200 211 222 233 244 249 260 101 112 123 134 145 156 167 178 189 200 211 222 233 244 249 260 101 112 123 134 145 156 167 178 189 200 211 222 233 244 249 260 101 112 123 134 145 248046

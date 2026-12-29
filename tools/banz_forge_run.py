@@ -42,7 +42,7 @@ import banz_card_gap
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 AUTOTUNE_HEADER = REPO_ROOT / "engine" / "include" / "banz" / "autotune_cache.hpp"
-DEFAULT_AUTOTUNE_ROOT = Path("/mnt/fastmodels/banz-f1/autotune")
+DEFAULT_AUTOTUNE_ROOT = Path("/opt/banz-f1/autotune")
 FORBIDDEN_MODULE = 6
 COSINE_GATE = 0.9999
 COSINE_ROUNDING = 1e-6  # double-precision slack above 1.0; a larger value is not a cosine

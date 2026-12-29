@@ -2,11 +2,13 @@
 // the runner's own bytes for the same op and shapes. The runner snippets are copied verbatim into
 // runner_golden_calls.inc by tools/banz_binder_golden_extract.py (cases in kernel_binder_golden_cases.txt).
 // Also: the runners' p3 helper launches (sampler, vocab bitmask), box chooser sweeps, tensor helper parity.
+#include "banz/core/chain/tpc_tensor.hpp"
 #include "banz/kernel_binders.hpp"
 #include "banz/layer_graph.hpp"
 
 #include "banz_glm53_p3_helpers.hpp"
 #include "banz_qwen4_p3_helpers.hpp"
+#include "banz_qwen4_drafter.hpp"
 
 #include <algorithm>
 #include <array>

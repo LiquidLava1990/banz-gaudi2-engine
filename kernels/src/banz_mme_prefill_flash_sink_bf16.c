@@ -445,6 +445,12 @@ PF_INL void pf_merge_general_one(const __local__ PfTensors *ten, const __local__
   }
 }
 
+#ifdef PF_MERGE_ROWS4
+// The core four row D=256 merge (banz_mme_prefill_flash_sink_r4_bf16.c defines it; the live build does not).
+#define R4_SEXP2_NEG(x) pf_sexp2_gen((x), 1)
+#include "../common/banz_merge_rows4.h"
+#endif
+
 void main(tensor t0, tensor t1, tensor t2, tensor t3,
           tensor t4, tensor t5, tensor t6, tensor t7,
           int mode, int flags, float scale_log2e,
@@ -480,6 +486,14 @@ void main(tensor t0, tensor t1, tensor t2, tensor t3,
   int ql_cur = mc.ql_init;
   int qr_cur = mc.qrem_init;
   int r = mc.r_beg;
+#ifdef PF_MERGE_ROWS4
+  // D=256 without the sink and the FP8 order: the core four row merge (kernels/common/banz_merge_rows4.h).
+  if (!is_d512 && !use_sink && !mc.unswz) {
+    const R4Box box = {qpk, q_start, kv_h, eff_tq, rst_acc, fin_bf, mc.head_maj, mc.wr_ml};
+    r4_merge_rows(r, r_en, ql_cur, qr_cur, box, lid);
+    return;
+  }
+#endif
 
   #pragma clang loop unroll(disable)
   while (r < r_en) {

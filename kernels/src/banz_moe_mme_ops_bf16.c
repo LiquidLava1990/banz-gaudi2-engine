@@ -97,6 +97,14 @@
 
 #include "../common/tpc_math_safe.h"
 #include "../common/banz_dsv4_lanes.h"
+// BANZ_MOE_KPERM (banz_moe_mme_ops_kperm_bf16.c and the cm_mid *_kperm bodies, BANZ_DSV41_CM_SLUT_LU=1): every
+// FP8 row store converts without SW_LINEAR, which puts k = j in lane 2j and k = j + 128 in lane 2j + 1 of each
+// 256 tile, the K order the SLUT_LU unpack gives the weights. Same instructions; row scales do not change.
+#ifdef BANZ_MOE_KPERM
+#define MOE_F8_LANES 0
+#else
+#define MOE_F8_LANES SW_LINEAR
+#endif
 #ifdef BANZ_NATIVE_PANEL_GU
 #include "../common/tpc_fp8_zip.h"
 // Native FP8 partials are [column bank, K panel, route]. Keep the
@@ -229,7 +237,7 @@ static inline void moe_f8_emit_vlm_row(tensor dst_f8,
     const bfloat128 q0 = moe_f8_scale_rto_bf16(g_vlm_buf[vi], isc);
     const bfloat128 q1 = moe_f8_scale_rto_bf16(g_vlm_buf[vi + 1], isc);
     const minifloat256 mf = convert_bfloat256_to_minifloat256(
-        (bfloat256){q0, q1}, SW_LINEAR | SW_RHNE | SW_CLIP_FP);
+        (bfloat256){q0, q1}, MOE_F8_LANES | SW_RHNE | SW_CLIP_FP);
     v_u8_st_tnsr((int5){c << 8, m, 0, 0, 0}, dst_f8, (uchar256)mf, 0);
   }
 }
@@ -612,7 +620,7 @@ static inline void moe_quant_or_swiglu(tensor t0,
           }
         }
         const minifloat256 mf = convert_bfloat256_to_minifloat256(
-            (bfloat256){q0, q1}, SW_LINEAR | SW_RHNE | SW_CLIP_FP);
+            (bfloat256){q0, q1}, MOE_F8_LANES | SW_RHNE | SW_CLIP_FP);
         v_u8_st_tnsr((int5){col, m, 0, 0, 0}, t3, (uchar256)mf, 0);
       }
 #ifdef BANZ_MOE_REPAIR_MASK
@@ -1029,6 +1037,11 @@ static inline void moe_repair(tensor x, tensor w, tensor ws, tensor gu,
 }
 #endif
 
+#ifdef BANZ_MOE_MID_AHEAD
+// Fused mid row body with its loads issued ahead (built only into banz_dsv41_cm_mid_ahead_bf16.o).
+#include "../common/banz_moe_mid_ahead.h"
+#endif
+
 // Unified Modes 6 & 7: single-read 12 KiB VLM exact FP8_143 row-quantizer.
 //   is_fused_mid == 1 (Mode 6): Fused Up-Rescale + Clamped SwiGLU * route_w + UE8M0 Q32 + FP8_143 quant.
 //   is_fused_mid == 0 (Mode 7): Fused BF16 Gather + exact per-row FP8_143 quant.
@@ -1159,6 +1172,10 @@ static inline void moe_mode67_fused_f8(tensor t0,
     bfloat128 vmax_bf = zbf;
     if (is_fused_mid) {
       const float xs = s_f32_ld_g(gen_addr((int5){m, 0, 0, 0, 0}, t4));
+#ifdef BANZ_MOE_MID_AHEAD
+      vmax_bf = do_clamp ? moe_mid_row(t0, t1, m, e, xs, w, width, limit, neg_lim, 1)
+                         : moe_mid_row(t0, t1, m, e, xs, w, width, limit, neg_lim, 0);
+#else
       #pragma clang loop unroll(disable)
       for (int c = 0; c < chunks256; ++c) {
         const int col0 = c << 8;
@@ -1228,6 +1245,7 @@ static inline void moe_mode67_fused_f8(tensor t0,
         g_vlm_buf[vi] = q;
         vmax_bf = v_bf16_max_b(vmax_bf, v_bf16_abs_b(q));
       }
+#endif
     } else {
       #pragma clang loop unroll(disable)
       for (int c = 0; c < chunks256; ++c) {
@@ -1269,6 +1287,13 @@ void main(tensor t0,
   const int5 beg = get_index_space_offset();
   const int5 end = beg + get_index_space_size();
 
+#ifdef BANZ_MOE_MID_AHEAD
+  // This ELF serves the fused mid (mode 6) only; every other mode returns without a write.
+  if (mode == 6) {
+    moe_mode67_fused_f8(t0, t1, t2, t3, t4, t5, 1, dim0, dim1, dim2, flags, fparam, beg, end);
+  }
+  return;
+#endif
 #ifdef BANZ_MOE_REPAIR_MASK
   if (mode == 5) {
     moe_repair(t0,t1,t2,t3,t4,t5,t6,dim0,dim1,dim2,flags,beg,end);

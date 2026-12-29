@@ -49,11 +49,11 @@ class DeviceTimelineTest(unittest.TestCase):
         self.a = (0, 1, 0)
         self.b = (0, 2, 1)
         self.unused = (0, 3, 1)
-        self.old = {self.a: ("TPC_1", 3, 2**32-104, 2**32-96),
-                    self.b: ("MME", 0, 2**32-92, 2**32-84),
-                    self.unused: ("TPC_1", 1, 12, 24)}
-        self.new = {self.a: ("TPC_1", 3, 2**32-4, 4),
-                    self.b: ("MME", 0, 8, 16), self.unused: self.old[self.unused]}
+        self.old = {self.a: ("TPC_1", 3, 2**32-104, 2**32-96, 8),
+                    self.b: ("MME", 0, 2**32-92, 2**32-84, 1),
+                    self.unused: ("TPC_1", 1, 12, 24, 2)}
+        self.new = {self.a: ("TPC_1", 3, 2**32-4, 4, 8),
+                    self.b: ("MME", 0, 8, 16, 1), self.unused: self.old[self.unused]}
 
     def run_pair(self):
         with patch.object(timeline, "snapshot", side_effect=[(1, self.old), (2001, self.new)]):
@@ -82,13 +82,37 @@ class DeviceTimelineTest(unittest.TestCase):
         self.assertEqual((scale, gap), (20, 2000))
         self.assertEqual([r[4:7] for r in rows], [["gate", 0, 8], ["MME", 12, 8]])
 
+    def test_snapshot_reads_the_queue_mask(self):
+        text = "7,0,1,2,MME_6x5120x24,0,100,300,0x3\n7,0,1,3,TPC_1,4,300,400\n"
+        with patch.object(Path, "open", return_value=io.StringIO(text)):
+            host, ops = timeline.snapshot(Path("device_b1_m0_s5.ticks"))
+        self.assertEqual(host, 7)
+        self.assertEqual(ops[0, 1, 2], ("MME_6x5120x24", 0, 100, 300, 3))
+        self.assertEqual(ops[0, 1, 3], ("TPC_1", 4, 300, 400, 16))  # a row without the mask: the lane's bit
+        with patch.object(Path, "open", return_value=io.StringIO("7,0,1,2,MME,0,1,2,0x3,9\n")):
+            with self.assertRaisesRegex(ValueError, "fields"):
+                timeline.snapshot(Path("device_b1_m0_s5.ticks"))
+
+    def test_pair_carries_the_mask_and_the_page_draws_every_queue(self):
+        self.old[self.b] = ("MME", 0, 2**32-92, 2**32-84, 3)
+        self.new[self.b] = ("MME", 0, 8, 16, 3)
+        rows, _, _ = self.run_pair()
+        self.assertEqual({r[4]: r[9] for r in rows}, {"gate": 8, "MME": 3})
+        self.assertIn("lanesOf", timeline.PAGE)
+        self.assertIn("raw_end,mask,", timeline.PAGE)
+
+    def test_changed_mask(self):
+        self.new[self.b] = ("MME", 0, 8, 16, 3)
+        with self.assertRaisesRegex(ValueError, "invalid sample"):
+            self.run_pair()
+
     def test_bad_order(self):
-        self.new[self.b] = ("MME", 0, 24, 16)
+        self.new[self.b] = ("MME", 0, 24, 16, 1)
         with self.assertRaises(ValueError):
             self.run_pair()
 
     def test_unmatched_name(self):
-        self.new[self.b] = ("TPC_1", 0, 8, 16)
+        self.new[self.b] = ("TPC_1", 0, 8, 16, 1)
         with self.assertRaises(ValueError):
             self.run_pair()
 

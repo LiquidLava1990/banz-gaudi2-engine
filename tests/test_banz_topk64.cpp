@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 // Banz F1 Engine: CPU Unit Tests & Speed Benchmark for Item #9 (24-TPC Top-64 BF16 Sampler).
 
-#include "banz_topk_sampler.hpp"
-#include "banz/spec_verify.hpp"
+#include "banz/core/sampling/topk64.hpp"
+#include "banz/core/drafts/spec_verify.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -491,7 +491,7 @@ void test_host_merge_speed_benchmark() {
 
 // The distribution behind the plain sampler (`merge_and_distribution_topk64`, two TP sources over 128 tokens) is the
 // one the sampler draws from, and first tokens written through pair walk guesses and the lossless verify
-// (banz/spec_verify.hpp, the GLM p/q hook's path) follow it. Chi-square at p = 0.001 over 200,000 draws.
+// (banz/core/drafts/spec_verify.hpp, the GLM p/q hook's path) follow it. Chi-square at p = 0.001 over 200,000 draws.
 double chi2_crit_001(double dof) {
     const double z = 3.090, h = 2.0 / (9.0 * dof);
     return dof * std::pow(1.0 - h + z * std::sqrt(h), 3.0);

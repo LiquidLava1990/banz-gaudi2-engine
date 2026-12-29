@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
-// Banz F1 Engine: 24-TPC Fused DeepSeek-V4.1 Router TopK + EP4 SRAM MoE Pack + Device QMAN Patcher
-// (`kernels/src/banz_dsv4_ep4_router_pack_qman.c`).
+// Banz F1 Engine: 24-TPC Fused Router TopK + EP4 SRAM MoE Pack + Device QMAN Patcher
+// (this file).
 //
 // Eliminates the serial boundary between `banz_dsv4_router_f32` and `banz_dsv4_ep4_sram_pack_qman`
 // on every FFN layer (40x/step) for `b <= 6` EP4 Ping-Pong DirectDecode:
@@ -29,7 +29,8 @@
 //   12  t_exp_meta   I32    [64, 2]                row 0: l_off + local_e (or -1), row 1: k (or -1)
 //   13  t_code_u32   I32    [QMAN_U32]             HBM MME/TPC QMAN code buffer (256B-aligned)
 //   14  t_cfg_u32    I32    [256]                  static stage offsets, base VAs, strides & EP cfg
-//   15  t_overflow   I32    [64]                   sticky overflow flag (written 1 only on overflow)
+//   15  t_overflow   I32    [64]                   sticky overflow flag (written 1 only on overflow); the second build
+//                                                  (BANZ_PACK_STAGE_COUNTS=1) also writes stage count rows after it
 //
 // Scalar SRFs (7):
 //   0  l_off          int    layer local-expert offset added to exp_meta[k, 0] (0 for per-layer)
@@ -51,6 +52,9 @@
 
 #include "tpc_math_safe.h"
 #include "banz_dsv4_lanes.h"
+#if BANZ_PACK_STAGE_COUNTS
+#include "banz_stage_counts_tpc.h"
+#endif
 
 #define ERP_N_TPCS       24
 #define ERP_MAX_LOCAL    128
@@ -237,6 +241,11 @@ void main(tensor t_ffn_x_fp8, tensor t_logits, tensor t_bias, tensor t_bias_vl,
   int n_w2 = erp_ld_i32_1d(t_cfg_u32, 131);
   if (n_w2 < 0) n_w2 = 0;
   if (n_w2 > ERP_MAX_W2) n_w2 = ERP_MAX_W2;
+
+  // Early fetch stages (cfg_u32[197]): written active at every launch, see section 6.
+  int n_early = erp_ld_i32_1d(t_cfg_u32, 197);
+  if (n_early < 0) n_early = 0;
+  if (n_early > n_w13) n_early = n_w13;
 
   const int n_local_raw = erp_ld_i32_1d(t_cfg_u32, 133);
   int n_local = (n_local_raw > 0) ? n_local_raw : 96;
@@ -499,7 +508,7 @@ void main(tensor t_ffn_x_fp8, tensor t_logits, tensor t_bias, tensor t_bias_vl,
     #pragma clang loop unroll(disable)
     for (int b = tid; b < n_w13; b += ERP_N_TPCS) {
       int64 vout = v_nop;
-      if (b < n_act) {
+      if (b < n_act || b < n_early) {  // stages below n_early: always active
         const int buf = b & 1;
         const unsigned int rb_lo = buf ? s13_b1_lo : s13_b0_lo;
         const unsigned int rb_hi = buf ? s13_b1_hi : s13_b0_hi;
@@ -595,7 +604,7 @@ void main(tensor t_ffn_x_fp8, tensor t_logits, tensor t_bias, tensor t_bias_vl,
       for (int b = tid; b < n_w13; b += ERP_N_TPCS) {
         const int off = erp_ld_i32_1d(t_cfg_u32, 140 + b);
         if (off >= 0) {
-          v_i32_st_tnsr((int5){off, 0, 0, 0, 0}, t_code_u32, (b < n_act) ? v_tpc_exec : v_nop, 0);
+          v_i32_st_tnsr((int5){off, 0, 0, 0, 0}, t_code_u32, (b < n_act || b < n_early) ? v_tpc_exec : v_nop, 0);
         }
       }
 
@@ -622,5 +631,10 @@ void main(tensor t_ffn_x_fp8, tensor t_logits, tensor t_bias, tensor t_bias_vl,
         }
       }
     }
+
+#if BANZ_PACK_STAGE_COUNTS
+    // 9. Stage counts (second build only): one count word per list section (banz_stage_counts_tpc.h).
+    banz_stage_counts_write(t_cfg_u32, t_overflow, tid, ERP_N_TPCS, n_act);
+#endif
   }
 }

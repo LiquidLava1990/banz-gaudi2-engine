@@ -68,7 +68,9 @@ static inline bfloat128 hcn_ld_bf16(int5 at, tensor t) {
 // VLM row & weight caches: 64 * 256 B each = 32 KiB total (<= 64 KiB VLM, covers all D <= 8192).
 // Fused Sinkhorn prologue (flags bit 4) aliases its 4 KiB 4x4 matrix workspace onto g_hcn_y_u
 // before the norm row loop starts (zero extra VLM bytes).
+#ifndef HCN_VLM_MAX_CHUNKS
 #define HCN_VLM_MAX_CHUNKS 64
+#endif
 typedef union {
   bfloat128 y[HCN_VLM_MAX_CHUNKS];
   struct {

@@ -2,7 +2,7 @@
 // CPU unit test for DeepSeek V4.1 TP4-sharded (`n_local=384, inter=576, hidden=5120`)
 // CompactMoE Dual-MME, Quad-SRAM fused/pair unpack, scale-table, and Hot-Expert FP8 cache invariants.
 
-#include "banz_dsv41_compact_moe.hpp"
+#include "banz_dsv41_experts.hpp"
 #include "banz_dsv41_fp8_mme.hpp"
 #include "banz/native_mme_desc.hpp"
 

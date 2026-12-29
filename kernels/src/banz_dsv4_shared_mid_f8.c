@@ -49,6 +49,9 @@
 #include "../common/tpc_math_safe.h"
 #include "../common/banz_dsv4_lanes.h"
 
+#ifndef SMF_RZ
+#define SMF_RZ SW_RZ  // the simulator's numerics lack it: its checks build both sides with another
+#endif
 #define SMF_FP8_MAX     240.0f
 #define SMF_INV_FP8_MAX (1.0f / 240.0f)
 #define SMF_AMAX_FLOOR  1.0e-30f
@@ -138,7 +141,7 @@ static inline bfloat128 smf_scale_clamp_rto_bf16(const bfloat128 x, const float6
   const uint64 u1  = (uint64)c1;
   const uint64 r0  = v_u32_sel_eq_u32_b(u0 & 0xFFFFu, 0u, u0, u0 | 0x00010000u);
   const uint64 r1  = v_u32_sel_eq_u32_b(u1 & 0xFFFFu, 0u, u1, u1 | 0x00010000u);
-  return convert_float128_to_bfloat128((float128){(float64)r0, (float64)r1}, SW_RZ);
+  return convert_float128_to_bfloat128((float128){(float64)r0, (float64)r1}, SMF_RZ);
 }
 
 // Quantize & store full 256 elements (two `bfloat128` chunks) as native `fp8_143` (NEVER SW_L0CS).
@@ -343,6 +346,68 @@ static inline void smf_process_row(tensor t_gate_up,
   }
 }
 
+// SMF_PAIR (build flag, banz_shared_act_pair_f8): the live form (clip on, Q32 on, I a multiple of 256 that fits the VLM
+// cache) with two full chunks a trip. The two are independent, so the scheduler fills the latency slots one chunk leaves
+// empty. Each chunk runs smf_eval_chunk's own operations in its own order, vmax takes the chunks in column order and the
+// row scale and the FP8 stores are smf_process_row's, so every output byte is the one chunk loop's. Under SMF_PAIR_MIN
+// rows a core the fetch of the second loop's code costs more than it wins, so writing steps stay in the one chunk loop.
+#ifndef SMF_PAIR
+#define SMF_PAIR 0
+#endif
+#ifndef SMF_PAIR_MIN
+#define SMF_PAIR_MIN 12
+#endif
+#ifndef SMF_PAIR_CTL
+#define SMF_PAIR_CTL 0
+#endif
+#if SMF_PAIR
+static inline void smf_process_row_pairs(tensor t_gate_up,
+                                         tensor t_in_row_scale,
+                                         tensor t_col_scale,
+                                         tensor t_out_f8,
+                                         tensor t_out_row_scale,
+                                         const int inter,
+                                         const int row,
+                                         const float limit,
+                                         const float neg_limit) {
+  const float rs_up = s_f32_ld_g(gen_addr((int5){row, 0, 0, 0, 0}, t_in_row_scale));
+  bfloat128 vmax    = (bfloat128)(bf16)0.0f;
+#ifdef __clang__
+  #pragma clang loop unroll(disable)
+#endif
+  for (int col = 0; col < inter; col += 256) {
+    const bfloat128 q0 = smf_eval_chunk(t_gate_up, t_col_scale, col, row, inter, 128, rs_up, limit, neg_limit, 1, 0);
+    bfloat128 q1 = smf_eval_chunk(t_gate_up, t_col_scale, col + 128, row, inter, 128, rs_up, limit, neg_limit, 1, 0);
+#if SMF_PAIR_CTL
+    q1 = (bfloat128)((ushort128)q1 ^ (unsigned short)0x40u);  // planted fault: a mantissa bit of every second chunk
+#endif
+    g_act_row[col >> 7]       = q0;
+    g_act_row[(col >> 7) + 1] = q1;
+    vmax                      = v_bf16_max_b(vmax, v_bf16_abs_b(q0));
+    vmax                      = v_bf16_max_b(vmax, v_bf16_abs_b(q1));
+  }
+  const float64 isc = smf_finalize_row_scale(t_out_row_scale, row, vmax);
+#ifdef __clang__
+  #pragma clang loop unroll(disable)
+#endif
+  for (int col = 0; col < inter; col += 256) {
+    smf_store_f8_256(t_out_f8, col, row, g_act_row[col >> 7], g_act_row[(col >> 7) + 1], isc);
+  }
+}
+
+static inline void smf_rows_in_pairs(tensor t_gate_up, tensor t_in_row_scale, tensor t_col_scale, tensor t_out_f8,
+                                     tensor t_out_row_scale, int inter, int r_begin, int r_end, float limit) {
+  const float neg_limit = -limit;
+#ifdef __clang__
+  #pragma clang loop unroll(disable)
+#endif
+  for (int row = r_begin; row < r_end; ++row) {
+    smf_process_row_pairs(t_gate_up, t_in_row_scale, t_col_scale, t_out_f8, t_out_row_scale, inter, row, limit,
+                          neg_limit);
+  }
+}
+#endif
+
 void main(tensor t_gate_up,
           tensor t_in_row_scale,
           tensor t_col_scale,
@@ -376,6 +441,13 @@ void main(tensor t_gate_up,
   const int has_lim     = (limit > 0.0f) ? 1 : 0;
   const float neg_limit = -limit;
   const int skip_q32    = (flags & 1) ? 1 : 0;
+
+#if SMF_PAIR
+  if (r_end - r_begin >= SMF_PAIR_MIN && has_lim && !skip_q32 && I <= SMF_VLM_MAX_I && (I & 255) == 0) {
+    smf_rows_in_pairs(t_gate_up, t_in_row_scale, t_col_scale, t_out_f8, t_out_row_scale, I, r_begin, r_end, limit);
+    return;
+  }
+#endif
 
 #ifdef __clang__
   #pragma clang loop unroll(disable)

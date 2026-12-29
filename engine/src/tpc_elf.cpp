@@ -1,4 +1,6 @@
 #include "banz/tpc_elf.hpp"
+#include "banz/tpc_variants.hpp"
+
 #include <cstdio>
 #include <cstring>
 #include <fstream>
@@ -189,8 +191,17 @@ std::optional<TpcKernelImage> extract_text(const std::vector<uint8_t>& raw,
 std::optional<TpcKernelImage> load_tpc_elf_text(const std::string& obj_path,
                                                 const std::string& kernel_name,
                                                 bool reject_rodata) {
-    std::ifstream ifs(obj_path, std::ios::binary | std::ios::ate);
-    if (!ifs) return std::nullopt;
+    const TpcVariantTable& variants = tpc_variants();  // BANZ_TPC_VARIANTS: a refused switch refuses every load
+    if (!variants.error.empty()) return std::nullopt;
+    const std::string path = tpc_variant_path(obj_path, variants);
+    std::ifstream ifs(path, std::ios::binary | std::ios::ate);
+    if (!ifs) {
+        if (path != obj_path) {
+            std::fprintf(stderr, "[ERROR] %s: %s reads %s, which does not open\n", kTpcVariantsEnv, obj_path.c_str(),
+                         path.c_str());
+        }
+        return std::nullopt;
+    }
     const auto fsize = ifs.tellg();
     if (fsize < 16) return std::nullopt;
     ifs.seekg(0, std::ios::beg);
@@ -200,13 +211,24 @@ std::optional<TpcKernelImage> load_tpc_elf_text(const std::string& obj_path,
     if (raw[0] != 0x7Fu || raw[1] != 'E' || raw[2] != 'L' || raw[3] != 'F') {
         return std::nullopt;
     }
-    if (raw[4] == 1u) {
-        return extract_text<Elf32Ehdr, Elf32Shdr>(raw, obj_path, kernel_name, reject_rodata);
+    std::optional<TpcKernelImage> img;
+    if (raw[4] == 1u) img = extract_text<Elf32Ehdr, Elf32Shdr>(raw, path, kernel_name, reject_rodata);
+    if (raw[4] == 2u) img = extract_text<Elf64Ehdr, Elf64Shdr>(raw, path, kernel_name, reject_rodata);
+    if (!img.has_value()) return std::nullopt;
+    const std::string too_big = tpc_text_size_refusal(path, img->raw_size);
+    if (!too_big.empty()) {
+        std::fprintf(stderr, "[ERROR] %s\n", too_big.c_str());
+        return std::nullopt;
     }
-    if (raw[4] == 2u) {
-        return extract_text<Elf64Ehdr, Elf64Shdr>(raw, obj_path, kernel_name, reject_rodata);
-    }
-    return std::nullopt;
+    const std::string read_note = tpc_variant_read_note(obj_path, path, img->raw_size);
+    if (!read_note.empty()) std::fprintf(stderr, "[INFO] %s\n", read_note.c_str());
+    return img;
+}
+
+std::string tpc_text_size_refusal(const std::string& kernel_name, uint32_t raw_size) {
+    if (raw_size < kTpcMaxTextBytes) return {};
+    return "TPC kernel " + kernel_name + " has " + std::to_string(raw_size) + " B of .text; a load takes under " +
+           std::to_string(kTpcMaxTextBytes) + " B (ge::kTpcMaxTextBytes): split it into smaller kernels";
 }
 
 } // namespace ge

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include "banz/hybrid_allreduce.hpp"
-#include "banz_dsv41_meta_batch.hpp"
+#include "banz/core/session/step_slab.hpp"
 
 #include <array>
 #include <cassert>
@@ -30,7 +30,7 @@ std::span<const uint8_t> bytes(std::span<const int32_t> values) {
 }
 
 void test_meta_slab() {
-    using namespace banz::dsv41::meta;
+    using namespace banz::core::session;
     const std::array layouts{LayerBytes{3, 16u, 20u}, LayerBytes{9, 16u, 28u}};
     MetaSlab slab(layouts);
     assert(reinterpret_cast<uintptr_t>(slab.data()) % kMetaAlignment == 0u);

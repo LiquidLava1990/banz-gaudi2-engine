@@ -1,0 +1,55 @@
+{
+  "schema": "banz.curve_rules/1",
+  "repeats": 3,
+  "warmup_rounds": 1,
+  "layouts": {
+    "TP1": {"cards": 1, "max_chats": 8, "plan_counts": [1, 2, 3, 4, 5, 6, 8]},
+    "TP2": {"cards": 2, "max_chats": 12, "plan_counts": [1, 2, 3, 4, 5, 6, 8, 10, 12]},
+    "TP4": {"cards": 4, "max_chats": 16, "plan_counts": [1, 2, 3, 4, 5, 6, 8, 12, 16]},
+    "TP8": {"cards": 8, "max_chats": 32, "plan_counts": [1, 2, 3, 4, 5, 6, 8, 12, 16, 20, 24, 32]},
+    "EP4": {"cards": 4, "max_chats": 16, "plan_counts": [1, 2, 3, 4, 5, 6, 8, 12, 16]},
+    "EP8": {"cards": 8, "max_chats": 32, "plan_counts": [1, 2, 3, 4, 5, 6, 8, 12, 16, 20, 24, 32]}
+  },
+  "mixes": {
+    "short_greedy": {"max_tokens": 256, "sampling": {"temperature": 0.0}},
+    "short_sampled": {"max_tokens": 256, "sampling": {"temperature": 0.6, "top_p": 0.95, "top_k": 40}},
+    "long40k": {"max_tokens": 16384, "sampling": {"temperature": 0.0}, "prompt_tokens": 40000, "hang_s": 600, "hold_s": 10}
+  },
+  "speed": {"min_active_window_s": 2.0},
+  "holes": {
+    "R1": {"agg_drop_max": 0.03},
+    "R2": {"ratio_max": 1.15},
+    "R3": {"padded_share_max": 0.20},
+    "R4": {"counter_max": 0},
+    "R5": {"p99_over_median_max": 4.0},
+    "R6": {"inversion_ratio_max": 1.05},
+    "R7": {"kink_ratio_max": 1.10}
+  },
+  "gap": {"ramp_ratio_min": 1.10, "first_count": 3},
+  "steps": {"min_group_steps": 10, "min_fill": 0.8, "max_bucket": 256},
+  "hang": {"stall_s": 10, "hang_s": 30, "first_token_timeout_s": 600, "probe_every_s": 10, "poll_s": 0.2},
+  "kv": {
+    "chats": 8, "context_tokens": 262144, "needle_at": [200000, 250000], "max_tokens": 1024, "hold_numbers": 300, "reserve_tokens": 256,
+    "min_fill": 0.99, "hang_s": 3600, "first_token_timeout_s": 7200, "read_timeout_s": 7200
+  },
+  "soak": {"cancel_share": 0.1, "default_counts": [2, 3, 4, 8, 16], "bad_log_patterns": ["CG timeout", "timed out"]},
+  "metrics": {
+    "fallback_name": "(fallback|off_path)",
+    "accepted_name": "(mtp|spec|draft)[a-z_]*accepted[a-z_]*",
+    "drafted_name": "(mtp|spec|draft)[a-z_]*drafted[a-z_]*"
+  },
+  "log_formats": {
+    "dsv41": {
+      "rows_per_chat": 6,
+      "step": "\\[PROF_SL\\] b=(?P<bucket>\\d+) rows=(?P<rows>\\d+) .*?tot=(?P<ms>[\\d.]+) ms",
+      "drafts": "\\[STATS\\] mtp accepted=(?P<accepted>\\d+) drafted=(?P<drafted>\\d+)",
+      "fallbacks": ["\\bfallback_count=(?P<n>\\d+)"]
+    },
+    "qwen4": {
+      "rows_per_chat": null,
+      "step": "\\[PROF_QWEN_DD\\] path=\\w+ B=(?P<chats>\\d+) T=(?P<rows>\\d+) .*?wall_us=(?P<us>[\\d.]+)",
+      "drafts": null,
+      "fallbacks": ["\\[ROW-SAMPLER\\].*? fallbacks=(?P<n>\\d+)", "\\braw_fb=(?P<n>\\d+)"]
+    }
+  }
+}

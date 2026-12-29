@@ -34,6 +34,8 @@ setup() {
     printf '{"world_size": 2}\n' > "$T/pack2/manifest.json"
     : > "$T/pack2/rank0.bnzw"
     : > "$T/pack2/rank1.bnzw"
+    # The vision sidecar every pack needs under the default BANZ_DSV41_VISION=1 (common.conf).
+    for p in pack2 pack4 pack8; do mkdir -p "$T/$p/vision"; : > "$T/$p/vision/weights.bf16"; done
     engram_setup
 }
 
@@ -44,6 +46,8 @@ engram_setup() {
     printf 'BZEG0001 stand in' > "$T/engram/engram_hash_tables.bin"
     cp "$T/engram/engram_hash_tables.bin" "$T/engram_no_table/"
     printf 'MemTotal:       523000000 kB\nMemAvailable:   419430400 kB\n' > "$T/meminfo"
+    printf 'MemAvailable:   419430400 kB\nMlocked:        2048 kB\n' > "$T/meminfo_locked"
+    printf 'MemAvailable:   419430400 kB\nMlocked:        512 kB\n' > "$T/meminfo_half"
     printf '{}\n' > "$T/shm_staged/engram_stage.json"
     printf '#!/bin/sh\necho "RUNNER $*"\n' > "$T/bin/echo_runner"
     chmod +x "$T/bin/echo_runner"
@@ -76,7 +80,7 @@ deploy_cases() {
     expect "tp4 port" "0.0.0.0:18275" "$out"
     expect "tp4 maps module 0 to accel4" "--device /dev/accel/accel4 --device /dev/accel/accel_controlD4" "$out"
     [[ "$out" != *"accel1 "* ]] && expect "tp4 skips module 6 (accel1)" "" "" || expect "tp4 skips module 6 (accel1)" "no accel1" "$out"
-    expect "tp4 context 500K by default" "--max-context-tokens 500000" "$out"
+    expect "tp4 context 163,840 by default (common.conf MAX_CONTEXT)" "--max-context-tokens 163840" "$out"
     expect "tp4 long slot off by default" "BANZ_DSV41_LONG_SLOT=0" "$out"
     expect "tp4 long slot opt in reaches 1,048,576" "--max-context-tokens 1048576" "$(run_deploy BANZ_DSV41_LONG_SLOT=1)"
     expect "tp4 no runner" "does not exist yet" "$(run_deploy RUNNER_BIN="$T/bin/none")"
@@ -120,7 +124,7 @@ engram_deploy_cases() {
     out="$(run_deploy)"
     expect "engram lock mode by default" "BANZ_DSV41_ENGRAM_MODE=lock" "$out"
     expect "engram memlock unlimited" "--ulimit memlock=-1:-1" "$out"
-    expect "engram floor passed on" "ENGRAM_FLOOR_GIB=150" "$out"
+    expect "engram floor passed on" "ENGRAM_FLOOR_GIB=50" "$out"
     expect_absent "engram lock mode mounts no RAM copy" "/shm:" "$out"
     out="$(run_deploy BANZ_DSV41_ENGRAM_MODE=shm)"
     expect "engram shm mode" "BANZ_DSV41_ENGRAM_MODE=shm" "$out"
@@ -129,6 +133,12 @@ engram_deploy_cases() {
         "$(run_deploy ENGRAM_DIR="$T/engram_no_table")"
     expect "engram floor refuses" "under the floor of 400 GiB" "$(run_deploy ENGRAM_FLOOR_GIB=400)"
     expect "engram floor met at 399 GiB" "READY: layout tp4" "$(run_deploy ENGRAM_FLOOR_GIB=399)"
+    expect "engram lock mode counts nothing another runner locked" "READY: layout tp4" \
+        "$(run_deploy MEMINFO="$T/meminfo_locked" ENGRAM_FLOOR_GIB=400)"
+    expect "engram lock mode counts the part nobody locked" "under the floor of 400 GiB" \
+        "$(run_deploy MEMINFO="$T/meminfo_half" ENGRAM_FLOOR_GIB=400)"
+    expect "engram shm copy counts the whole table" "under the floor of 400 GiB" \
+        "$(run_deploy BANZ_DSV41_ENGRAM_MODE=shm MEMINFO="$T/meminfo_locked" ENGRAM_FLOOR_GIB=400)"
     expect "engram staged copy skips the shell floor" "READY: layout tp4" \
         "$(run_deploy BANZ_DSV41_ENGRAM_MODE=shm ENGRAM_SHM_DIR="$T/shm_staged" ENGRAM_FLOOR_GIB=400)"
     out="$(run_deploy BANZ_DSV41_ENGRAM_MODE=off ENGRAM_DIR="$T/none")"
@@ -176,7 +186,7 @@ hardening_cases() {
         "$(run_deploy SYS_ACCEL="$T/sys_partial")"
 
     out="$(unset BANZ_DSV41_ROCE_FP32; run_deploy)"
-    expect_absent "uverbs omitted when BANZ_DSV41_ROCE_FP32 unset" "/dev/infiniband/uverbs" "$out"
+    expect "uverbs mapped when BANZ_DSV41_ROCE_FP32 unset (tp4.conf default 1)" "/dev/infiniband/uverbs" "$out"
     out="$(run_deploy BANZ_DSV41_ROCE_FP32=0)"
     expect_absent "uverbs omitted when BANZ_DSV41_ROCE_FP32=0" "/dev/infiniband/uverbs" "$out"
 
@@ -248,8 +258,8 @@ hardening_cases() {
     expect_absent "omits unset tuning env" "BANZ_ASYNC_CHAIN=" "$out"
     expect_absent "omits unset BANZ_CHAIN_CACHE_CAP" "BANZ_CHAIN_CACHE_CAP=" "$out"
     expect_absent "omits unset BANZ_DSV41_PREFILL_DENSE_MOE" "BANZ_DSV41_PREFILL_DENSE_MOE=" "$out"
-    expect_absent "omits unset BANZ_DSV41_ROCE_FP32" "BANZ_DSV41_ROCE_FP32=" "$out"
-    expect_absent "omits unset BANZ_DSV41_USE_BEST_CFG" "BANZ_DSV41_USE_BEST_CFG=" "$out"
+    expect "unset BANZ_DSV41_ROCE_FP32 takes the tp4.conf default" "BANZ_DSV41_ROCE_FP32=1" "$out"
+    expect "unset BANZ_DSV41_USE_BEST_CFG takes the deploy default" "BANZ_DSV41_USE_BEST_CFG=1" "$out"
     expect_absent "omits unset BANZ_CHAIN_DELTA_COMPACTION" "BANZ_CHAIN_DELTA_COMPACTION=" "$out"
     expect_absent "omits unset BANZ_DSV41_SPLIT_MOE_ROWS" "BANZ_DSV41_SPLIT_MOE_ROWS=" "$out"
 }

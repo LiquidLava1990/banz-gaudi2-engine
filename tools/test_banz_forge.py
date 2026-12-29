@@ -243,3 +243,99 @@ def test_cli_pack_fp4_and_inspect_quant_fp4(tmp_path: Path) -> None:
     assert (out_dir / "fp4_manifest.json").is_file()
     assert (out_dir / manifest["tensors"][0]["packed_w_file"]).is_file()
     assert (out_dir / manifest["tensors"][0]["scales_file"]).is_file()
+
+
+def _dense_window_cfg(**over: object) -> dict:
+    cfg = {"architectures": ["TinyForCausalLM"], "model_type": "tiny", "hidden_size": 256, "num_hidden_layers": 4,
+           "num_attention_heads": 4, "num_key_value_heads": 2, "head_dim": 64, "vocab_size": 1024,
+           "intermediate_size": 512, "max_position_embeddings": 4096, "rms_norm_eps": 1e-6, "rope_theta": 500000.0,
+           "layer_types": ["sliding_attention"] * 3 + ["full_attention"], "sliding_window": 128}
+    cfg.update(over)
+    return cfg
+
+
+def test_no_rope_layers_give_a_rope_theta_a_layer() -> None:
+    spec, _ = bf.build_model_spec("tiny", _dense_window_cfg(no_rope_layers=[1, 1, 1, 0]), {})
+    attn = spec["dimensions"]["attention"]
+    assert attn["layer_rope_theta"] == [500000.0, 500000.0, 500000.0, 0.0]
+    assert attn["rope"]["theta"] == 500000.0
+    assert bf.validate_spec_against_schema(spec) == []
+
+
+def test_rope_theta_a_layer_only_when_the_config_has_one() -> None:
+    spec, _ = bf.build_model_spec("tiny", _dense_window_cfg(), {})
+    assert "layer_rope_theta" not in spec["dimensions"]["attention"]
+
+
+def test_no_rope_layers_of_the_wrong_length_are_refused() -> None:
+    with pytest.raises(ValueError, match="no_rope_layers"):
+        bf.build_model_spec("tiny", _dense_window_cfg(no_rope_layers=[1, 0]), {})
+
+
+def test_layer_rope_theta_list_in_the_config_is_copied() -> None:
+    cfg = {"text_config": _dense_window_cfg(layer_rope_theta=[500000.0, 500000.0, 500000.0, 0])}
+    spec, _ = bf.build_model_spec("tiny", cfg, {})
+    assert spec["dimensions"]["attention"]["layer_rope_theta"] == [500000.0, 500000.0, 500000.0, 0.0]
+
+
+def test_layer_rope_theta_below_zero_is_refused() -> None:
+    with pytest.raises(ValueError, match="layer_rope_theta"):
+        bf.build_model_spec("tiny", _dense_window_cfg(layer_rope_theta=[1.0, -1.0, 1.0, 0]), {})
+
+
+# A dense windowed model with a capped, scaled head, norms before and after each block, a gate a query channel and
+# weightless q and k norms (form facts of the checkpoint, core/MUSEFACTS_RESULT.md sections 1 to 5).
+_FORM_WEIGHTS = {"weight_map": {k: "s1.safetensors" for k in (
+    "lm_head.weight", "model.language_model.embed_tokens.weight", "model.language_model.norm.weight",
+    "model.language_model.layers.0.input_layernorm.weight", "model.language_model.layers.0.post_attention_layernorm.weight",
+    "model.language_model.layers.0.pre_feedforward_layernorm.weight",
+    "model.language_model.layers.0.post_feedforward_layernorm.weight",
+    "model.language_model.layers.0.self_attn.q_proj.weight", "model.language_model.layers.0.self_attn.k_proj.weight",
+    "model.language_model.layers.0.self_attn.v_proj.weight", "model.language_model.layers.0.self_attn.o_proj.weight",
+    "model.language_model.layers.0.self_attn.gate_proj.weight", "model.language_model.layers.0.mlp.up_proj.weight")}}
+
+
+def _form_spec() -> dict:
+    cfg = {"model_type": "muse_glimmer", "text_config": _dense_window_cfg(
+        model_type="muse_glimmer_text", layer_rope_theta=[500000.0, 500000.0, 500000.0, 0], rms_norm_eps=1e-5,
+        post_norm_eps=1e-8, qk_scale_factor=3.87, output_multiplier=0.19611613513818404, final_logit_softcapping=20.0)}
+    spec, _ = bf.build_model_spec("tiny", cfg, _FORM_WEIGHTS)
+    return spec
+
+
+def test_norms_before_and_after_each_block_from_the_weight_names() -> None:
+    norm = _form_spec()["dimensions"]["norm"]
+    assert norm["placement"] == "pre_and_post" and norm["eps"] == 1e-5 and norm["post_eps"] == 1e-8
+
+
+def test_norm_weight_forms_and_the_embedding_norm() -> None:
+    norm = _form_spec()["dimensions"]["norm"]
+    assert norm["type"] == "RMSNorm" and norm["weight_offset"] == 1.0 and norm["final_weight_offset"] == 0.0
+    assert norm["embedding_norm"] == {"kind": "rms_no_weight", "eps": 1e-5}
+
+
+def test_weightless_q_and_k_norms_and_the_query_scale() -> None:
+    spec = _form_spec()
+    norm, attn = spec["dimensions"]["norm"], spec["dimensions"]["attention"]
+    assert norm["qk_norm"] is True and norm["qk_norm_type"] == "per_head_no_weight" and norm["qk_norm_eps"] == 1e-5
+    assert attn["query_scale"] == 3.87
+
+
+def test_output_gate_a_query_channel_from_the_gate_weight() -> None:
+    attn = _form_spec()["dimensions"]["attention"]
+    assert attn["attention_output_gate"] is True and attn["output_gate_type"] == "sigmoid"
+
+
+def test_head_multiplier_before_the_cap() -> None:
+    spec = _form_spec()
+    assert spec["architecture"]["final_logit_multiplier"] == 0.19611613513818404
+    assert spec["architecture"]["final_logit_softcap"] == 20.0
+    assert bf.validate_spec_against_schema(spec) == []
+
+
+def test_plain_models_get_none_of_the_new_fields() -> None:
+    spec, _ = bf.build_model_spec("tiny", _dense_window_cfg(), {})
+    norm, attn = spec["dimensions"]["norm"], spec["dimensions"]["attention"]
+    assert norm["placement"] == "pre" and "post_eps" not in norm and "weight_offset" not in norm
+    assert "embedding_norm" not in norm and "qk_norm_eps" not in norm and "query_scale" not in attn
+    assert "final_logit_multiplier" not in spec["architecture"] and attn["attention_output_gate"] is False

@@ -7,7 +7,8 @@ use std::{
 use async_stream::stream;
 use axum::{
     Json,
-    extract::State,
+    body::Bytes,
+    extract::{Path, State},
     http::{HeaderMap, StatusCode},
     response::{
         Html, IntoResponse, Response,
@@ -59,10 +60,8 @@ pub(crate) struct ChatRequest {
     tools: Vec<Value>,
     max_completion_tokens: Option<usize>,
     max_tokens: Option<usize>,
-    #[serde(default = "default_temperature")]
-    temperature: f64,
-    #[serde(default = "default_top_p")]
-    top_p: f64,
+    temperature: Option<f64>,
+    top_p: Option<f64>,
     top_k: Option<u32>,
     seed: Option<i64>,
     logprobs: Option<bool>,
@@ -95,10 +94,8 @@ pub(crate) struct ResponsesRequest {
     #[serde(default)]
     tools: Vec<Value>,
     max_output_tokens: Option<usize>,
-    #[serde(default = "default_temperature")]
-    temperature: f64,
-    #[serde(default = "default_top_p")]
-    top_p: f64,
+    temperature: Option<f64>,
+    top_p: Option<f64>,
     top_k: Option<u32>,
     seed: Option<i64>,
     logprobs: Option<bool>,
@@ -113,14 +110,6 @@ pub(crate) struct ResponsesRequest {
     chat_template_kwargs: Option<Map<String, Value>>,
     #[serde(flatten)]
     extra: BTreeMap<String, Value>,
-}
-
-const fn default_temperature() -> f64 {
-    1.0
-}
-
-const fn default_top_p() -> f64 {
-    1.0
 }
 
 pub async fn index(State(state): State<AppState>) -> Html<String> {
@@ -140,34 +129,54 @@ pub async fn health(State(state): State<AppState>) -> Response {
 }
 
 pub async fn models(State(state): State<AppState>) -> Json<Value> {
-    let mut body = json!({
-        "object": "list",
-        "data": [{
-            "id": state.model.as_ref(),
-            "object": "model",
-            "created": 0,
-            "owned_by": "resin",
-            "architecture": {
-                "input_modalities": state.input_modalities.as_ref(),
-                "output_modalities": ["text"]
-            },
-            "context_length": state.context_length
-        }]
+    let id = state.model.as_ref();
+    Json(json!({"object": "list", "data": [model_entry(&state)], "has_more": false, "first_id": id, "last_id": id}))
+}
+
+/// One entry of the list, by the served name or an alias.
+pub async fn model(State(state): State<AppState>, Path(id): Path<String>) -> RequestResult<Json<Value>> {
+    validate_model(&state, &id, "not_found_error")?;
+    Ok(Json(model_entry(&state)))
+}
+
+/// The served model in the words of both protocols' lists.
+fn model_entry(state: &AppState) -> Value {
+    let mut entry = json!({
+        "id": state.model.as_ref(),
+        "object": "model",
+        "type": "model",
+        "display_name": state.model.as_ref(),
+        "created": 0,
+        "created_at": "1970-01-01T00:00:00Z",
+        "owned_by": "resin",
+        "architecture": {
+            "input_modalities": state.input_modalities.as_ref(),
+            "output_modalities": ["text"]
+        },
+        "context_length": state.context_length
     });
     if let Some(long) = state.context_limit.and_then(|c| c.long_slot_max) {
-        body["data"][0]["long_slot_max"] = json!(long);
+        entry["long_slot_max"] = json!(long);
     }
-    Json(body)
+    if !state.model_aliases.is_empty() {
+        entry["aliases"] = json!(state.model_aliases.as_ref());
+    }
+    for (name, fact) in state.model_facts.iter() {
+        entry[name.as_str()] = fact.clone();
+    }
+    entry
 }
 
 pub async fn chat_completions(
     State(state): State<AppState>,
     headers: HeaderMap,
-    Json(body): Json<ChatRequest>,
+    body: Bytes,
 ) -> RequestResult<Response> {
+    let body: ChatRequest = crate::body::read(&body)?;
     let stream = body.stream;
     let include_usage = body.stream_options.include_usage;
     let mut request = chat_request(&state, &headers, body)?;
+    state.check_request(&request)?;
     state.pass_images(&mut request.messages).await?;
     let slot = match state.admit_context(&request, true).await {
         Ok(slot) => slot,
@@ -187,9 +196,11 @@ fn chat_request(
     mut body: ChatRequest,
 ) -> RequestResult<ConversationRequest> {
     body.extra.remove(FIRST_USER_PREFIX_BYTES_KEY);
+    crate::body::drop_nulls(&mut body.extra);
     let routed_dp_rank = routed_rank(state, headers, body.routed_dp_rank)?;
     validate_model(state, &body.model, "invalid_request_error")?;
-    validate_sampling(body.temperature, body.top_p, body.top_k, body.seed)?;
+    let sampling = state.sampling.or(body.temperature, body.top_p, body.top_k);
+    validate_sampling(sampling.temperature, sampling.top_p, sampling.top_k, body.seed)?;
     validate_logprobs(body.top_logprobs, state.max_top_logprobs)?;
     validate_stops(body.stop.as_ref())?;
     if body.messages.is_empty() {
@@ -214,9 +225,9 @@ fn chat_request(
         messages: body.messages,
         tools: function_tools(body.tools)?,
         max_output_tokens,
-        temperature: body.temperature,
-        top_p: body.top_p,
-        top_k: body.top_k,
+        temperature: sampling.temperature,
+        top_p: sampling.top_p,
+        top_k: sampling.top_k,
         seed: body.seed,
         logprobs: body.logprobs.unwrap_or(false) || body.top_logprobs.unwrap_or(0) > 0,
         top_logprobs: body.top_logprobs.unwrap_or(0),
@@ -620,11 +631,18 @@ fn serialize_chat_usage_chunk(
 pub async fn responses(
     State(state): State<AppState>,
     headers: HeaderMap,
-    Json(body): Json<ResponsesRequest>,
+    body: Bytes,
 ) -> RequestResult<Response> {
+    let body: ResponsesRequest = crate::body::read(&body)?;
     let stream = body.stream;
-    let request = responses_request(&state, &headers, body)?;
-    let (metadata, receiver) = state.enqueue(request, "server_error")?;
+    let mut request = responses_request(&state, &headers, body)?;
+    state.check_request(&request)?;
+    state.pass_images(&mut request.messages).await?;
+    let slot = match state.admit_context(&request, true).await {
+        Ok(slot) => slot,
+        Err(refused) => return Ok(refused),
+    };
+    let (metadata, receiver) = state.enqueue_with_slot(request, "server_error", slot)?;
     Ok(if stream {
         responses_stream(metadata, receiver).into_response()
     } else {
@@ -635,8 +653,9 @@ pub async fn responses(
 pub async fn input_tokens(
     State(state): State<AppState>,
     headers: HeaderMap,
-    Json(mut body): Json<ResponsesRequest>,
+    body: Bytes,
 ) -> RequestResult<Response> {
+    let mut body: ResponsesRequest = crate::body::read(&body)?;
     body.max_output_tokens = None;
     let request = responses_request(&state, &headers, body)?;
     Ok(token_count_response(&state, request, true).await)
@@ -698,7 +717,8 @@ fn responses_request(
 ) -> RequestResult<ConversationRequest> {
     let routed_dp_rank = routed_rank(state, headers, body.routed_dp_rank)?;
     validate_model(state, &body.model, "invalid_request_error")?;
-    validate_sampling(body.temperature, body.top_p, body.top_k, body.seed)?;
+    let sampling = state.sampling.or(body.temperature, body.top_p, body.top_k);
+    validate_sampling(sampling.temperature, sampling.top_p, sampling.top_k, body.seed)?;
     validate_logprobs(body.top_logprobs, state.max_top_logprobs)?;
     validate_stops(body.stop.as_ref())?;
     body.logprobs = Some(
@@ -709,6 +729,9 @@ fn responses_request(
                 .any(|field| field == "message.output_text.logprobs"),
     );
     let mut messages = response_input_messages(body.input)?;
+    if !state.image_passthrough {
+        crate::media_passthrough::images_to_notes(&mut messages);
+    }
     if let Some(instructions) = body.instructions {
         messages.insert(0, json!({"role": "developer", "content": instructions}));
     }
@@ -728,6 +751,7 @@ fn responses_request(
         .and_then(Value::as_str)
         .map(str::to_owned);
     body.extra.remove(FIRST_USER_PREFIX_BYTES_KEY);
+    crate::body::drop_nulls(&mut body.extra);
     if let Some(reasoning) = body.reasoning.take() {
         body.extra.insert("reasoning".to_owned(), reasoning);
     }
@@ -738,9 +762,9 @@ fn responses_request(
         messages,
         tools: function_tools(body.tools)?,
         max_output_tokens,
-        temperature: body.temperature,
-        top_p: body.top_p,
-        top_k: body.top_k,
+        temperature: sampling.temperature,
+        top_p: sampling.top_p,
+        top_k: sampling.top_k,
         seed: body.seed,
         logprobs: body.logprobs.unwrap_or(false) || body.top_logprobs.unwrap_or(0) > 0,
         top_logprobs: body.top_logprobs.unwrap_or(0),
@@ -755,29 +779,74 @@ fn responses_request(
 }
 
 fn response_input_messages(input: Value) -> RequestResult<Vec<Value>> {
-    match input {
-        Value::String(text) => Ok(vec![json!({"role": "user", "content": text})]),
-        Value::Array(items) => items
-            .into_iter()
-            .map(|item| {
-                let item_type = item.get("type").and_then(Value::as_str);
-                match item_type {
-                    Some("function_call_output") => Ok(json!({
-                        "role": "tool",
-                        "tool_call_id": item.get("call_id").cloned().unwrap_or(Value::Null),
-                        "content": item.get("output").cloned().unwrap_or(Value::Null),
-                    })),
-                    Some("message") | None if item.get("role").is_some() => Ok(item),
-                    _ => Err(invalid_request(
-                        "Responses input currently supports message and function_call_output items",
-                    )),
-                }
-            })
-            .collect(),
-        _ => Err(invalid_request(
-            "input must be a string or an array of input items",
-        )),
+    let items = match input {
+        Value::String(text) => return Ok(vec![json!({"role": "user", "content": text})]),
+        Value::Array(items) => items,
+        _ => return Err(invalid_request("input must be a string or an array of input items")),
+    };
+    let mut messages = Vec::new();
+    for item in items {
+        add_input_item(&mut messages, item)?;
     }
+    Ok(messages)
+}
+
+/// The assistant message under way, while it holds none of `closed_by`: a reply comes back as separate items (reasoning,
+/// message, one item a call) that are one message of the chat.
+fn open_reply<'a>(messages: &'a mut Vec<Value>, closed_by: &[&str]) -> &'a mut Value {
+    let open = messages.last().is_some_and(|m| m["role"] == "assistant" && closed_by.iter().all(|field| m[field].is_null()));
+    if !open {
+        messages.push(json!({"role": "assistant"}));
+    }
+    messages.last_mut().expect("just pushed or found")
+}
+
+fn add_input_item(messages: &mut Vec<Value>, mut item: Value) -> RequestResult<()> {
+    let taken = |item: &mut Value, key: &str| item.get_mut(key).map(Value::take).unwrap_or(Value::Null);
+    match item.get("type").and_then(Value::as_str) {
+        Some("function_call_output") => messages.push(json!({
+            "role": "tool", "tool_call_id": taken(&mut item, "call_id"), "content": chat_parts(taken(&mut item, "output")),
+        })),
+        Some("function_call") => {
+            let call = json!({"id": taken(&mut item, "call_id"), "type": "function",
+                              "function": {"name": taken(&mut item, "name"), "arguments": taken(&mut item, "arguments")}});
+            let reply = open_reply(messages, &[]);
+            match reply["tool_calls"].as_array_mut() {
+                Some(calls) => calls.push(call),
+                None => reply["tool_calls"] = json!([call]),
+            }
+        }
+        Some("reasoning") => {
+            let texts = |key: &str| item[key].as_array().into_iter().flatten().filter_map(|p| p["text"].as_str()).collect::<String>();
+            let thought = Some(texts("summary")).filter(|t| !t.is_empty()).unwrap_or_else(|| texts("content"));
+            if !thought.is_empty() {
+                open_reply(messages, &["reasoning_content", "content", "tool_calls"])["reasoning_content"] = json!(thought);
+            }
+        }
+        Some("message") | None if item["role"] == "assistant" => {
+            open_reply(messages, &["content", "tool_calls"])["content"] = chat_parts(taken(&mut item, "content"));
+        }
+        Some("message") | None if item.get("role").is_some() => {
+            item["content"] = chat_parts(taken(&mut item, "content"));
+            messages.push(item);
+        }
+        other => return Err(invalid_request(format!(
+            "input item of type {other:?} is not supported; send message, reasoning, function_call or function_call_output"
+        ))),
+    }
+    Ok(())
+}
+
+/// Responses content parts under the names chat messages use.
+fn chat_parts(mut content: Value) -> Value {
+    for part in content.as_array_mut().into_iter().flatten() {
+        match part["type"].as_str() {
+            Some("input_text" | "output_text") => *part = json!({"type": "text", "text": part["text"]}),
+            Some("input_image") => *part = json!({"type": "image_url", "image_url": {"url": part["image_url"]}}),
+            _ => {}
+        }
+    }
+    content
 }
 
 async fn responses_response(

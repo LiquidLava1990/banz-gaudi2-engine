@@ -1,0 +1,11 @@
+{
+  "name": "arc_bytecode",
+  "kind": "arc_prog",
+  "says": "6-opcode unified on-card dispatch bytecode replacing host chain starts and static barriers.",
+  "choices": {
+    "chain_merge_pct": [25, 50, 75, 100],
+    "inchain_roce": [false, true],
+    "wave_loop": [false, true],
+    "skip_empty": [false, true]
+  }
+}

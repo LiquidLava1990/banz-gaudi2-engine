@@ -2,16 +2,15 @@
 // SPDX-License-Identifier: Apache-2.0
 //
 // Comprehensive CPU-only (`ACCEL_CNT=0`) unit test for Phase-3 Path A (`SharedM64` `h_kv == 2`
-// shared-KV `T=8` verify attention + exact causal suffix) implemented in
-// `tools/banz_mme_attn_dispatch.hpp` and `tools/banz_qwen4_p3_drafter_fp8kv.hpp`.
+// shared-KV `T=8` verify attention and its causal suffix ops) implemented in
+// `engine/include/banz/core/attention/mme_attn_dispatch.hpp`.
 //
 // Links against `banz_f1` (loads REAL baked `.bzf1` caches when present on disk, ZERO GPU!).
 // Registered in `CMakeLists.txt` as CTest `banz_shared_m64_dispatch`.
 
 #include "banz/speed_levers.hpp"
-#include "banz_mme_attn_dispatch.hpp"
-#include "banz_mme_prefill_flash_dispatch.hpp"
-#include "banz_qwen4_p3_drafter_fp8kv.hpp"
+#include "banz/core/attention/mme_attn_dispatch.hpp"
+#include "banz/core/attention/prefill_flash_dispatch.hpp"
 
 #include <algorithm>
 #include <array>
@@ -25,7 +24,6 @@
 #include <vector>
 
 namespace mma = banz_mme_attn;
-namespace p3  = banz_qwen4_p3_phase3;
 
 static int g_pass = 0;
 static int g_fail = 0;
@@ -42,28 +40,6 @@ static int g_fail = 0;
 
 static uint64_t tensor_va(const ge::BlockTpcTensor& t) noexcept {
     return static_cast<uint64_t>(t.base_addr_low) | (static_cast<uint64_t>(t.base_addr_high) << 32u);
-}
-
-static uint32_t xorshift32(uint32_t& s) noexcept {
-    s ^= s << 13u;
-    s ^= s >> 17u;
-    s ^= s << 5u;
-    return s;
-}
-
-static float rand_unit(uint32_t& s) noexcept {
-    return (float(xorshift32(s) & 0xFFFFu) / 32767.5f) - 1.0f;
-}
-
-static double cosine_sim(const std::vector<float>& a, const std::vector<float>& b) {
-    double dot = 0.0, na = 0.0, nb = 0.0;
-    for (size_t i = 0; i < a.size(); ++i) {
-        dot += double(a[i]) * double(b[i]);
-        na  += double(a[i]) * double(a[i]);
-        nb  += double(b[i]) * double(b[i]);
-    }
-    if (na == 0.0 && nb == 0.0) return 1.0;
-    return dot / (std::sqrt(na) * std::sqrt(nb) + 1e-30);
 }
 
 static void test_backward_compat_defaults(const ge::MmeDescriptorCache& cache) {
@@ -527,7 +503,7 @@ static void test_emitted_ops_256k_stock_and_fast_f8(const ge::MmeDescriptorCache
     //    across BOTH Stage 1 prefix and Stage 2 dynamic causal suffix!
     {
         auto tpc_4d_stride = [](uint32_t lo, uint32_t hi_word) noexcept -> uint64_t {
-            return uint64_t(lo) | (uint64_t(hi_word >> 16u) << 32u);
+            return uint64_t(lo) | (uint64_t(hi_word & 0xFFFu) << 32u);
         };
         auto tpc_4d_byte_addr = [&](const ge::BlockTpcTensor& t, uint32_t elem_bytes,
                                     uint32_t c0, uint32_t c1, uint32_t c2, uint32_t c3) noexcept -> uint64_t {
@@ -661,7 +637,7 @@ static void test_emitted_ops_256k_stock_and_fast_f8(const ge::MmeDescriptorCache
         err.clear();
         CHECK(!mma::plan_shared_m64_verify_ops(cache, kv, bad_g128, 262144u, buf, sb, sz, vbad, 0u, 0u, &err) &&
                   err.find("group_size == 256") != std::string::npos,
-              "kv_token_major_h2 fails closed for BF16 g128 (Opus 3A P2-1)");
+              "kv_token_major_h2 fails closed for BF16 g128 (Review 3A P2-1)");
 
         mma::detail::BuiltLongCtxSegments bad_seg{};
         mma::LongCtxConfig bad_g64 = tmbf256;
@@ -670,7 +646,7 @@ static void test_emitted_ops_256k_stock_and_fast_f8(const ge::MmeDescriptorCache
         err.clear();
         CHECK(!mma::detail::build_longctx_segment_ops(cache, kv, bad_g64, buf, vtm.sram_pre, bad_seg, &err) &&
                   err.find("group_size == 256") != std::string::npos,
-              "kv_token_major_h2 fails closed for group_size == 64 (Opus 3A P2-1)");
+              "kv_token_major_h2 fails closed for group_size == 64 (Review 3A P2-1)");
 
         mma::LongCtxConfig bad_d512 = tmbf256;
         bad_d512.d_head = 512u;
@@ -678,7 +654,7 @@ static void test_emitted_ops_256k_stock_and_fast_f8(const ge::MmeDescriptorCache
         err.clear();
         CHECK(!mma::detail::build_longctx_segment_ops(cache, kv, bad_d512, buf, vtm.sram_pre, bad_seg, &err) &&
                   err.find("d_head == 256") != std::string::npos,
-              "kv_token_major_h2 fails closed for d_head == 512 (Opus 3A P2-1)");
+              "kv_token_major_h2 fails closed for d_head == 512 (Review 3A P2-1)");
 
         // Also verify null `owner_scal` with non-zero `owner_instance_id` fails closed!
         {
@@ -736,7 +712,7 @@ static void test_emitted_ops_256k_stock_and_fast_f8(const ge::MmeDescriptorCache
         const uint64_t big_st3 = (3ULL << 32u) | 0x12340ULL;
         const auto pt_big = mma::make_tpc_4d_strided(
             0x100000000ULL, ge::kTpcDtUint8, 128u, 128u, 2u, 4u, 256ULL, 128ULL, big_st3, false);
-        CHECK(pt_big.dim_3_stride == 0x12340u && pt_big.dim_3_size_stride_high == (3u << 16u) &&
+        CHECK(pt_big.dim_3_stride == 0x12340u && pt_big.dim_3_size_stride_high == 3u &&
                   tpc_4d_byte_addr(pt_big, 1u, 5u, 3u, 1u, 2u) ==
                       0x100000000ULL + 2ULL * big_st3 + 3ULL * 256ULL + 128ULL + 5ULL,
               "make_tpc_4d_strided encodes 48-bit high stride word matching Gaudi2 BlockTpcTensor");
@@ -1087,219 +1063,13 @@ static void test_emitted_ops_256k_stock_and_fast_f8(const ge::MmeDescriptorCache
     }
 }
 
-static void test_end_to_end_causal_math_and_zero_future_leakage() {
-    // Full quantized INT4-SWZ -> Gaudi2 fp8_143 (bias 7) simulation of:
-    //   Stage 1: Q head-group remap (`[D,16,8] -> [2,64,D]`) + FP8 QK/PV over `[0, prefix_len)`
-    //            + Mode-3 scatter `(b = i0 / 8, h = kh * 8 + i0 % 8)`
-    //   Stage 2: Per-row causal suffix over `[prefix_len, seq_pos + r]` (`seq_lens[r] = seq_pos + r + 1`)
-    //   Stage 3: Online-softmax merge_two + finalize
-    // PLUS: poison ALL tokens `t > seq_pos + r` with NaN / +1e4 and assert 0.0 ULP change!
-    constexpr uint32_t D = 256u, Hq = 16u, Hkv = 2u, Qpk = 8u, T = 8u;
-    constexpr uint32_t seq_pos = 307u; // unaligned non-block-multiple position!
-    constexpr uint32_t prefix_len = 256u; // aligned shared prefix
-    constexpr uint32_t tot_k = seq_pos + T + 8u; // includes 8 extra poisoned future slots!
-    const float scale = 1.0f / std::sqrt(float(D));
 
-    uint32_t rng = 0x9E3779B9u;
-    std::vector<float> Q(T * Hq * D);
-    for (float& x : Q) x = rand_unit(rng) * 1.5f;
-
-    // Canonical INT4 SWZ packed KV cache (`[128, Hkv, tot_k]`) + FP32 g256 scale (`[Hkv, tot_k]`).
-    std::vector<uint8_t> K_i4(tot_k * Hkv * 128u), V_i4(tot_k * Hkv * 128u);
-    std::vector<float> K_sc(tot_k * Hkv), V_sc(tot_k * Hkv);
-    for (uint32_t t = 0u; t < tot_k; ++t) {
-        for (uint32_t kh = 0u; kh < Hkv; ++kh) {
-            K_sc[t * Hkv + kh] = 0.05f + 0.15f * std::abs(rand_unit(rng));
-            V_sc[t * Hkv + kh] = 0.05f + 0.15f * std::abs(rand_unit(rng));
-            for (uint32_t j = 0u; j < 128u; ++j) {
-                const uint8_t lo = static_cast<uint8_t>(xorshift32(rng) & 0xFu);
-                const uint8_t hi = static_cast<uint8_t>(xorshift32(rng) & 0xFu);
-                K_i4[(t * Hkv + kh) * 128u + j] = static_cast<uint8_t>(lo | (hi << 4u));
-                const uint8_t vlo = static_cast<uint8_t>(xorshift32(rng) & 0xFu);
-                const uint8_t vhi = static_cast<uint8_t>(xorshift32(rng) & 0xFu);
-                V_i4[(t * Hkv + kh) * 128u + j] = static_cast<uint8_t>(vlo | (vhi << 4u));
-            }
-        }
-    }
-
-    auto run_shared_m64 = [&](const std::vector<float>& ksc_in, const std::vector<float>& vsc_in) {
-        // Remap Q -> [Hkv, M=64, D]
-        std::vector<float> Q_grp(Hkv * (T * Qpk) * D, 0.0f);
-        for (uint32_t kh = 0u; kh < Hkv; ++kh) {
-            for (uint32_t b = 0u; b < T; ++b) {
-                for (uint32_t ql = 0u; ql < Qpk; ++ql) {
-                    const uint32_t g_row = p3::q_row_interleaved_to_kv_grouped(b, kh * Qpk + ql, T, Hq, Hkv);
-                    const float* src = &Q[(b * Hq + kh * Qpk + ql) * D];
-                    std::memcpy(&Q_grp[g_row * D], src, D * sizeof(float));
-                }
-            }
-        }
-        // Unpack INT4 SWZ -> exact Gaudi 2 fp8_143 (bias 7) decoded float (0 ULP exact!).
-        auto load_vec = [&](const std::vector<uint8_t>& pk, uint32_t t, uint32_t kh, float out[D]) {
-            uint8_t f8[256]{};
-            p3::unpack_int4_row256_to_fp8_swz(&pk[(t * Hkv + kh) * 128u], f8);
-            for (uint32_t d = 0u; d < D; ++d) out[d] = p3::decode_g2_fp8_e4m3_bias7(f8[d]);
-        };
-
-        std::vector<float> o_pre(T * Hq * D, 0.0f), m_pre(T * Hq, -1e30f), l_pre(T * Hq, 0.0f);
-        // Stage 1: shared M=64 GEMM over [0, prefix_len) per KV head + Mode-3 scatter!
-        for (uint32_t kh = 0u; kh < Hkv; ++kh) {
-            std::vector<float> kv_u(prefix_len * D), vv_u(prefix_len * D);
-            for (uint32_t t = 0u; t < prefix_len; ++t) {
-                load_vec(K_i4, t, kh, &kv_u[t * D]);
-                load_vec(V_i4, t, kh, &vv_u[t * D]);
-            }
-            for (uint32_t i0 = 0u; i0 < T * Qpk; ++i0) {
-                const float* q = &Q_grp[(kh * (T * Qpk) + i0) * D];
-                std::vector<double> sc(prefix_len);
-                double mx = -1e300;
-                for (uint32_t t = 0u; t < prefix_len; ++t) {
-                    double dot = 0.0;
-                    for (uint32_t d = 0u; d < D; ++d) dot += double(q[d]) * double(kv_u[t * D + d]);
-                    sc[t] = dot * scale * double(ksc_in[t * Hkv + kh]);
-                    mx = std::max(mx, sc[t]);
-                }
-                double ls = 0.0;
-                std::array<double, D> acc{};
-                for (uint32_t t = 0u; t < prefix_len; ++t) {
-                    const double w = std::exp(sc[t] - mx);
-                    ls += w;
-                    const double wv = w * double(vsc_in[t * Hkv + kh]);
-                    for (uint32_t d = 0u; d < D; ++d) acc[d] += wv * double(vv_u[t * D + d]);
-                }
-                // Exact `banz_mme_attn_tile_bf16.c:655-656` Mode-3 scatter formula!
-                const uint32_t b = i0 / Qpk;
-                const uint32_t h = kh * Qpk + (i0 - b * Qpk);
-                m_pre[b * Hq + h] = static_cast<float>(mx);
-                l_pre[b * Hq + h] = static_cast<float>(ls);
-                for (uint32_t d = 0u; d < D; ++d) o_pre[(b * Hq + h) * D + d] = static_cast<float>(acc[d]);
-            }
-        }
-        // Stage 2: per-row causal suffix `[prefix_len, seq_pos + r + 1)` + Stage 3 merge!
-        std::vector<float> out(T * Hq * D, 0.0f);
-        for (uint32_t r = 0u; r < T; ++r) {
-            const uint32_t sl = seq_pos + r + 1u;
-            for (uint32_t h = 0u; h < Hq; ++h) {
-                const uint32_t kh = h / Qpk;
-                const float* q = &Q[(r * Hq + h) * D];
-                std::vector<double> sc(sl - prefix_len);
-                double mx = -1e300;
-                float kv_row[D], vv_row[D];
-                for (uint32_t t = prefix_len; t < sl; ++t) {
-                    load_vec(K_i4, t, kh, kv_row);
-                    double dot = 0.0;
-                    for (uint32_t d = 0u; d < D; ++d) dot += double(q[d]) * double(kv_row[d]);
-                    sc[t - prefix_len] = dot * scale * double(ksc_in[t * Hkv + kh]);
-                    mx = std::max(mx, sc[t - prefix_len]);
-                }
-                double ls = 0.0;
-                std::array<float, D> os{};
-                for (uint32_t t = prefix_len; t < sl; ++t) {
-                    const double w = std::exp(sc[t - prefix_len] - mx);
-                    ls += w;
-                    const double wv = w * double(vsc_in[t * Hkv + kh]);
-                    load_vec(V_i4, t, kh, vv_row);
-                    for (uint32_t d = 0u; d < D; ++d) os[d] += static_cast<float>(wv * double(vv_row[d]));
-                }
-                p3::merge_online_softmax_pair(
-                    &o_pre[(r * Hq + h) * D], m_pre[r * Hq + h], l_pre[r * Hq + h],
-                    os.data(), static_cast<float>(mx), static_cast<float>(ls),
-                    D, &out[(r * Hq + h) * D]);
-            }
-        }
-        return out;
-    };
-
-    const auto out_clean = run_shared_m64(K_sc, V_sc);
-
-    // Reference naive independent causal decode attention over `[0, seq_pos + r]`.
-    std::vector<float> out_ref(T * Hq * D, 0.0f);
-    for (uint32_t r = 0u; r < T; ++r) {
-        const uint32_t sl = seq_pos + r + 1u;
-        for (uint32_t h = 0u; h < Hq; ++h) {
-            const uint32_t kh = h / Qpk;
-            const float* q = &Q[(r * Hq + h) * D];
-            std::vector<double> sc(sl);
-            double mx = -1e300;
-            for (uint32_t t = 0u; t < sl; ++t) {
-                uint8_t f8[256]{};
-                p3::unpack_int4_row256_to_fp8_swz(&K_i4[(t * Hkv + kh) * 128u], f8);
-                double dot = 0.0;
-                for (uint32_t d = 0u; d < D; ++d) dot += double(q[d]) * double(p3::decode_g2_fp8_e4m3_bias7(f8[d]));
-                sc[t] = dot * scale * double(K_sc[t * Hkv + kh]);
-                mx = std::max(mx, sc[t]);
-            }
-            double ls = 0.0;
-            std::array<double, D> acc{};
-            for (uint32_t t = 0u; t < sl; ++t) {
-                const double w = std::exp(sc[t] - mx);
-                ls += w;
-                uint8_t f8[256]{};
-                p3::unpack_int4_row256_to_fp8_swz(&V_i4[(t * Hkv + kh) * 128u], f8);
-                const double wv = w * double(V_sc[t * Hkv + kh]);
-                for (uint32_t d = 0u; d < D; ++d) acc[d] += wv * double(p3::decode_g2_fp8_e4m3_bias7(f8[d]));
-            }
-            for (uint32_t d = 0u; d < D; ++d) out_ref[(r * Hq + h) * D + d] = static_cast<float>(acc[d] / ls);
-        }
-    }
-
-    const double cos = cosine_sim(out_clean, out_ref);
-    double max_abs = 0.0;
-    for (size_t i = 0; i < out_clean.size(); ++i) {
-        max_abs = std::max(max_abs, std::abs(double(out_clean[i]) - double(out_ref[i])));
-    }
-    CHECK(cos >= 0.9999999 && max_abs < 1e-5, "SharedM64 INT4-SWZ->FP8_143 matches naive causal decode");
-    std::printf("  [MATH] SharedM64 vs naive causal (T=8, Hq=16, Hkv=2, D=256, pos=%u): cos=%.9f max_abs=%.2e\n",
-                seq_pos, cos, max_abs);
-
-    // Zero future-token leakage test: poison token `seq_pos + k` with NaN and verify rows `r < k` unchanged!
-    bool zero_leak = true;
-    for (uint32_t k = 1u; k <= T; ++k) {
-        auto kp = K_sc; auto vp = V_sc;
-        for (uint32_t t = seq_pos + k; t < tot_k; ++t) {
-            for (uint32_t kh = 0u; kh < Hkv; ++kh) {
-                kp[t * Hkv + kh] = std::numeric_limits<float>::quiet_NaN();
-                vp[t * Hkv + kh] = std::numeric_limits<float>::quiet_NaN();
-            }
-        }
-        const auto op = run_shared_m64(kp, vp);
-        for (uint32_t r = 0u; r < k; ++r) {
-            for (uint32_t i = 0u; i < Hq * D; ++i) {
-                const float a = out_clean[r * Hq * D + i];
-                const float b = op[r * Hq * D + i];
-                if (std::isnan(b) || std::memcmp(&a, &b, 4u) != 0) zero_leak = false;
-            }
-        }
-    }
-    CHECK(zero_leak, "0.0 ULP future-token leakage across all 8 causal verify positions under NaN poison");
-}
-
-static void test_ecb_budget_and_policy_compliance() {
-    // Prefix-only ECB = 33.11 MiB; + zero-new-ELF T=4096 suffix <= 45 MiB (fits 90 MiB free SCAL 10/10!).
-    const auto e_zero_elf = p3::estimate_shared_m64_verify_total_ecb(262144u, 16384u, 4096u, 8u, 16u, 2u, false, 0u);
-    const auto e_ff8_m0   = p3::estimate_shared_m64_verify_total_ecb(262144u, 16384u, 4096u, 8u, 16u, 2u, true,  0u);
-    const auto e_m2_flag  = p3::estimate_shared_m64_verify_total_ecb(262144u, 16384u, 4096u, 8u, 16u, 2u, false, 1u);
-    const auto e_tiny_k   = p3::estimate_shared_m64_verify_total_ecb(262144u, 16384u, 4096u, 8u, 16u, 2u, false, 2u);
-    const double pre_mib  = double(e_zero_elf.stage1_prefix_10l_bytes) / double(1ULL << 20);
-    const double tot0_mib = double(e_zero_elf.total_10l_bytes) / double(1ULL << 20);
-    const double totf_mib = double(e_ff8_m0.total_10l_bytes) / double(1ULL << 20);
-    const double tot1_mib = double(e_m2_flag.total_10l_bytes) / double(1ULL << 20);
-    const double tot2_mib = double(e_tiny_k.total_10l_bytes) / double(1ULL << 20);
-    std::printf("  [ECB 256K 10L] s1_prefix=%.2f MiB | zero_elf=%.2f MiB | fast_f8=%.2f MiB | mode2_flag=%.2f MiB | tiny_suf=%.2f MiB (vs 183.77 MiB indep!)\n",
-                pre_mib, tot0_mib, totf_mib, tot1_mib, tot2_mib);
-    CHECK(std::abs(pre_mib - 33.11) < 0.1, "Stage-1 prefix 10L ECB == 33.11 MiB");
-    CHECK(e_zero_elf.fits_scal_pool && tot0_mib < 48.0, "Zero-new-ELF full 3-stage 10L ECB fits 90 MiB SCAL 10/10");
-    CHECK(e_ff8_m0.fits_scal_pool && e_m2_flag.fits_scal_pool && e_tiny_k.fits_scal_pool,
-          "All Path-A variants fit 10/10 layers inside 90 MiB free SCAL hbm_shared");
-
+static void test_policy_compliance() {
     // Policy lock: canonical INT4 + transient SRAM tile = 0 B persistent >4-bit shadow!
     CHECK(mma::is_4bit_kv_policy_compliant(mma::KvFormat::kInt4Lin) &&
               mma::is_4bit_kv_policy_compliant(mma::KvFormat::kInt4Swz) &&
               mma::is_4bit_kv_policy_compliant(mma::KvFormat::kPure3Bit),
           "All KvFormat enums are strictly <= 4-bit compliant");
-    const auto pol = p3::evaluate_kv_shadow_policy(true, false, false, p3::KvShadowKind::kTransientSramTile, 4.0);
-    CHECK(pol.allowed && !pol.violates_4bit_ceiling && pol.extra_persistent_bits_per_elem == 0.0,
-          "Path A passes enforce_4bit_kv_policy=true with 0 B persistent FP8/BF16 KV shadow");
 }
 
 static bool try_load_bzf1(ge::MmeDescriptorCache& cache, const char* filename) {
@@ -1362,8 +1132,7 @@ int main() {
     test_real_bzf1_tile_picker(c_tp1p6,  ok2 ? "tp1_p6"    : "tp1_p6_synth");
     test_exhaustive_split_zero_clip_and_stability();
     test_emitted_ops_256k_stock_and_fast_f8(c_allfp8);
-    test_end_to_end_causal_math_and_zero_future_leakage();
-    test_ecb_budget_and_policy_compliance();
+    test_policy_compliance();
 
     std::printf("[SHARED-M64-UNIT] PASS=%d FAIL=%d real_bzf1=%d/%d (ACCEL_CNT=0)\n",
                 g_pass, g_fail, int(ok1) + int(ok2), 2);

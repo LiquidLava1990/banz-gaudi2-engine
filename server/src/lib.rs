@@ -15,13 +15,29 @@
 
 #[forbid(unsafe_code)]
 pub mod concurrency_turbo;
+#[forbid(unsafe_code)]
+pub mod continue_chat;
+#[cfg(test)]
+mod continue_chat_tests;
+#[cfg(test)]
+mod guided_tests;
 pub mod curve_k;
+// The DeepSeek V4.1 add-on (src/addons/dsv41): DSML tool calls, chat template, image spans. Same module names as before.
+#[path = "addons/dsv41/dsml.rs"]
 pub mod dsv41_dsml;
+#[path = "addons/dsv41/media.rs"]
 pub mod dsv41_media;
 #[cfg(test)]
+#[path = "addons/dsv41/hook_tests.rs"]
 mod dsv41_hook_tests;
+#[path = "addons/dsv41/serve.rs"]
 pub mod dsv41_serve;
+#[path = "addons/dsv41/vision.rs"]
 pub mod dsv41_vision;
+// The Muse-Glimmer image add-on (src/addons/mg_vision.rs): image spans and the runner's stage file.
+#[forbid(unsafe_code)]
+#[path = "addons/mg_vision.rs"]
+pub mod mg_vision;
 pub mod diffusion_loop;
 pub mod engram_prefetch;
 pub mod ffi;
@@ -30,6 +46,7 @@ pub mod host_kv_offload;
 #[forbid(unsafe_code)]
 pub mod http_server;
 pub mod model_registry;
+pub mod muse_serve;
 pub mod nanoflow_scheduler;
 pub mod prompt_lookup;
 #[forbid(unsafe_code)]

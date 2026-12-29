@@ -10,7 +10,7 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 source "${SCRIPT_DIR}/dsv41_lib.sh"
 
 CARD6_CONTAINER="${CARD6_CONTAINER:-}"
-ROLLBACK_ROOT="${ROLLBACK_ROOT:-/home/beau}"
+ROLLBACK_ROOT="${ROLLBACK_ROOT:-/home/user}"
 
 MODE="dry-run"
 REPO_OVERRIDE=""
@@ -45,8 +45,8 @@ Options:
   --lib <path>            Path to staged libbanz_f1.so.
   --server <path>         Path to staged banz-f1-server-dsv41.
   --tpc-dir <path>        Path to staged tpc_elfs/ directory.
-  --repo <path>           Target repo root (default: /mnt/fastmodels/banz-f1).
-  --rollback-root <path>  Parent dir for dsv41_rollback_<ts>/ (default: /home/beau).
+  --repo <path>           Target repo root (default: /opt/banz-f1).
+  --rollback-root <path>  Parent dir for dsv41_rollback_<ts>/ (default: /home/user).
   --layout <name>         Optional layout to validate against module-6 refusal.
   --card6-container <name> Override Card-6 container to guard (default: auto-discover).
   -h, --help              Show this help and exit.

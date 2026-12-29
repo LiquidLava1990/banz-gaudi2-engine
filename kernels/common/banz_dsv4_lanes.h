@@ -8,30 +8,24 @@
 // (32 values) is dual group b of both halves: one dual-group reduction gives its absolute maximum.
 // Pure VPU: no SFU LUT, no .rodata.
 
+#include "banz_lanes.h"
 #include "tpc_math_safe.h"
 
 #ifndef DSV4_UNROLL
 #define DSV4_UNROLL _Pragma("unroll")
 #endif
 
-#define DSV4_SWAP_GRP                                                                    \
-  (SW_GROUP0_EN | SW_GROUP1_EN | SW_DUAL_GROUP0_EN | SW_DUAL_GROUP1_EN | SW_DUAL_GROUP2_EN | \
-   SW_DUAL_GROUP3_EN)
+#define DSV4_SWAP_GRP LANE_SWAP_GRP
 #define DSV4_FADD(a, b) ((a) + (b))
 
-// Shuffle mask: every lane reads the lane whose index differs in `bit` inside its 8-lane group.
-static inline uchar256 dsv4_xor_mask(unsigned int bit) {
-  const uint64 lid = read_lane_id_4b_b();
-  const uint64 sel = 0x80u | ((lid & 8u) << 2u) | ((lid & 7u) ^ bit);
-  return (uchar256)(sel * 0x01010101u);
-}
+#define dsv4_xor_mask lane_xor_mask
 
 #define DSV4_DG_REDUCE(name, OP)                                                  \
   static inline float64 name(float64 x) {                                         \
-    x = OP(x, v_f32_mov_group_b(x, 0xFFFFFFFFu, DSV4_SWAP_GRP, 0));               \
-    x = OP(x, v_f32_shuffle_b(x, dsv4_xor_mask(4u), 0, 0));                       \
-    x = OP(x, v_f32_shuffle_b(x, dsv4_xor_mask(2u), 0, 0));                       \
-    return OP(x, v_f32_shuffle_b(x, dsv4_xor_mask(1u), 0, 0));                    \
+    x = OP(x, v_f32_mov_group_b(x, 0xFFFFFFFFu, LANE_SWAP_GRP, 0));               \
+    x = OP(x, v_f32_shuffle_b(x, lane_xor_mask(4u), 0, 0));                       \
+    x = OP(x, v_f32_shuffle_b(x, lane_xor_mask(2u), 0, 0));                       \
+    return OP(x, v_f32_shuffle_b(x, lane_xor_mask(1u), 0, 0));                    \
   }
 #define DSV4_ALL_REDUCE(name, dg, OP)                                                          \
   static inline float64 name(float64 x) {                                                      \
@@ -51,10 +45,10 @@ DSV4_ALL_REDUCE(dsv4_all_add, dsv4_dg_add, DSV4_FADD)
   static inline int64 name(int64 x) {                                                          \
     x = OP(x, v_i32_mov_dual_group_all_b(x, 0xFFFFFFFFu, 1, 0, 3, 2, MkWrA(3, 3, 3, 3), 0));   \
     x = OP(x, v_i32_mov_dual_group_all_b(x, 0xFFFFFFFFu, 2, 3, 0, 1, MkWrA(3, 3, 3, 3), 0));   \
-    x = OP(x, v_i32_mov_group_b(x, 0xFFFFFFFFu, DSV4_SWAP_GRP, 0));                            \
-    x = OP(x, v_i32_shuffle_b(x, dsv4_xor_mask(4u), 0, 0));                                    \
-    x = OP(x, v_i32_shuffle_b(x, dsv4_xor_mask(2u), 0, 0));                                    \
-    return OP(x, v_i32_shuffle_b(x, dsv4_xor_mask(1u), 0, 0));                                 \
+    x = OP(x, v_i32_mov_group_b(x, 0xFFFFFFFFu, LANE_SWAP_GRP, 0));                            \
+    x = OP(x, v_i32_shuffle_b(x, lane_xor_mask(4u), 0, 0));                                    \
+    x = OP(x, v_i32_shuffle_b(x, lane_xor_mask(2u), 0, 0));                                    \
+    return OP(x, v_i32_shuffle_b(x, lane_xor_mask(1u), 0, 0));                                 \
   }
 DSV4_ALL_REDUCE_I32(dsv4_all_max_i32, v_i32_max_b)
 DSV4_ALL_REDUCE_I32(dsv4_all_min_i32, v_i32_min_b)

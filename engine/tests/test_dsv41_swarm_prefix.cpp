@@ -1,20 +1,17 @@
 // SPDX-License-Identifier: Apache-2.0
 // Unit tests for DeepSeek V4.1 Shared-Prefix Swarm KV Batching & Cascade Prefix Attention:
-//   1. Reference-counted zero-copy sharing + automatic CoW tail split across 24 concurrent slots
-//      (verifying 1x shared-prefix physical block footprint).
 //   2. Shared-prefix group detector accuracy across homogeneous, mixed (16 prefix A + 8 prefix B),
 //      hierarchical, and sub-threshold batches.
 //   3. Exact FP32/BF16 LSE cascade merge vs full unsplit attention (D=512, with & without attn_sink,
 //      base-e and base-2 LSE, plus empty-prefix / empty-suffix edge cases; max_abs_diff < 1e-4).
-//   4. Multithreaded SwarmPrefixTable stress test (0 leaks on release).
+//   4. Detector microbench (24 agents x 16K prefix).
 
-#include "../../tools/banz_dsv41_swarm_prefix.hpp"
+#include "../include/banz/core/attention/swarm_prefix.hpp"
 
 #include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
-#include <thread>
 #include <vector>
 
 namespace {
@@ -41,96 +38,8 @@ int g_failed = 0;
         }                                                                                          \
     } while (0)
 
-void test_swarm_24_slots_zero_copy_and_cow_tail() {
-    using namespace banz::dsv41;
-    constexpr uint32_t kBlockTokens  = 64u;
-    constexpr uint32_t kPrefixBlocks = 64u; // 4,096-token shared system/repo prompt
-    constexpr uint32_t kPrefixTokens = kPrefixBlocks * kBlockTokens;
-    constexpr uint32_t kNumSlots     = 24u;
-    constexpr uint32_t kPoolBlocks   = 256u; // Far below 24 * 64 = 1,536 naive blocks!
-
-    SwarmPrefixTable tbl(kPoolBlocks, kBlockTokens);
-
-    std::vector<int32_t> shared_prefix(kPrefixTokens);
-    for (uint32_t i = 0u; i < kPrefixTokens; ++i) {
-        shared_prefix[i] = static_cast<int32_t>(1000u + i);
-    }
-
-    // Attach 24 concurrent agents: identical 4K prefix + unique 20-token suffix per agent.
-    std::vector<std::vector<int32_t>> slot_bts(kNumSlots);
-    for (uint32_t s = 0u; s < kNumSlots; ++s) {
-        std::vector<int32_t> prompt = shared_prefix;
-        for (uint32_t j = 0u; j < 20u; ++j) {
-            prompt.push_back(static_cast<int32_t>(500000u + s * 1000u + j));
-        }
-        auto res = tbl.attach_slot(static_cast<int32_t>(s), prompt);
-        CHECK(res.ok, "attach_slot must succeed within 256-block pool");
-        CHECK(res.block_table.size() == kPrefixBlocks + 1u, "64 prefix blocks + 1 private tail block");
-        if (s == 0u) {
-            CHECK(res.shared_blocks == 0u, "slot 0 populates prefix blocks");
-            CHECK(res.newly_allocated_blocks == kPrefixBlocks + 1u, "slot 0 allocates 65 blocks");
-        } else {
-            CHECK(res.shared_blocks == kPrefixBlocks, "slots 1..23 share all 64 prefix blocks zero-copy");
-            CHECK(res.shared_tokens == kPrefixTokens, "shared_tokens == 4096");
-            CHECK(res.newly_allocated_blocks == 1u, "each additional agent allocates ONLY 1 tail block");
-        }
-        slot_bts[s] = res.block_table;
-    }
-
-    // Verify 1x block count for shared prefix across all 24 slots!
-    const SwarmPrefixStats st = tbl.stats();
-    CHECK(st.allocated_blocks == kPrefixBlocks + kNumSlots,
-          "total physical blocks == 64 (1x prefix!) + 24 (private tails) == 88 (vs 1560 naive)");
-    CHECK(st.shared_blocks == kPrefixBlocks, "exactly 64 shared physical blocks with refcount > 1");
-    CHECK(st.zero_copy_hits == uint64_t(kNumSlots - 1u) * kPrefixBlocks, "23 * 64 zero-copy hits");
-    for (uint32_t b = 0u; b < kPrefixBlocks; ++b) {
-        const int32_t pb = slot_bts[0][b];
-        CHECK(tbl.block_refcount(pb) == kNumSlots, "each shared prefix block has refcount == 24");
-        for (uint32_t s = 1u; s < kNumSlots; ++s) {
-            CHECK(slot_bts[s][b] == pb, "all 24 slots point to identical physical prefix block");
-        }
-    }
-
-    // Test partial-tail fork + automatic Copy-on-Write when forked slot diverges!
-    constexpr uint32_t kPartialForkToks = kPrefixTokens + 17u;
-    auto fork_res = tbl.fork_slot_prefix(100, 0, kPartialForkToks);
-    CHECK(fork_res.ok, "fork_slot_prefix must succeed");
-    CHECK(fork_res.shared_blocks == kPrefixBlocks + 1u, "partial tail block shared before write");
-    const int32_t shared_tail_blk = fork_res.block_table.back();
-    CHECK(shared_tail_blk == slot_bts[0].back(), "forked slot shares slot 0 partial tail block");
-    CHECK(tbl.block_refcount(shared_tail_blk) == 2u, "shared partial tail block refcount == 2");
-
-    // Appending a divergent token on slot 100 MUST automatically CoW-split ONLY the partial tail block!
-    auto cow = tbl.append_token(100, 999999);
-    CHECK(cow.ok, "append_token after fork must succeed");
-    CHECK(cow.performed_cow, "diverging on shared partial tail must perform CoW");
-    CHECK(cow.old_block == shared_tail_blk, "CoW old_block matches shared partial tail");
-    CHECK(cow.new_block != shared_tail_blk && cow.new_block >= 0, "CoW allocates fresh private tail block");
-    CHECK(cow.copy_tokens == 17u, "CoW reports exact 17 prefix tokens to copy inside tail block");
-    CHECK(tbl.block_refcount(shared_tail_blk) == 1u, "slot 0 tail refcount returns to 1");
-    CHECK(tbl.block_refcount(cow.new_block) == 1u, "slot 100 private tail refcount == 1");
-
-    // Prefix blocks [0..63] remain untouched and shared (now refcount == 25 with slot 100)!
-    auto bt100 = tbl.slot_block_table(100);
-    CHECK(bt100.size() == kPrefixBlocks + 1u, "slot 100 has 65 blocks");
-    for (uint32_t b = 0u; b < kPrefixBlocks; ++b) {
-        CHECK(bt100[b] == slot_bts[0][b], "prefix blocks remain zero-copy shared after tail CoW");
-        CHECK(tbl.block_refcount(bt100[b]) == kNumSlots + 1u, "prefix refcount == 25");
-    }
-
-    // Releasing all slots returns every physical block back to free_list (zero leaks).
-    tbl.release_slot(100);
-    for (uint32_t s = 0u; s < kNumSlots; ++s) {
-        tbl.release_slot(static_cast<int32_t>(s));
-    }
-    const SwarmPrefixStats end_st = tbl.stats();
-    CHECK(end_st.allocated_blocks == 0u, "0 blocks leaked after releasing all slots");
-    CHECK(end_st.free_blocks == kPoolBlocks, "all blocks returned to free list");
-    CHECK(end_st.active_slots == 0u, "0 active slots remain");
-}
-
 void test_mixed_and_hierarchical_group_detector() {
-    using namespace banz::dsv41;
+    using namespace banz::core::attention;
     constexpr uint32_t kBlockTokens = 64u;
 
     // Case 1: Mixed batch — 16 agents sharing 4K prefix A (64 blocks) + 8 agents sharing 2K prefix B (32 blocks)
@@ -213,7 +122,7 @@ void test_mixed_and_hierarchical_group_detector() {
 }
 
 void test_exact_lse_cascade_merge_vs_full_attention() {
-    using namespace banz::dsv41;
+    using namespace banz::core::attention;
     constexpr uint32_t kDim       = 512u; // DeepSeek V4.1 head dim
     constexpr uint32_t kHeads     = 16u;
     constexpr uint32_t kPrefixLen = 256u;
@@ -342,34 +251,9 @@ void test_exact_lse_cascade_merge_vs_full_attention() {
                 max_diff_f32_nosink, max_diff_bf16_nosink, max_diff_f32_sink, max_diff_f32_log2);
 }
 
-void test_swarm_table_multithreaded_and_detector_microbench() {
-    using namespace banz::dsv41;
+void test_detector_microbench() {
+    using namespace banz::core::attention;
     constexpr uint32_t kBlockTokens = 64u;
-    SwarmPrefixTable tbl(512u, kBlockTokens);
-
-    std::vector<int32_t> base_prefix(512u); // 8 blocks
-    for (uint32_t i = 0u; i < 512u; ++i) base_prefix[i] = static_cast<int32_t>(100 + i);
-
-    std::vector<std::thread> threads;
-    for (int t = 0; t < 8; ++t) {
-        threads.emplace_back([&, t]() {
-            for (int iter = 0; iter < 16; ++iter) {
-                const int32_t sid = t * 4 + (iter & 3);
-                std::vector<int32_t> toks = base_prefix;
-                toks.push_back(10000 + t * 100 + iter);
-                auto ar = tbl.attach_slot(sid, toks);
-                if (ar.ok) {
-                    (void)tbl.append_token(sid, 20000 + iter);
-                    tbl.release_slot(sid);
-                }
-            }
-        });
-    }
-    for (auto& th : threads) th.join();
-    const SwarmPrefixStats st = tbl.stats();
-    CHECK(st.allocated_blocks == 0u && st.free_blocks == 512u && st.active_slots == 0u,
-          "multithreaded attach/append/release leaves zero leaked blocks");
-
     // Microbench: 24 agents x 16K shared prefix (256 blocks) detection latency.
     std::vector<std::vector<int32_t>> bts(24, std::vector<int32_t>(260u));
     std::vector<SlotPrefixView> views;
@@ -395,10 +279,9 @@ void test_swarm_table_multithreaded_and_detector_microbench() {
 } // namespace
 
 int main() {
-    RUN_TEST(test_swarm_24_slots_zero_copy_and_cow_tail);
     RUN_TEST(test_mixed_and_hierarchical_group_detector);
     RUN_TEST(test_exact_lse_cascade_merge_vs_full_attention);
-    RUN_TEST(test_swarm_table_multithreaded_and_detector_microbench);
+    RUN_TEST(test_detector_microbench);
     std::printf("SUMMARY: %d passed, %d failed\n", g_passed, g_failed);
     return (g_failed == 0) ? 0 : 1;
 }

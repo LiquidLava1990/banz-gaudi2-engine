@@ -1,0 +1,11 @@
+{
+  "name": "pack_kv_layout",
+  "kind": "pack_kv",
+  "says": "Offline weight scale block size, packed layout order, KV quantization bit width, and single-pass quantization.",
+  "choices": {
+    "kv_bits": [3, 4, 8],
+    "weight_layout": ["row_major", "channel_lu"],
+    "scale_block": [32, 64, 128],
+    "single_pass_quant": [false, true]
+  }
+}

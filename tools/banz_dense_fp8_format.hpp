@@ -22,6 +22,7 @@
 //       * Refuses in-place overwrite and double-repack.
 #pragma once
 
+#include "banz/core/scalar.hpp"
 #include "banz_c2_pack_format.hpp"
 
 #include <algorithm>
@@ -50,9 +51,8 @@ namespace banz_dense_fp8 {
 // Format flags, granularity, and naming contract
 // -----------------------------------------------------------------------------
 
-// Bits above `banz_c2_pack::kBnzwFlagC2FusedGateUp` (1u << 4) in `ge::BnzwHeader::flags`.
-inline constexpr uint32_t kBnzwFlagDensePerNblk128Fp8 = 1u << 5; // Dense BF16 projections converted to splitk=0 FP8_143
-inline constexpr uint32_t kBnzwFlagDenseFusedProj     = 1u << 6; // Contiguous multi-proj groups reordered + fused scales
+using banz_c2_pack::kBnzwFlagDenseFusedProj;
+using banz_c2_pack::kBnzwFlagDensePerNblk128Fp8;
 inline constexpr uint32_t kDenseFp8FormatVersion      = 1u;
 inline constexpr uint32_t kDenseNBlk128               = 128u;
 inline constexpr double   kDefaultMinCosine           = 0.999;
@@ -112,22 +112,9 @@ inline std::string glm53_fused_kda_qkv_faga_scale_name(uint32_t layer) {
 // Exact BF16 -> Gaudi 2 IEEE FP8_143 (bias=7, max=240.0, RNE) quantization math
 // -----------------------------------------------------------------------------
 
-inline float bf16_to_f32(uint16_t u) noexcept {
-    const uint32_t bits = static_cast<uint32_t>(u) << 16u;
-    float f = 0.0f;
-    std::memcpy(&f, &bits, sizeof(f));
-    return f;
-}
+using ::banz::core::scalar::bf16_to_f32;
 
-inline uint16_t f32_to_bf16_rne(float f) noexcept {
-    uint32_t bits = 0u;
-    std::memcpy(&bits, &f, sizeof(bits));
-    const uint32_t abs_b = bits & 0x7FFFFFFFu;
-    if (abs_b > 0x7F800000u) return static_cast<uint16_t>((bits >> 16u) | 0x0040u); // quiet NaN
-    const uint32_t lsb = (bits >> 16u) & 1u;
-    bits += 0x7FFFu + lsb;
-    return static_cast<uint16_t>(bits >> 16u);
-}
+inline uint16_t f32_to_bf16_rne(float f) noexcept { return ::banz::core::scalar::f32_to_bf16_keep_nan(f); }
 
 struct DenseQuantStats {
     bool     ok                  = false;

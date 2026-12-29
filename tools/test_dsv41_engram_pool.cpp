@@ -1,7 +1,8 @@
 // test_dsv41_engram_pool TABLES: the persistent engram gather pool (P10) equals EngramHost::gather bit for bit, for
 // every layer, position count, TP zero rule and worker count, over many back to back steps, and refuses a row
 // outside its table with EngramHost's own message. TABLES is engram_hash_tables.bin next to the host table.
-#include "banz_dsv41_engram_pool.hpp"
+#include "banz/core/session/gather_pool.hpp"
+#include "banz/dsv41_engram.hpp"
 
 #include <cstdio>
 #include <cstring>
@@ -12,6 +13,7 @@
 namespace {
 
 using namespace banz::dsv41;
+using EngramGatherPool = banz::core::session::GatherPool<EngramHost>;
 
 struct Counts {
     int checks = 0, failed = 0;

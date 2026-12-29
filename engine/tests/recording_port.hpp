@@ -12,6 +12,7 @@
 #include <cstdint>
 #include <functional>
 #include <map>
+#include <memory>
 #include <set>
 #include <string>
 #include <type_traits>
@@ -135,6 +136,11 @@ inline void put_chain_op(CallLog& log, const ge::ChainOpSpec& op) {
 // `fail_nth` call of that name fail; `before_call` runs before every recorded call (abort injection).
 class RecordingPort final : public banz::LaunchPort {
 public:
+    RecordingPort() = default;
+    ~RecordingPort() override { home_->port = nullptr; }
+    RecordingPort(const RecordingPort&)            = delete;
+    RecordingPort& operator=(const RecordingPort&) = delete;
+
     CallLog                  log;
     uint64_t                 epoch      = 7u;
     bool                     chain_sync = false;
@@ -143,6 +149,7 @@ public:
     std::function<void(int)> before_call;
     std::vector<uint32_t>    tpc_grids;          // grid x of every TPC launch the port saw
     std::vector<size_t>      tpc_tensor_counts;  // tensor count of every TPC launch the port saw
+    std::vector<uint64_t>    tpc_texts;          // and its kernel text's address
     std::vector<std::array<uint64_t, 3>> mme_abc; // A, B and C of every MME launch the port saw, chained ones too
     size_t                   fail_index = static_cast<size_t>(-1);  // log index of the call that failed
     bool                     async_chain     = false;  // has_async_chain
@@ -196,6 +203,8 @@ public:
         freed_in_flight += in_flight_vas.count(chain.tpc_exec_dev_va);
         chain = ge::PreparedChain{};
     }
+    // Its kept chains come back to free_prepared_chain above (recorded the same) while the port lives.
+    std::shared_ptr<ge::ChainHome> chain_home() const noexcept override { return home_; }
     bool has_async_chain() const noexcept override { return async_chain; }
     bool launch_chain_async(const ge::PreparedChain& chain, std::string* err) override {
         const bool fail = begin("launch_chain_async");
@@ -217,6 +226,14 @@ public:
         in_flight = 0u;
         in_flight_vas.clear();
         return true;
+    }
+    bool launch_temp_chain_sync(const std::vector<ge::ChainOpSpec>& ops, const ge::ChainBuildOptions& opts,
+                                std::string* err) override {
+        const bool fail = begin("launch_temp_chain");
+        log.pod(ops.size());
+        for (const auto& op : ops) put_chain_op(log, op);
+        log.pod(opts);
+        return !failed(fail, err);
     }
 
     bool prepare_tpc_launch(const ge::TpcLaunchParams& params, ge::PreparedLaunch& out, std::string* err,
@@ -343,6 +360,7 @@ private:
     void note_tpc(const ge::TpcLaunchParams& p) {
         tpc_grids.push_back(p.grid_size[0]);
         tpc_tensor_counts.push_back(p.tensors.size());
+        tpc_texts.push_back(p.kernel_text_hbm_va);
     }
     void note_chain_tpc(const ge::ChainOpSpec& op) {
         if (op.engine_group == ge::kScalGroupTpc) {
@@ -350,9 +368,23 @@ private:
         }
     }
 
+    // The port as its kept chains' caches reach it: frees here while it lives, only clears a chain once it is gone.
+    struct Home final : ge::ChainHome {
+        explicit Home(RecordingPort& p) noexcept : port(&p) {}
+        void free_chain(ge::PreparedChain& chain) noexcept override {
+            if (port != nullptr) {
+                port->free_prepared_chain(chain);
+                return;
+            }
+            chain = ge::PreparedChain{};
+        }
+        RecordingPort* port;
+    };
+
     int                        calls_   = 0;
     uint64_t                   next_va_ = 0x0000007000000000ull;
     std::map<std::string, int> seen_;
+    std::shared_ptr<Home>      home_ = std::make_shared<Home>(*this);
 };
 
 } // namespace banz::testing

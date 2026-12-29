@@ -16,6 +16,11 @@ __pycache__/
 *.bzf1
 *.safetensors
 *.bin
+# test_dsv41_engram oracle inputs (tests/engram_oracle.py output, 2.5 MB): the test cannot run without them
+!engine/tests/data/dsv41_engram/*.bin
+# list route simulator check recorded picks (make_real_picks.py; make_real_picks_q4.py at step stride 16): 0.8 MB
+!kernels/tests/list_route/real_picks.bin
+!kernels/tests/list_route/real_picks_q4.bin
 bench_results/
 scratch/
 

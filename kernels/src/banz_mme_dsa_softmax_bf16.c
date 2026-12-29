@@ -55,6 +55,11 @@
 #define DSA_SM_FLAG_FP8_PV    (1 << 2)
 #define DSA_SM_FLAG_ALL       (DSA_SM_FLAG_CAUSAL | DSA_SM_FLAG_FP8_QK | DSA_SM_FLAG_FP8_PV)
 
+// 1: 4 heads a pass (banz_mme_dsa_softmax_quad_bf16.c); 0: the live paired path.
+#ifndef DSA_SM_QUAD
+#define DSA_SM_QUAD 0
+#endif
+
 #define DSA_FP8_MAX           240.0f
 #define DSA_INV_FP8_MAX       (1.0f / 240.0f)
 #define DSA_AMAX_FLOOR        1.0e-30f
@@ -365,6 +370,7 @@ DSA_INL float64 dsa_row_max_raw(tensor t0, int r, int c_end, unsigned int all_fu
 
 // Dual-row Pass 1 (BF16): shares `g_keep` and `g_blk_kind` across rows `r` and `r+1` of the same `q_tok`
 // (halves VLM mask loads and doubles LD/VPU overlap with zero VRF spills).
+#if !DSA_SM_QUAD
 DSA_INL dsa_f64x2 dsa_row_max_raw_x2(tensor t0, int r, int c_end, unsigned int all_full) {
   const float64 sent = (float64)PF_MASK_SENT;
   float64 m0a = sent, m1a = sent, m0b = sent, m1b = sent;
@@ -417,14 +423,30 @@ DSA_INL dsa_f64x2 dsa_row_max_raw_x2(tensor t0, int r, int c_end, unsigned int a
   dsa_f64x2 res = {v_f32_max_b(m0a, m1a), v_f32_max_b(m0b, m1b)};
   return res;
 }
+#endif  // !DSA_SM_QUAD
 
 // 4-vector Remez deg-3 Estrin `exp2` core for dual-row (lanes 0..1 use NEGMA, lanes 2..3 use NEGMB).
-#define DSA_ESTRIN_QUAD2(S0A, S1A, S0B, S1B, SC, NEGMA, NEGMB, ZF, CLAMP_HI, E0A, E1A, E0B, E1B, LOAD_NEXT) \
+// How a pass treats a 128 key step: DSA_ALL every key is picked; DSA_MASKED unpicked keys are masked by selects, a high
+// clamp and an AND; DSA_PICKED the same bytes from predicates (an unpicked key keeps the low clamp, whose exp is 0).
+#define DSA_ALL    0
+#define DSA_MASKED 1
+#define DSA_PICKED 2
+#ifndef DSA_SM_PARTIAL_MODE
+#define DSA_SM_PARTIAL_MODE DSA_MASKED
+#endif
+#define DSA_TO_PRED(V) v_u32_cmp_neq_b((V), 0u, 0, to_bool64((bool256){0}), 1, 0)
+
+#define DSA_LOW_ALL(X, K)    v_f32_max_b((X), PF_EXP2_CLAMP_F32)
+#define DSA_LOW_PICKED(X, K) v_f32_max_vb((X), PF_EXP2_CLAMP_F32, 0, (float64)PF_EXP2_CLAMP_F32, (K), 0)
+
+#define DSA_ESTRIN_QUAD2(...) DSA_ESTRIN_QUAD2_LOW(DSA_LOW_ALL, 0, 0, __VA_ARGS__)
+#define DSA_ESTRIN_QUAD2_LOW(LOW, K0, K1, S0A, S1A, S0B, S1B, SC, NEGMA, NEGMB, ZF, CLAMP_HI, \
+                             E0A, E1A, E0B, E1B, LOAD_NEXT) \
   do {                                                                                                       \
-    float64 _d0 = v_f32_max_b(v_f32_mac_b((S0A), (SC), (NEGMA), 0), PF_EXP2_CLAMP_F32);                      \
-    float64 _d1 = v_f32_max_b(v_f32_mac_b((S1A), (SC), (NEGMA), 0), PF_EXP2_CLAMP_F32);                      \
-    float64 _d2 = v_f32_max_b(v_f32_mac_b((S0B), (SC), (NEGMB), 0), PF_EXP2_CLAMP_F32);                      \
-    float64 _d3 = v_f32_max_b(v_f32_mac_b((S1B), (SC), (NEGMB), 0), PF_EXP2_CLAMP_F32);                      \
+    float64 _d0 = LOW(v_f32_mac_b((S0A), (SC), (NEGMA), 0), K0);                                             \
+    float64 _d1 = LOW(v_f32_mac_b((S1A), (SC), (NEGMA), 0), K1);                                             \
+    float64 _d2 = LOW(v_f32_mac_b((S0B), (SC), (NEGMB), 0), K0);                                             \
+    float64 _d3 = LOW(v_f32_mac_b((S1B), (SC), (NEGMB), 0), K1);                                             \
     LOAD_NEXT;                                                                                               \
     if (CLAMP_HI) {                                                                                          \
       _d0 = v_f32_min_b(_d0, 1.0f);                                                                          \
@@ -586,6 +608,244 @@ DSA_INL dsa_f64x4 dsa_row_max_f8_x2(
     (E1) = v_f32_sel_less_f32_b(_r1, PF_EXP2_FLOOR_F32, (ZF), _r1);                            \
   } while (0)
 
+#if DSA_SM_QUAD
+// 4 heads a pass (banz_mme_dsa_softmax_quad_bf16.c): the BF16 rows the paired path takes two at a time go four at a
+// time through the same per-row steps, so every output byte matches. Pass 2 loads the next 128 keys while it works on
+// the current ones on every kind of block (the paired path does so only when all keys are picked), and the maximum and
+// the sum of 4 heads come from one shared reduction (banz_lane_reduce4.h). Its inputs get dual groups 1 and 2 swapped,
+// which makes its order of joins that of dsa_red.
+#include "banz_lane_reduce4.h"
+
+#ifdef DSA_SM_QUAD_NO_SWAP
+#define DSA_QUAD_ORDER(X) (X)  // control: the reduction's own order, must differ
+#else
+#define DSA_QUAD_ORDER(X) blr4_swap_dg12(X)
+#endif
+
+// Next 128 keys of rows a and b (column C) into s0a, s1a, s0b, s1b.
+#define DSA_LOAD4_AT(C)                                                                        \
+  cia[0] = (C); cib[0] = (C);                                                                  \
+  s0a = v_f32_ld_tnsr_b(cia, t0); s0b = v_f32_ld_tnsr_b(cib, t0);                              \
+  cia[0] += 64; cib[0] += 64;                                                                  \
+  s1a = v_f32_ld_tnsr_b(cia, t0); s1b = v_f32_ld_tnsr_b(cib, t0)
+
+typedef struct {
+  float64 a0, a1, b0, b1;
+} dsa_sums4;
+
+typedef struct {
+  float64 a0, a1, b0, b1, c0, c1, d0, d1;
+} dsa_max8;
+
+// Runs of 128-key steps of one kind for the current query token, as the paired path decides the kind of a step (the
+// tail past c4 is partial): run i covers [end of run i - 1, g_run_end[i]) and has kind g_run_kind[i]. Built once a
+// token, read by both passes of all its heads.
+#define DSA_SM_MAX_RUNS 64
+static __local__ int g_run_end[DSA_SM_MAX_RUNS];
+static __local__ int g_run_kind[DSA_SM_MAX_RUNS];
+
+DSA_INL int dsa_build_runs(int c_end, unsigned int all_full) {
+  if (all_full) {
+    g_run_kind[0] = 2;
+    g_run_end[0] = c_end;
+    return 1;
+  }
+  const int c4 = c_end & ~255;
+  int n = 0;
+  int prev = -1;
+  #pragma clang loop unroll(disable)
+  for (int c = 0; c < c4; c += 256) {
+    const int kind = (int)g_blk_kind[c >> 8];
+    if (kind != prev) {
+      g_run_kind[n] = kind;
+      ++n;
+      prev = kind;
+    }
+    g_run_end[n - 1] = c + 256;
+  }
+  if (c4 < c_end) {
+#ifdef DSA_SM_QUAD_TAIL_FAULT
+    prev = -1;  // control: the partial tail past c4 runs as all picked, must differ
+    g_run_kind[n] = 2;
+#else
+    g_run_kind[n] = 1;
+#endif
+    n += (prev != 1) ? 1 : 0;
+    g_run_end[n - 1] = c_end;
+  }
+  return n;
+}
+
+// Pass 1 of rows r, r + 1, r2, r2 + 1 over keys [c, c_stop) of one kind (`mode` a constant): the running maxima of
+// both 64-key halves of each row, unpicked keys as PF_MASK_SENT, in the order of the paired path.
+DSA_INL dsa_max8 dsa_quad_max_run(tensor t0, int r, int r2, int c, int c_stop, const int mode, dsa_max8 m) {
+  const float64 sent = (float64)PF_MASK_SENT;
+  int5 ia = {c, r, 0, 0, 0}, ib = {c, r + 1, 0, 0, 0}, ic = {c, r2, 0, 0, 0}, id = {c, r2 + 1, 0, 0, 0};
+  #pragma clang loop unroll(disable)
+  for (; c < c_stop; c += 128) {
+    ia[0] = c; ib[0] = c; ic[0] = c; id[0] = c;
+    float64 a0 = v_f32_ld_tnsr_b(ia, t0), b0 = v_f32_ld_tnsr_b(ib, t0);
+    float64 c0 = v_f32_ld_tnsr_b(ic, t0), d0 = v_f32_ld_tnsr_b(id, t0);
+    ia[0] += 64; ib[0] += 64; ic[0] += 64; id[0] += 64;
+    float64 a1 = v_f32_ld_tnsr_b(ia, t0), b1 = v_f32_ld_tnsr_b(ib, t0);
+    float64 c1 = v_f32_ld_tnsr_b(ic, t0), d1 = v_f32_ld_tnsr_b(id, t0);
+    if (mode == DSA_PICKED) {
+      const bool64 k0 = DSA_TO_PRED(g_keep[c >> 6]), k1 = DSA_TO_PRED(g_keep[(c >> 6) + 1]);
+      m.a0 = v_f32_max_vb(m.a0, a0, 0, m.a0, k0, 0); m.b0 = v_f32_max_vb(m.b0, b0, 0, m.b0, k0, 0);
+      m.c0 = v_f32_max_vb(m.c0, c0, 0, m.c0, k0, 0); m.d0 = v_f32_max_vb(m.d0, d0, 0, m.d0, k0, 0);
+      m.a1 = v_f32_max_vb(m.a1, a1, 0, m.a1, k1, 0); m.b1 = v_f32_max_vb(m.b1, b1, 0, m.b1, k1, 0);
+      m.c1 = v_f32_max_vb(m.c1, c1, 0, m.c1, k1, 0); m.d1 = v_f32_max_vb(m.d1, d1, 0, m.d1, k1, 0);
+    }
+    if (mode == DSA_MASKED) {
+      const uint64 k0 = g_keep[c >> 6], k1 = g_keep[(c >> 6) + 1];
+      a0 = v_f32_sel_eq_u32_b(k0, 0u, sent, a0); b0 = v_f32_sel_eq_u32_b(k0, 0u, sent, b0);
+      c0 = v_f32_sel_eq_u32_b(k0, 0u, sent, c0); d0 = v_f32_sel_eq_u32_b(k0, 0u, sent, d0);
+      a1 = v_f32_sel_eq_u32_b(k1, 0u, sent, a1); b1 = v_f32_sel_eq_u32_b(k1, 0u, sent, b1);
+      c1 = v_f32_sel_eq_u32_b(k1, 0u, sent, c1); d1 = v_f32_sel_eq_u32_b(k1, 0u, sent, d1);
+    }
+    if (mode != DSA_PICKED) {
+      m.a0 = v_f32_max_b(m.a0, a0); m.b0 = v_f32_max_b(m.b0, b0);
+      m.c0 = v_f32_max_b(m.c0, c0); m.d0 = v_f32_max_b(m.d0, d0);
+      m.a1 = v_f32_max_b(m.a1, a1); m.b1 = v_f32_max_b(m.b1, b1);
+      m.c1 = v_f32_max_b(m.c1, c1); m.d1 = v_f32_max_b(m.d1, d1);
+    }
+  }
+  return m;
+}
+
+// Pass 1 of the 4 rows over the token's runs (`nruns` from dsa_build_runs): per-lane maxima, max of both halves.
+DSA_INL dsa_max8 dsa_quad_max(tensor t0, int r, int r2, int nruns) {
+  const float64 sent = (float64)PF_MASK_SENT;
+  dsa_max8 m = {sent, sent, sent, sent, sent, sent, sent, sent};
+  int c = 0;
+  #pragma clang loop unroll(disable)
+  for (int i = 0; i < nruns; ++i) {
+    const int e = g_run_end[i], kind = g_run_kind[i];
+    if (kind == 1) m = dsa_quad_max_run(t0, r, r2, c, e, DSA_SM_PARTIAL_MODE, m);
+    if (kind == 2) m = dsa_quad_max_run(t0, r, r2, c, e, DSA_ALL, m);
+    c = e;
+  }
+  return m;
+}
+
+// Pass 2 of rows ra and rb over keys [c, c_stop) of one kind (`mode` a constant: DSA_MASKED clamps and masks, as the
+// paired path does on partial blocks, DSA_ALL does neither, DSA_PICKED has DSA_MASKED's bytes). The next 128 keys load
+// while the current ones are worked on; the last step reloads its own keys. Returns `sm` plus the run, added in the
+// order of the paired path.
+DSA_INL dsa_sums4 dsa_pair_run(tensor t0, tensor t2, int ra, int rb, int c, int c_stop, const int mode, float sc,
+                          float64 nma, float64 nmb, dsa_sums4 sm) {
+  float64 s0a, s1a, s0b, s1b;
+  int5 cia = {0, ra, 0, 0, 0}, cib = {0, rb, 0, 0, 0};
+  int5 coa = {c, ra, 0, 0, 0}, cob = {c, rb, 0, 0, 0};
+  DSA_LOAD4_AT(c);
+  #pragma clang loop unroll(disable)
+  for (; c < c_stop; c += 128) {
+    const int cn = (c + 128 < c_stop) ? (c + 128) : c;
+    uint64 k0 = 0xFFFFFFFFu, k1 = 0xFFFFFFFFu;
+    float64 e0a, e1a, e0b, e1b;
+    if (mode == DSA_PICKED) {
+      const bool64 p0 = DSA_TO_PRED(g_keep[c >> 6]), p1 = DSA_TO_PRED(g_keep[(c >> 6) + 1]);
+      DSA_ESTRIN_QUAD2_LOW(DSA_LOW_PICKED, p0, p1, s0a, s1a, s0b, s1b, sc, nma, nmb, (float64)0.0f, 0, e0a, e1a, e0b,
+                           e1b, { DSA_LOAD4_AT(cn); });
+    } else {
+      DSA_ESTRIN_QUAD2(s0a, s1a, s0b, s1b, sc, nma, nmb, (float64)0.0f, (mode == DSA_MASKED), e0a, e1a, e0b, e1b, {
+        DSA_LOAD4_AT(cn);
+        if (mode == DSA_MASKED) { k0 = g_keep[c >> 6]; k1 = g_keep[(c >> 6) + 1]; }
+      });
+    }
+    if (mode == DSA_MASKED) {
+      e0a = (float64)((uint64)e0a & k0); e1a = (float64)((uint64)e1a & k1);
+      e0b = (float64)((uint64)e0b & k0); e1b = (float64)((uint64)e1b & k1);
+    }
+    sm.a0 = sm.a0 + e0a; sm.a1 = sm.a1 + e1a; sm.b0 = sm.b0 + e0b; sm.b1 = sm.b1 + e1b;
+    v_bf16_st_tnsr(coa, t2, convert_float128_to_bfloat128((float128){e0a, e1a}, SW_LINEAR | SW_RHNE));
+    v_bf16_st_tnsr(cob, t2, convert_float128_to_bfloat128((float128){e0b, e1b}, SW_LINEAR | SW_RHNE));
+    coa[0] += 128; cob[0] += 128;
+  }
+  return sm;
+}
+
+// Zero P of rows ra and rb over keys [c, c_stop).
+DSA_INL void dsa_pair_zero(tensor t2, int ra, int rb, int c, int c_stop) {
+  const bfloat128 zb = (bfloat128)(bf16)0.0f;
+  int5 coa = {c, ra, 0, 0, 0}, cob = {c, rb, 0, 0, 0};
+  #pragma clang loop unroll(disable)
+  for (; c < c_stop; c += 128) {
+    v_bf16_st_tnsr(coa, t2, zb); coa[0] += 128;
+    v_bf16_st_tnsr(cob, t2, zb); cob[0] += 128;
+  }
+}
+
+// Pass 2 of rows ra and rb: BF16 P = 2^(s * sc - m) over the picked keys and zero elsewhere, to the end of the tile,
+// run by run. Returns the per-lane sums (first plus second 64 keys of every step).
+DSA_INL dsa_f64x2 dsa_pair_weights(tensor t0, tensor t2, int ra, int rb, int nruns, int tile_len, float sc,
+                                   float64 nma, float64 nmb) {
+  const float64 zf = 0.0f;
+  dsa_sums4 sm = {zf, zf, zf, zf};
+  int c = 0;
+  #pragma clang loop unroll(disable)
+  for (int i = 0; i < nruns; ++i) {
+    const int e = g_run_end[i], kind = g_run_kind[i];
+    if (kind == 1) {
+      sm = dsa_pair_run(t0, t2, ra, rb, c, e, DSA_SM_PARTIAL_MODE, sc, nma, nmb, sm);
+    } else if (kind == 2) {
+      sm = dsa_pair_run(t0, t2, ra, rb, c, e, DSA_ALL, sc, nma, nmb, sm);
+    } else {
+      dsa_pair_zero(t2, ra, rb, c, e);
+    }
+    c = e;
+  }
+  dsa_pair_zero(t2, ra, rb, c, tile_len);
+  dsa_f64x2 res = {sm.a0 + sm.a1, sm.b0 + sm.b1};
+  return res;
+}
+
+// ml row r as the paired path writes it: {m, l, 1, 1}.
+DSA_INL void dsa_store_ml(tensor t3, int r, float64 m, float64 l) {
+  const uint64 lid = g_lid_v;
+  float64 ml = v_f32_sel_eq_u32_b(lid, 0u, m, l);
+  ml = v_f32_sel_eq_u32_b(lid, 2u, (float64)1.0f, ml);
+  ml = v_f32_sel_eq_u32_b(lid, 3u, (float64)1.0f, ml);
+  v_f32_st_tnsr_partial((int5){0, r, 0, 0, 0}, t3, ml, 3, 0, 0);
+}
+
+// Sum of 4 rows (vectors of the two pairs): dual group i holds row i, joined in the order dsa_red joins lane 1, the
+// lane the stats keep. The maximum stays on dsa_red_x2: with a NaN, TPC max depends on the order of its operands, and
+// every lane of the maximum feeds the exp.
+DSA_INL float64 dsa_quad_sum(dsa_f64x2 p01, dsa_f64x2 p23) {
+  const float256 x = {DSA_QUAD_ORDER(p01.a), DSA_QUAD_ORDER(p01.b), DSA_QUAD_ORDER(p23.a), DSA_QUAD_ORDER(p23.b)};
+  return blr4_reduce4(x, g_shuf_v[0], g_shuf_v[1], g_shuf_v[2], 0);
+}
+
+// Rows r, r + 1, r2, r2 + 1 of one query token (r2 = r when only a pair is left: then one pair runs pass 2 and its
+// stats are written twice, with the same bytes). Pass 1 for all 4 rows, the maxima of both pairs side by side, pass 2
+// per pair (in a loop, one compiled copy), then one sum reduction and the stats.
+DSA_INL void dsa_quad_bf16(tensor t0, tensor t2, tensor t3, int r, int r2, int nruns, int tile_len, float sc) {
+  const float64 zf = 0.0f;
+  const dsa_max8 m8 = dsa_quad_max(t0, r, r2, nruns);
+  const dsa_f64x2 mr01 = dsa_red_x2(v_f32_max_b(m8.a0, m8.a1), v_f32_max_b(m8.b0, m8.b1), 0);
+  const dsa_f64x2 mr23 = dsa_red_x2(v_f32_max_b(m8.c0, m8.c1), v_f32_max_b(m8.d0, m8.d1), 0);
+  const float64 ma = v_f32_max_b(mr01.a * sc, PF_NEG_INF_F32), mb = v_f32_max_b(mr01.b * sc, PF_NEG_INF_F32);
+  const float64 mc = v_f32_max_b(mr23.a * sc, PF_NEG_INF_F32), md = v_f32_max_b(mr23.b * sc, PF_NEG_INF_F32);
+  dsa_f64x2 s01 = {zf, zf}, s23 = {zf, zf};
+  const int pairs = (r2 != r) ? 2 : 1;
+  #pragma clang loop unroll(disable)
+  for (int p = 0; p < pairs; ++p) {
+    const int ra = p ? r2 : r;
+    const dsa_f64x2 s = dsa_pair_weights(t0, t2, ra, ra + 1, nruns, tile_len, sc, zf - (p ? mc : ma),
+                                         zf - (p ? md : mb));
+    if (p) s23 = s; else s01 = s;
+  }
+  if (pairs == 1) s23 = s01;
+  const float64 lq = dsa_quad_sum(s01, s23);
+  dsa_store_ml(t3, r, ma, BLR4_BCAST_DG(lq, 0));
+  dsa_store_ml(t3, r + 1, mb, BLR4_BCAST_DG(lq, 1));
+  dsa_store_ml(t3, r2, mc, BLR4_BCAST_DG(lq, 2));
+  dsa_store_ml(t3, r2 + 1, md, BLR4_BCAST_DG(lq, 3));
+}
+#endif  // DSA_SM_QUAD
+
+#ifndef DSA_SM_NO_MAIN  // banz_mme_dsa_softmax_deal_bf16.c brings its own main
 void main(tensor t0,
           tensor t1,
           tensor t2,
@@ -686,11 +946,18 @@ void main(tensor t0,
   int last_q_tok = -2;
   int cached_c_end = 0;
   unsigned int cached_flags = 0u;
+#if DSA_SM_QUAD
+  int cached_runs = 0;
+#endif
 
   #pragma clang loop unroll(disable)
   for (int r = r_beg; r < r_en; ++r) {
     const int q_tok = (q_start <= (0x7FFFFFFF - ql)) ? (q_start + ql) : -1;
     const int can_pair = ((r + 1 < r_en) && (qrem + 1 < q_per_kv)) ? 1 : 0;
+#if DSA_SM_QUAD
+    // Rows r + 2 and r + 3 are the paired path's next pair of the same token.
+    const int can_quad = (can_pair && (r + 3 < r_en) && (qrem + 3 < q_per_kv)) ? 1 : 0;
+#endif
     if (can_pair) {
       qrem += 2;
       if (qrem == q_per_kv) {
@@ -713,6 +980,11 @@ void main(tensor t0,
       }
       cached_c_end = (c_val + 127) & ~127;
       cached_flags = dsa_load_keep(t1, w_base, q_tok, c_val, tile_len);
+#if DSA_SM_QUAD
+      if (!use_f8_qk && (cached_flags & 1u) != 0u) {
+        cached_runs = dsa_build_runs(cached_c_end, (cached_flags >> 1u) & 1u);
+      }
+#endif
     }
 
     // All-zero row fast exit: zero P_tile[r] (and [r+1] if paired) and write {-1e30f, 0, 1, 0} to ml_tile.
@@ -778,6 +1050,20 @@ void main(tensor t0,
       const bfloat128 zb = (bfloat128)(bf16)0.0f;
 
       if (can_pair) {
+#if DSA_SM_QUAD
+        const int r2 = can_quad ? (r + 2) : r;
+        dsa_quad_bf16(t0, t2, t3, r, r2, cached_runs, tile_len, scale_log2e);
+        if (can_quad) {
+          qrem += 2;
+          if (qrem == q_per_kv) {
+            qrem = 0;
+            ++ql;
+          }
+        }
+        r = r2 + 1;
+        continue;
+      }
+#else
         // Dual-row interleaved BF16 hot path: processes heads `r` and `r+1` of the same `q_tok` together
         // (halves `g_keep` VLM reads, hides butterfly reduction latencies, 100% bit-identical to 1-row).
         const dsa_f64x2 mr   = dsa_row_max_raw_x2(t0, r, c_end, all_full);
@@ -920,6 +1206,7 @@ void main(tensor t0,
         ++r;
         continue;
       }
+#endif  // DSA_SM_QUAD
 
       // Compact single-row BF16 fallback (0..1 odd boundary rows per `q_tok` / TPC; keeps `.text` < 44 KiB).
       const float64 m_raw = dsa_red(dsa_row_max_raw(t0, r, c_end, all_full), 0);
@@ -1120,3 +1407,4 @@ void main(tensor t0,
     }
   }
 }
+#endif  // DSA_SM_NO_MAIN

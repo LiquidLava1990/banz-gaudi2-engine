@@ -181,7 +181,7 @@ def test_dry_run_plan_and_dual_step_batch_gate(capsys: pytest.CaptureFixture[str
     rc = at.main(["--dry-run", "--modules", "0,1,2,3", "--batch-size", "1"])
     assert rc == 0
     out = capsys.readouterr().out
-    assert "tmp_dir: /mnt/data2/Deletable Test/banz_autotune" in out
+    assert "tmp_dir: /opt/banz-work" in out
     assert "scal_sweep: mode=binary" in out
     assert "BANZ_LEVER_CHAINED_STEP_ECB" in out
     assert "BANZ_DSV41_CHAIN" in out
@@ -414,7 +414,7 @@ def test_host_guards_dynamic_discovery_and_override(monkeypatch: pytest.MonkeyPa
 
 
 def test_default_tmp_dir_and_chain_toggle() -> None:
-    expected_tmp = "/mnt/data2/Deletable Test/banz_autotune"
+    expected_tmp = "/opt/banz-work"
     assert at.DEFAULT_TMP_DIR == expected_tmp
     assert at.build_arg_parser().parse_args([]).tmp_dir == expected_tmp
 

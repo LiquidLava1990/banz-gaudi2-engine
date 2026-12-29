@@ -20,6 +20,7 @@
 #pragma once
 
 #include "banz/contracts.hpp"
+#include "banz/core/edma_sram_plan.hpp"
 #include "banz/scal_packets.hpp"
 
 #include <algorithm>
@@ -1137,7 +1138,9 @@ struct EdmaStaticEcbResult {
 // Emits verified shadow-persistent DMA_CORE_CTX clears (0xB874, 0xB87C..0xB8B8, 0xB8C8..0xB8D4)
 // before every linear COMMIT = 0x80000001u, optional QMAN MON_ARM + CP_FENCE3 wait, and tail
 // QMAN NOP (EB=1 when active, MB=1, SWTC=1).
-[[nodiscard]] inline bool build_static_qman_5edma_ecb_image(
+namespace detail {
+[[nodiscard]] inline bool build_edma_image_with_pitch(
+    uint64_t lane_pitch,
     const std::vector<PrefetchPayloadItem>& resolved_items,
     uint32_t active_engines,
     uint32_t total_engines,
@@ -1191,6 +1194,8 @@ struct EdmaStaticEcbResult {
             return false;
         }
         for (uint32_t e = 0u; e < item_slices[i].active_engines; ++e) {
+            // Only the opt-in builder passes a nonzero, bounds-checked pitch.
+            item_slices[i].slices[e].hbm_src_va += e * lane_pitch;
             if (item_slices[i].slices[e].bytes > 0ULL) {
                 eng_has_dma[e] = true;
                 ++total_slices;
@@ -1333,6 +1338,17 @@ struct EdmaStaticEcbResult {
     out.total_slices      = total_slices;
     out.total_bytes       = total_bytes;
     return true;
+}
+
+} // namespace detail
+
+[[nodiscard]] inline bool build_static_qman_5edma_ecb_image(
+    const std::vector<PrefetchPayloadItem>& resolved_items,
+    uint32_t active_engines, uint32_t total_engines, uint64_t wr_comp_sob_addr,
+    EdmaQmanSyncMode sync_mode, const EdmaQmanSobWaitSpec* pre_wait,
+    EdmaStaticEcbResult& out, std::string* err = nullptr) {
+    return detail::build_edma_image_with_pitch(0, resolved_items, active_engines, total_engines,
+                                              wr_comp_sob_addr, sync_mode, pre_wait, out, err);
 }
 
 struct VerifiedEdmaTransfer {
@@ -1524,7 +1540,7 @@ struct VerifiedEdmaEcbReport {
 // 5b. PreparedChain SOB/Monitor Headroom & Ping-Pong Producer-Consumer DAG Audit
 // ============================================================================
 
-// [Opus W16 P1-4] Disjoint sm=1 low-pool slot layout:
+// [Review W16 P1-4] Disjoint sm=1 low-pool slot layout:
 //   - Slots 0..3: IsolatedSecondaryComputeStream / CrossStreamSobHandle
 //   - Slot  4:    Path A Wave MME Scheduler-ARC fence (`kDefaultWaveFenceSlotOffset = 4`)
 //   - Slots 5..:  5-EDMA SRAM prefetch SOBs (5..8) and MONs (5..11), strictly disjoint from 0..4!
@@ -1729,6 +1745,72 @@ struct PingPongDagAudit {
 }
 
 // ============================================================================
+// Build once and stage in order under one outer barrier. The caller owns
+// the SM pool and programs one private FENCE3 monitor per EDMA. MME must
+// wait on each step's ready target and signal its matching release target.
+// Counters start at zero and may be reset only after the whole ring retires.
+// A pitched source is prepacked: slice e starts at base + offset + e*pitch.
+// Never infer a color from an ordinary contiguous allocation.
+[[nodiscard]] inline bool build_async_sram_ring_images(
+    const PrefetchRingSchedule& ring, uint32_t total_engines, uint64_t sm,
+    const std::array<uint16_t, kMaxEdmaEngines>& monitors,
+    uint64_t lane_pitch, uint64_t source_span_per_layer,
+    std::vector<EdmaStaticEcbResult>& out, std::string* err = nullptr) {
+    out.clear();
+    auto fail = [&](const char* why) { if (err) *err = why; return false; };
+    if (!::ge::edma_sram::edma_async_sram_from_env()) return fail("async SRAM disabled");
+    if (!verify_zero_sram_aliasing(ring.layout, {}, err)) return false;
+    const auto& cfg = ring.sob_cfg;
+    std::array<uint16_t, 4> ids{cfg.edma_done_sob_bank_a, cfg.edma_done_sob_bank_b,
+                                cfg.mme_release_sob_bank_a, cfg.mme_release_sob_bank_b};
+    std::sort(ids.begin(), ids.end());
+    if (ids.back() >= kMaxHardwareSobId || std::adjacent_find(ids.begin(), ids.end()) != ids.end())
+        return fail("invalid or shared ring SOB");
+    for (const auto& step : ring.steps)
+        if (step.resolved_items.size() != 1 ||
+            step.resolved_items.front().edma_plan.active_engines != kMaxEdmaEngines)
+            return fail("expected one five-way transfer per layer");
+    if (cfg.active_edma_engines != kMaxEdmaEngines ||
+        cfg.mme_completions_per_layer != 2 || !verify_ping_pong_sob_dag(ring).ok ||
+        !sm || (sm & 0xffffu) || sm > UINT64_MAX - kG2SmMonConfigOff ||
+        lane_pitch % kEdmaQmanAlignBytes || lane_pitch > source_span_per_layer / 4)
+        return fail("invalid async SRAM ring geometry or sync configuration");
+    for (size_t e = 0; e < monitors.size(); ++e)
+        if (monitors[e] >= 2048 || std::find(monitors.begin(), monitors.begin() + e, monitors[e]) != monitors.begin() + e)
+            return fail("invalid or shared EDMA monitor");
+
+    std::vector<EdmaStaticEcbResult> images(ring.steps.size());
+    for (size_t i = 0; i < ring.steps.size(); ++i) {
+        const auto& step = ring.steps[i];
+        if (step.edma_signal_done.increment != kMaxEdmaEngines || step.mme_signal_release.increment != 2)
+            return fail("ring completion count mismatch");
+        const auto& item = step.resolved_items.front();
+        if (item.hbm_src_va % kEdmaQmanAlignBytes || item.hbm_src_va > UINT64_MAX - source_span_per_layer ||
+            (lane_pitch && lane_pitch < item.bytes) || item.bytes > source_span_per_layer - 4 * lane_pitch)
+            return fail("invalid prepacked HBM source span");
+        const auto& dep = step.edma_wait_mme_release;
+        const EdmaQmanSobWaitSpec wait{dep.enabled, sm, monitors, dep.sob_id, static_cast<uint16_t>(dep.target)};
+        const uint64_t done = sm + 4ULL * step.edma_signal_done.sob_id;
+        auto& image = images[i];
+        if (!detail::build_edma_image_with_pitch(lane_pitch, step.resolved_items, kMaxEdmaEngines,
+                total_engines, done, EdmaQmanSyncMode::MonotonicSobMon, &wait, image, err)) return false;
+        const auto audit = verify_static_qman_5edma_ecb_image(image, &ring.layout, step.bank_idx);
+        const uint32_t waits = dep.enabled ? kMaxEdmaEngines : 0u;
+        if (!audit.ok || audit.total_bytes != item.bytes || audit.transfers.size() != kMaxEdmaEngines ||
+            audit.mon_arms_found != waits || audit.fence_waits_found != waits)
+            return fail("async SRAM ECB or release fence mismatch");
+        uint64_t offset = 0;
+        for (const auto& t : audit.transfers) {
+            if (t.src_va != item.hbm_src_va + offset + t.engine_id * lane_pitch ||
+                t.dst_va != item.sram_va + offset || t.wr_comp_addr != done || t.wr_comp_wdata != kDefaultSobIncOne)
+                return fail("async SRAM transfer address or signal mismatch");
+            offset += t.bytes;
+        }
+    }
+    out.swap(images);
+    return true;
+}
+
 // 5c. Qwen4-35B-A3B 40-Layer Non-Aliasing Decode Prefetch Plan Builder
 // ============================================================================
 

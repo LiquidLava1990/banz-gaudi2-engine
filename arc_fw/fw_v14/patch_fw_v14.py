@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Deterministic binary patcher for fw_v1.4 (Anti-Starvation ABI v5) MME Engine ARC FW.
-Strictly CPU-only: NEVER overwrites production /mnt/fastmodels/banz-f1/build!
+Strictly CPU-only: NEVER overwrites production /opt/banz-f1/build!
 """
 import argparse
 import hashlib
@@ -31,8 +31,8 @@ def sha256_bytes(b: bytes) -> str:
 
 def main() -> int:
     ap = argparse.ArgumentParser()
-    ap.add_argument("--build", default="/mnt/data2/Deletable Test/gemini/fw_v14_build")
-    ap.add_argument("--stage", default="/mnt/data2/Deletable Test/gemini/fw_v14_stage")
+    ap.add_argument("--build", default="/opt/banz-work")
+    ap.add_argument("--stage", default="/opt/banz-work")
     ap.add_argument("--stock", default="")
     args = ap.parse_args()
 

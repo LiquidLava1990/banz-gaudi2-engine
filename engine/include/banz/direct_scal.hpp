@@ -5,6 +5,7 @@
 #include "banz/bnzw_loader.hpp"
 #include "banz/c_abi.h"
 #include "banz/contracts.hpp"
+#include "banz/core/edma_sram_plan.hpp"
 #include "banz/hw_direct_scal.hpp"
 #include "banz/kv_int4.hpp"
 #include "banz/layer_graph.hpp"
@@ -18,14 +19,47 @@
 #include <memory>
 #include <string>
 #include <thread>
+#include <vector>
 
 namespace ge {
+
+namespace edma_sram {
+
+// A rank-local sequence of dense, immutable, packed weights. The caller
+// owns the arena and all tensor bindings until the last synchronous join.
+struct DenseOp {
+    uint32_t dispatch{};
+    MmeDescriptorTemplate desc;
+    uint64_t a{}, b{}, c{};
+    bool operator==(const DenseOp&) const = default;
+};
+
+struct LiveRun {
+    std::vector<DenseOp> ops;
+    std::vector<PreparedLaunch> mme, copies;
+    uint64_t first{}, epoch{};
+    size_t next{};
+    bool ready{}, reported{};
+};
+
+// One outstanding run per card. An empty result before any compute submit
+// leaves normal dispatch intact. An error after submission ends the step.
+std::shared_ptr<LiveRun> prepare_live_run(DirectScalCard&, LiveWindows,
+                                         std::vector<DenseOp>, uint32_t prompt_rows,
+                                         std::string* err);
+bool issue_live_pair(DirectScalCard&, LiveRun&, size_t index, std::string* err);
+
+} // namespace edma_sram
 
 // The module of `rank` in BANZ_ALLOWED_MODULES (default DirectScalCard::kDefaultAllowedModules), fail-closed: an
 // empty or unparsable list, or a rank past its end, is refused with the reason in `err`.
 bool resolve_module_id_for_rank(uint32_t rank, uint32_t& out_module_id, std::string& err);
-// Uploads every loaded canonical kernel of `reg` into one HBM arena of `card`, registers each image at its VA and
-// invalidates the TPC I-cache; `out_arena` owns the text (free_hbm when done).
+// With BANZ_CORE_OPEN_FIRST=1: opens the cards of ranks 0 to `world` - 1 now, before the ranks start (core/cards_first.hpp),
+// so that no rank's host pool takes the memory another card's open needs. True and nothing done with the switch off.
+bool open_rank_cards_first(uint32_t world, std::string& err);
+// Uploads every loaded canonical kernel of `reg` into one HBM arena of `card` through the common code upload
+// (banz/tpc_code_upload.hpp, loader "registry"), registers each image at its VA and invalidates the TPC I-cache;
+// `out_arena` owns the text (free_hbm when done).
 bool upload_tpc_registry_to_hbm(DirectScalCard& card, TpcKernelRegistry& reg, HbmAlloc& out_arena,
                                 std::string* err_msg);
 

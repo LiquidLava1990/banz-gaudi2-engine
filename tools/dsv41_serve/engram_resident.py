@@ -77,12 +77,23 @@ class Progress:
         return time.monotonic() - self.t0
 
 
-def mem_available(path="/proc/meminfo"):
+def meminfo_field(name, path="/proc/meminfo"):
     with open(path) as f:
         for line in f:
-            if line.startswith("MemAvailable:"):
+            if line.startswith(name + ":"):
                 return int(line.split()[1]) * 1024
-    raise Refused("no MemAvailable line in %s" % path)
+    raise Refused("no %s line in %s" % (name, path))
+
+
+def mem_available(path="/proc/meminfo"):
+    return meminfo_field("MemAvailable", path)
+
+
+def unlocked_need(size, locked):
+    """Bytes a new lock holder takes from MemAvailable. Every runner maps and locks the same read only file, so the
+    pages another runner already holds locked are in RAM once; only the rest is new need.
+    Assumes host Mlocked is the table's locked pages: nothing else on the host locks memory (12-23: 198,023,528 kB locked, 198,005,896 kB of it the table)."""
+    return size - min(max(locked, 0), size)
 
 
 def tmpfs_free_bytes(path):
@@ -254,16 +265,18 @@ def lock_all(libc, base, size, threads, every):
     return prog.seconds()
 
 
-def hold(path, threads=8, once=False, every=5.0, floor=None, available=None):
+def hold(path, threads=8, once=False, every=5.0, floor=None, available=None, locked=0):
     """Pins PATH in RAM; prints "resident BYTES SECS" on stdout when done. Returns 0 (or never, unless once).
 
-    `floor` (lock mode, the disk file's page cache): refuse when pinning would leave less host MemAvailable. Not
-    for a staged tmpfs copy, whose pages already left MemAvailable when stage checked the floor."""
+    `floor` (lock mode, the disk file's page cache): refuse when pinning would leave less host MemAvailable, counting
+    only the bytes no runner has locked yet (host Mlocked). Not for a staged tmpfs copy, whose pages already left
+    MemAvailable when stage checked the floor. `available` and `locked` stand in for /proc/meminfo in tests."""
     if not os.path.isfile(path) or os.path.getsize(path) == 0:
         raise Refused("table %s is missing or empty" % path)
     size = os.path.getsize(path)
     if floor is not None:
-        check_room(size, mem_available() if available is None else available, floor, size)
+        avail, held = (mem_available(), meminfo_field("Mlocked")) if available is None else (available, locked)
+        check_room(unlocked_need(size, held), avail, floor, size)
     libc = load_libc()
     if not once:
         libc.prctl(PR_SET_PDEATHSIG, signal.SIGTERM, 0, 0, 0)

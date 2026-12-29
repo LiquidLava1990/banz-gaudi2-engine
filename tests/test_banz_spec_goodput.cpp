@@ -2,7 +2,7 @@
 // DeepSeek V4.1 Flash 1214 (TP8, 3 MTP layers) shapes. Step time lines are seeded from GLM measurements at 100K
 // (1 lane: 38 ms plus 1.1 ms per extra row; 8 lanes: 53 ms plus 2.1 ms per extra row). Returns 0 on PASS.
 
-#include "banz/spec_goodput.hpp"
+#include "banz/core/drafts/spec_goodput.hpp"
 
 #include <algorithm>
 #include <cmath>

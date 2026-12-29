@@ -107,7 +107,7 @@ void copy_space(const IndexSpace& s, ge::TpcLaunchParams& out) noexcept {
     }
 }
 
-// Best single-wave tiling search shared by both Qwen choosers (bonus off = banz_wy::balance_grid_2d).
+// Best single-wave tiling search shared by both choosers (bonus off = banz_wy::balance_grid_2d).
 void best_single_wave(uint32_t g0, uint32_t g1, uint32_t cap, bool bonus_on, uint32_t& b0, uint32_t& b1) noexcept {
     auto is_pow2 = [](uint32_t v) noexcept { return v > 0u && (v & (v - 1u)) == 0u; };
     uint64_t best_work = UINT64_MAX;
@@ -338,6 +338,9 @@ void choose_boxes(BoxPolicy policy, uint32_t g0, uint32_t g1, uint32_t& b0, uint
                   uint32_t target_boxes) noexcept {
     if (policy == BoxPolicy::GlmDoubling) {
         glm_doubling(g0, g1, b0, b1, target_boxes);
+    } else if (policy == BoxPolicy::RowWave) {
+        b0 = 1u;
+        b1 = std::max(1u, ceil_div(g1, std::max(1u, target_boxes / std::max(1u, g0))));
     } else {
         qwen_fast(g0, g1, b0, b1, target_boxes);
     }

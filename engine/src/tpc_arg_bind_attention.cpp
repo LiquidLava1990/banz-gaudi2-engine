@@ -109,7 +109,7 @@ void rule_mla_dsa_attn_decode(Rule& r) {
     r.t("seq_meta", tensor_2d(0, kI32, 4u, mb));
     r.t("mask_or_indices", tensor_2d(0, kI32, mode == 3 ? ap->sparse_topk : 4u, mb)); // a view sets width
     if (!bind_decode_outputs(r, unnorm, decode_box(r, mode, v_width, heads, mb), heads, mb)) return;
-    r.f32("scale", 1.0f / std::sqrt(static_cast<float>(std::max(1u, ap->head_dim))));
+    r.f32("scale", ap->query_scale / std::sqrt(static_cast<float>(std::max(1u, ap->head_dim))));
     r.i32("mask_mode", mode);
     r.i32("sliding_window", static_cast<int32_t>(ap->sliding_window));
     r.i32("diff_block_size", static_cast<int32_t>(mode == 3 ? std::max(1u, ap->block_diffusion_size)
@@ -127,6 +127,124 @@ void rule_mla_dsa_attn_decode(Rule& r) {
     r.f32("softcap", 0.0f);
     const bool quad = heads >= 4u && heads % 4u == 0u && uint64_t(mb) * (heads / 4u) >= 24u;
     r.space({heads, mb, 1u}, {quad ? 4u : 1u, 1u, 1u});
+}
+
+// kernels/src/banz_ring_kv_write_fp4.c: a key head's row of a step row is a row of the launch; `at` leads each to its page.
+void rule_ring_kv_write(Rule& r) {
+    const auto* wp = r.payload<ge::OpKvWritePayload>();
+    if (wp == nullptr || wp->width != 128u) return r.fail("needs an OpKvWrite node of heads of 128");
+    r.t("src", tensor_2d(0, kBf16, 128u, r.in.rows));
+    r.t("at", tensor_2d(0, kI32, 2u, r.in.rows));
+    r.view("dst");
+    r.space({r.in.rows, 1u, 1u}, {row_box(r.in.rows), 1u, 1u});
+}
+
+// kernels/src/banz_ring_attn_f8_bf16.c over 4 bit pages (banz_ring_attn_fp4_bf16): one pass of a kRingAttnKernel node,
+// over the keys or (OpAttentionPayload::merge) joining the splits. The provider gives the pages, the block table and the
+// facts `ring` (blocks a chat's ring holds, 0 on a full layer) and `splits`. A box is four query heads.
+void rule_ring_attn(Rule& r) {
+    const auto* ap = r.payload<ge::OpAttentionPayload>();
+    if (ap == nullptr) return r.fail("needs an OpAttention node");
+    const uint32_t heads = ap->num_q_heads_local, rows = r.in.rows, splits = r.fact_u32("splits", 0u);
+    const uint32_t kv = std::max(1u, ap->num_kv_heads_local);
+    if (heads == 0u || heads % 4u != 0u || (heads / kv) % 4u != 0u || ap->head_dim != 128u) {
+        return r.fail("the ring attention reads heads of 128, whole groups of four a key head");
+    }
+    if (splits < 2u) return r.fail("the ring attention needs the fact 'splits', at least 2: a merge pass follows");
+    const TensorArg *k = r.peek("k"), *v = r.peek("v");
+    if (k == nullptr || v == nullptr) return r.fail("tensor 'k' needs a view (its layout is owned by the executor)");
+    r.t("q", tensor_3d(0, kBf16, 128u, heads, rows));
+    r.view("k");
+    r.view("v");
+    r.t_fixed("k_scales", *k);  // the pages hold their scales
+    r.t_fixed("v_scales", *v);
+    r.view("table");
+    r.t("meta", tensor_2d(0, kI32, 4u, rows));
+    r.t("part", tensor_4d(0, kF32, 128u, heads, rows, splits));
+    r.t("stat", tensor_4d(0, kF32, 128u, heads / 4u, rows, splits));
+    r.t("out", tensor_3d(0, kBf16, 128u, heads, rows));
+    r.f32_fixed("scale", ap->query_scale / std::sqrt(static_cast<float>(ap->head_dim)));
+    r.i32_fixed("mode", ap->merge ? 1 : 0);
+    r.i32_fixed("window", static_cast<int32_t>(ap->sliding_window));
+    r.i32("ring", 0);
+    r.i32_fixed("kv_heads", static_cast<int32_t>(kv));
+    r.i32("splits", static_cast<int32_t>(splits));
+    r.space({heads, rows, ap->merge ? 1u : splits}, {4u, 1u, 1u});
+}
+
+// The decode launch that also multiplies the output by sigmoid(gate), one value a query value (MLA_OUT_GATE build).
+void rule_mla_dsa_attn_decode_gated(Rule& r) {
+    rule_mla_dsa_attn_decode(r);
+    const auto* ap = r.payload<ge::OpAttentionPayload>();
+    if (!ap || !r.error.empty()) return;
+    constexpr uint32_t kSoftcapFlag = 1u << 17;
+    if (r.fact_u32("emit_unnormalized", ap->emit_unnormalized ? 1u : 0u) != 0u) return r.fail("the gated build has no split form");
+    if ((r.fact_u32("flags", 0u) & kSoftcapFlag) != 0u) return r.fail("the gated build has no scores cap");
+    const uint32_t   width = cache_row_width(r.peek("v_cache"), ap->head_dim);
+    const TensorArg* gate  = r.peek("gate");
+    if (gate && gate->dtype != kBf16) return r.fail("tensor 'gate' must be BF16");
+    if (!view_covers(r, "gate", gate, {width, ap->num_q_heads_local, r.in.seqs})) return;
+    r.t("gate", tensor_3d(0, kBf16, width, ap->num_q_heads_local, r.in.seqs));
+}
+
+constexpr uint32_t kHeadRow = 128u;  // the head row of kernels/src/banz_head_norm_rope_bf16.c
+
+// Head rows {128, heads, rows}: the table's view when it holds them, else dense at the given address.
+bool bind_head_rows(Rule& r, const char* name, uint32_t heads) {
+    const TensorArg* v = r.peek(name);
+    if (v && (v->dtype != kBf16 || v->size[0] != kHeadRow || v->size[1] != heads || v->size[2] < r.in.rows)) {
+        r.fail(std::string("tensor '") + name + "' must be BF16 {128, " + std::to_string(heads) + ", rows}");
+        return false;
+    }
+    r.t(name, tensor_3d(0, kBf16, kHeadRow, heads, r.in.rows));
+    return true;
+}
+
+// A KV ring {128 x KV heads, ring rows, 1, chat slots}.
+bool bind_ring(Rule& r, const char* name, uint32_t heads) {
+    const TensorArg* v = r.peek(name);
+    if (!v || v->dtype != kBf16 || v->size[0] != kHeadRow * heads || v->size[1] == 0u || v->size[2] != 1u) {
+        r.fail(std::string("tensor '") + name + "' must be a BF16 ring view {" + std::to_string(kHeadRow * heads) +
+               ", ring rows, 1, chat slots}");
+        return false;
+    }
+    r.view(name);
+    return true;
+}
+
+// The K and V ring writes in the same launch. The kernel reads the ring size from k_ring, so both must have one.
+void bind_head_rings(Rule& r, uint32_t heads) {
+    const TensorArg *k = r.peek("k_ring"), *v = r.peek("v_ring");
+    if (!bind_ring(r, "k_ring", heads) || !bind_ring(r, "v_ring", heads) || !bind_head_rows(r, "v", heads)) return;
+    if (k->size[1] != v->size[1] || k->size[3] != v->size[3]) return r.fail("k_ring and v_ring must have one size");
+    r.t("row_slots", tensor_1d(0, kI32, r.in.rows));
+    r.t_fixed("k_out", *r.peek("k_ring"));  // not read: the ring takes its place
+}
+
+// Weightless q and k norm, the rope turn and, with ring views, the KV write (kernels/src/banz_head_norm_rope_bf16.c).
+void rule_head_norm_rope(Rule& r) {
+    const auto* ap = r.payload<ge::OpAttentionPayload>();
+    if (!ap || ap->head_dim != kHeadRow) return r.fail("needs an OpAttention node with head rows of 128");
+    const uint32_t hq = ap->num_q_heads_local, hk = std::max(1u, ap->num_kv_heads_local), rows = r.in.rows;
+    if (!bind_head_rows(r, "q", hq) || !bind_head_rows(r, "k", hk) || !bind_head_rows(r, "q_out", hq)) return;
+    const bool ring = r.peek("k_ring") != nullptr || r.peek("v_ring") != nullptr;
+    if (ring) {
+        bind_head_rings(r, hk);
+    } else if (bind_head_rows(r, "k_out", hk)) {
+        r.max_tensors(6u);
+    }
+    if (!r.error.empty()) return;
+    r.t("positions", tensor_1d(0, kI32, rows));
+    const TensorArg* table = r.peek("table");
+    if (ap->has_rope && (!table || table->dtype != kF32 || table->size[0] != kHeadRow)) {
+        return r.fail("tensor 'table' needs a view: FP32 {128, positions}");
+    }
+    r.t_fixed("table", table ? *table : tensor_2d(0, kF32, kHeadRow, 1u));  // not read without a turn
+    r.f32("epsilon", ap->head_norm_eps);
+    r.i32_fixed("turn", ap->has_rope ? 1 : 0);
+    r.i32_fixed("ring", ring ? 1 : 0);
+    const uint32_t heads = hq + hk, parts = std::max(1u, 24u / std::max(1u, rows));  // whole groups of four a member
+    r.space({heads, rows, 1u}, {std::min(heads, ceil_div(ceil_div(heads, parts), 4u) * 4u), row_box(rows), 1u});
 }
 
 // False after refusing a win_cache view that cannot hold the ring the split reads: BF16 {>= head_dim, >= the list
@@ -281,6 +399,23 @@ void rule_moe_router_topk(Rule& r) {
     r.space({t, 1u, 1u}, {row_box(t), 1u, 1u});
 }
 
+// The input rows of the routed experts to FP8 with a scale a row (kernels/src/banz_decode_slim_swiglu_f8.c, mode 2,
+// quant only: t_weight is not read and binds one vector). The other modes have no rule.
+void rule_slim_quant(Rule& r) {
+    const uint32_t h = r.in.hidden, t = r.in.rows;
+    if (h == 0u) return r.fail("needs the hidden size");
+    r.t("t_in", tensor_2d(0, kBf16, h, t));
+    r.t("t_weight", tensor_1d(0, kBf16, 128u));
+    r.t("t_out_f8", tensor_2d(0, kU8, h, t));
+    r.t("t_scales", tensor_1d(0, kF32, t));
+    r.i32_fixed("mode", 2);
+    r.f32_fixed("param0", 0.0f);
+    r.f32_fixed("param1", 0.0f);
+    r.f32_fixed("param2", 0.0f);
+    r.i32_fixed("num_rows", static_cast<int32_t>(t));
+    r.space({t, 1u, 1u}, {row_box(t), 1u, 1u});
+}
+
 // MXFP4 expert unpack into SRAM (kernels/src/banz_mxfp4_weight_unpack_sram.c:35): K/256 tiles x N cols.
 // The kernel unpacks whole 256 wide tiles only. K = n x 256 + 64 (the w2 of a TP-sharded MoE pack, 576) binds its
 // true shapes so the step plan sizes and an overlay can read the tile's addresses, with num_tiles_k the whole tiles:
@@ -383,9 +518,15 @@ void rule_mhc_ms_post(Rule& r) {
 void register_attention_rules(std::map<std::string, RuleFn, std::less<>>& t) {
     t["mla_dsa_attn_decode_bf16"]      = rule_mla_dsa_attn_decode;
     t["mla_dsa_attn_decode_sink_bf16"] = rule_mla_dsa_attn_decode_sink;
+    t[ge::kRingAttnKernel]             = rule_ring_attn;
+    t[ge::kRingWriteKernel]            = rule_ring_kv_write;
+    t[ge::kAttnDecodeGatedKernel]      = rule_mla_dsa_attn_decode_gated;
+    t[ge::kHeadNormRopeKernel]         = rule_head_norm_rope;
     t["indexer_score_bf16"]            = rule_indexer_score;
     t["dsa_kpool_topk_bf16"]           = rule_dsa_kpool_topk;
     t["moe_router_topk_bf16"]          = rule_moe_router_topk;
+    t["banz_moe_router_topk_fast_bf16"] = rule_moe_router_topk;
+    t["banz_decode_slim_swiglu_f8"]    = rule_slim_quant;
     t["banz_mxfp4_weight_unpack_sram"] = rule_mxfp4_unpack;
     t["mhc_sinkhorn_f32"]              = rule_mhc_sinkhorn;
     t["mhc_collapse_bf16"]             = rule_mhc_collapse;

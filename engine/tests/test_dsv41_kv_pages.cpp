@@ -1,8 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
-// DeepSeek V4.1 chats over shared KV pages: tools/banz_dsv41_kv_pages.hpp, tools/banz_dsv41_serve.hpp, and
+// DeepSeek V4.1 chats over shared KV pages: engine/include/banz/core/kv_pages.hpp, tools/banz_dsv41_serve.hpp, and
 // dw::slot_tables' SlotPages. The card is a map of pool block to the chat and token block that last wrote it, so a
 // chat that reads another chat's block, or a block it never wrote, is caught without a card.
-#include "banz_dsv41_kv_pages.hpp"
 #include "banz_dsv41_serve.hpp"
 #include "banz/dsv41_views.hpp"
 
@@ -360,7 +359,6 @@ void check_serve_trim_and_lru_eviction() {
         cfg.max_positions             = kServePos;
         cfg.solo_prefill_budget       = 256u;
         cfg.concurrent_prefill_budget = 256u;
-        cfg.indexer_active            = true;
         sv::BatchLoop loop(stepper, wire, inbox, kServeVocab, cfg);
 
         stepper.eos_at_pos[1000u] = 64;
@@ -389,7 +387,6 @@ void check_serve_trim_and_lru_eviction() {
         cfg.max_positions             = kServePos;
         cfg.solo_prefill_budget       = 512u;
         cfg.concurrent_prefill_budget = 512u;
-        cfg.indexer_active            = true;
         sv::BatchLoop loop(stepper, wire, inbox, kServeVocab, cfg);
 
         // Populate slots 0..3 concurrently (1 + 2 + 2 + 2 = 7 pages <= 8) with staggered finish times: 0 < 1 < 2 < 3.
@@ -455,7 +452,6 @@ void check_serve_queue_when_full_and_cancel_mid_prefill() {
         cfg.max_positions             = kServePos;
         cfg.solo_prefill_budget       = 256u;
         cfg.concurrent_prefill_budget = 256u;
-        cfg.indexer_active            = true;
         sv::BatchLoop loop(stepper, wire, inbox, kServeVocab, cfg);
 
         // Each request needs 3 pages (160 + 180 + 16 = 356 -> 3p). Two fit (6p used, 2p free); 3rd must queue!
@@ -496,7 +492,6 @@ void check_serve_queue_when_full_and_cancel_mid_prefill() {
         cfg.solo_prefill_budget       = 64u;
         cfg.concurrent_prefill_budget = 64u;
         cfg.max_slot_prefill_chunk    = 64u;  // 200-token prompt takes 4 prefill chunks (64+64+64+8)
-        cfg.indexer_active            = true;
         sv::BatchLoop loop(stepper, wire, inbox, kServeVocab, cfg);
 
         // Req 20 (4p) + Req 21 (4p) fill 8/8 pages; Req 22 (3p) queues.

@@ -5,8 +5,7 @@
 //   2. 100% bit-exact (0-bit diff) GLM-5.3 fused gate_up + down repack vs live runner online math,
 //      strict CRC32 (`verify_cpu(true)`), `is_c2_prepacked`, and zero-copy `try_load_c2_prepacked`.
 //   3. 100% bit-exact (0-bit diff) Qwen4 n_fastest gate/up/down repack vs live runner Phase B math,
-//      MTP expert preservation, Engram metadata preservation, strict CRC32, `is_c2_prepacked`, and
-//      Qwen4 `try_load_c2_prepacked`.
+//      MTP expert preservation, Engram metadata preservation, strict CRC32 and `is_c2_prepacked`.
 //   4. Fail-closed negative cases: truncated file, bad magic, bad TOC CRC32, wrong scale shape,
 //      legacy K-fastest rejection, forged c2 flag without scale tensors, double-repack refusal,
 //      in-place overwrite refusal, non-contiguous GLM-5.3 gate+up refusal.
@@ -574,7 +573,7 @@ int test_glm53_roundtrip_and_instant_boot(const fs::path& tmp_dir) {
 // -----------------------------------------------------------------------------
 // Test 3: Synthetic mini Qwen4 TP1 pack (non-fused + Engram + MTP preservation)
 // -----------------------------------------------------------------------------
-int test_qwen4_roundtrip_and_instant_boot(const fs::path& tmp_dir) {
+int test_qwen4_roundtrip(const fs::path& tmp_dir) {
     constexpr uint32_t kNumLayers  = 2u;
     constexpr uint32_t kNumExperts = 4u;
     constexpr uint32_t kH          = 2048u;
@@ -707,27 +706,7 @@ int test_qwen4_roundtrip_and_instant_boot(const fs::path& tmp_dir) {
               "Qwen4 Phase B fast memcpy of prepacked gate+up diverged from online work.kind==3!");
     }
 
-    // Test Stage-2 instant-boot hook `try_load_c2_prepacked` (Qwen4 mmap -> H2D callback overload)
-    const uint64_t gu_vas[kNumLayers] = {0x20000000ULL, 0x20010000ULL};
-    const uint64_t dn_vas[kNumLayers] = {0x20008000ULL, 0x20018000ULL};
-    std::unordered_map<uint64_t, std::vector<uint8_t>> mock_hbm;
-    auto mock_h2d = [&](uint64_t dst_va, const void* src, uint64_t nbytes) -> bool {
-        auto& v = mock_hbm[dst_va];
-        v.resize(static_cast<size_t>(nbytes));
-        std::memcpy(v.data(), src, static_cast<size_t>(nbytes));
-        return true;
-    };
-    bool c2_rescaled = false;
-    CHECK(banz_c2_pack::try_load_c2_prepacked(
-              c2_loader, c2_payload, c2_loader.header().data_bytes,
-              kNumLayers, kNumExperts, kH, kI, gu_vas, dn_vas, mock_h2d, c2_rescaled, &err),
-          err.c_str());
-    CHECK(c2_rescaled, "Qwen4 try_load_c2_prepacked did not set c2_rescaled=true");
-    CHECK(mock_hbm.size() == 4u, "expected 2 layers x 2 uploaded c2 scale buffers");
-    CHECK(mock_hbm[gu_vas[0]].size() == size_t(kNumExperts) * (2u * kIb) * 4u, "uploaded gu c2 scale size mismatch");
-    CHECK(mock_hbm[dn_vas[0]].size() == size_t(kNumExperts) * kHb * 4u, "uploaded dn c2 scale size mismatch");
-
-    std::printf("[PASS] test_qwen4_roundtrip_and_instant_boot (0-bit diff, MTP/Engram preserved, instant-boot)\n");
+    std::printf("[PASS] test_qwen4_roundtrip (0-bit diff, MTP/Engram preserved)\n");
     return 0;
 }
 
@@ -889,7 +868,7 @@ int test_error_and_fail_closed_cases(const fs::path& tmp_dir) {
               "non-contiguous gate+up must fail closed for GLM-5.3 fused repack");
     }
 
-    // 4i. Corrupted source MoE expert byte -> repacker MUST fail closed on source CRC32 (Opus W22 P1-1!)
+    // 4i. Corrupted source MoE expert byte -> repacker MUST fail closed on source CRC32 (Review W22 P1-1!)
     {
         std::vector<SynthTensor> src_t;
         const std::string ep = "model.language_model.layers.0.mlp.experts.0.";
@@ -941,22 +920,27 @@ int main(int argc, char** argv) {
         tmp_dir = fs::path(argv[1]);
     } else {
 #if defined(_WIN32)
-        tmp_dir = fs::path("C:/AI Test/Gemini Test/Temporary/w22_build123/part1/unit_tmp");
+        tmp_dir = fs::path("./build/scratch");
 #else
-        tmp_dir = fs::path("/mnt/data2/Deletable Test/gemini/w22_build123/part1/unit_tmp");
+        tmp_dir = fs::path("/opt/banz-work");
 #endif
     }
+    // Every run writes into its own subfolder, cleared first: the outputs of an earlier run in the same folder made the
+    // dry-run and overwrite checks fail on every rerun. Only this subfolder is removed, never the folder given.
+    tmp_dir /= "repack_run";
     std::error_code ec;
-    fs::create_directories(tmp_dir, ec);
+    fs::remove_all(tmp_dir, ec);
+    if (!ec) fs::create_directories(tmp_dir, ec);
     if (ec) {
-        std::fprintf(stderr, "[FAIL] cannot create temp dir %s: %s\n", tmp_dir.string().c_str(), ec.message().c_str());
+        std::fprintf(stderr, "[FAIL] cannot clear and create temp dir %s: %s\n", tmp_dir.string().c_str(),
+                     ec.message().c_str());
         return 1;
     }
 
     int rc = 0;
     rc |= test_fp8_rne_parity();
     if (rc == 0) rc |= test_glm53_roundtrip_and_instant_boot(tmp_dir);
-    if (rc == 0) rc |= test_qwen4_roundtrip_and_instant_boot(tmp_dir);
+    if (rc == 0) rc |= test_qwen4_roundtrip(tmp_dir);
     if (rc == 0) rc |= test_error_and_fail_closed_cases(tmp_dir);
 
     if (rc == 0) {

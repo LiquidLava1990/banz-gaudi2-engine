@@ -10,7 +10,7 @@ library only (fast enough for CI in < 2s):
    caller references (engine/src/, tools/banz_*).
    Statuses: WIRED_LIVE, REGISTERED_ONLY, ORPHAN_LIMBO.
 
-2. Rust Server Modules (server/src/*.rs):
+2. Rust Server Modules (server/src/*.rs and server/src/addons/<model>/*.rs):
    Checks module declaration in server/src/lib.rs or server/src/main.rs AND
    production (non-cfg(test)) reference in http_server.rs, main.rs, or
    runner_bridge.rs (not merely re-exported in lib.rs).
@@ -46,6 +46,7 @@ import sys
 import time
 import tokenize
 from dataclasses import dataclass, field
+from functools import lru_cache
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Set, Tuple
 
@@ -432,6 +433,7 @@ def _collect_kernel_cpp_candidates(repo: Path) -> List[Path]:
             for p in sorted(tools_dir.glob("banz_*"))
             if p.is_file() and p.suffix in CPP_EXTENSIONS and p.name != "banz_gen_kernel_layouts.cpp"
         )
+    candidates.extend(_iter_repo_files(repo, ("addons",), CPP_EXTENSIONS))
     return candidates
 
 
@@ -569,6 +571,16 @@ def _parse_rust_declarations(text: str) -> Dict[str, bool]:
     return decls
 
 
+def _parse_rust_path_modules(text: str) -> Dict[str, str]:
+    """Return {path under server/src: module_name} for `#[path = "..."] mod foo;` declarations."""
+    paths: Dict[str, str] = {}
+    for m in _RUST_MOD_DECL_RE.finditer(strip_rust_comments(text)):
+        hit = re.search(r'#\[path\s*=\s*"([^"]+)"\]', m.group("attrs") or "")
+        if hit:
+            paths[hit.group(1)] = m.group("name")
+    return paths
+
+
 def _extract_reexport_symbols(items_raw: str) -> Set[str]:
     stripped = items_raw.strip()
     if stripped.startswith("{") and stripped.endswith("}"):
@@ -605,6 +617,7 @@ class _RustAuditContext:
     main_decls: Dict[str, bool]
     lib_reexports: Dict[str, Set[str]]
     entrypoint_tokens: Dict[str, Set[str]]
+    path_modules: Dict[str, str] = field(default_factory=dict)
 
 
 def _load_rust_entrypoint_tokens(server_src: Path) -> Dict[str, Set[str]]:
@@ -653,8 +666,8 @@ def _rust_module_status(
 def _classify_rust_module(
     rf: Path, repo: Path, ctx: _RustAuditContext
 ) -> Dict[str, Any]:
-    stem = rf.stem
     rel = _rel_posix(rf, repo)
+    stem = ctx.path_modules.get(_rel_posix(rf, repo / "server" / "src"), rf.stem)
 
     if stem in ("lib", "main"):
         return {
@@ -708,7 +721,8 @@ def audit_rust_modules(repo: Path) -> List[Dict[str, Any]]:
     if not server_src.is_dir():
         return []
 
-    rs_files = sorted(server_src.glob("*.rs"))
+    # The add-on modules (server/src/addons/<model>/*.rs) are declared in lib.rs with a #[path] attribute.
+    rs_files = sorted(server_src.glob("*.rs")) + sorted((server_src / "addons").rglob("*.rs"))
     if not rs_files:
         return []
 
@@ -722,12 +736,13 @@ def audit_rust_modules(repo: Path) -> List[Dict[str, Any]]:
         main_decls=_parse_rust_declarations(main_text),
         lib_reexports=_parse_rust_reexports(lib_text),
         entrypoint_tokens=_load_rust_entrypoint_tokens(server_src),
+        path_modules={**_parse_rust_path_modules(main_text), **_parse_rust_path_modules(lib_text)},
     )
     return [_classify_rust_module(rf, repo, ctx) for rf in rs_files]
 
 
 # ---------------------------------------------------------------------------
-# Audit 3: C++ Runner Driver Headers (tools/banz_*_*.hpp)
+# Audit 3: C++ Runner Driver Headers (tools/banz_*_*.hpp and addons/<model>/runner/banz_*_*.hpp)
 # ---------------------------------------------------------------------------
 
 
@@ -736,12 +751,19 @@ def _extract_includes(path: Path, cpp_cache: Optional[Dict[Path, str]] = None) -
     return _INCLUDE_RE.findall(clean)
 
 
+@lru_cache(maxsize=None)
+def _addon_include_dirs(repo: Path) -> Tuple[Path, ...]:
+    """The include folders of the model add-ons: addons/<model>/include and addons/<model>/runner."""
+    return tuple(d for name in ("include", "runner") for d in sorted(repo.glob(f"addons/*/{name}")) if d.is_dir())
+
+
 def _resolve_include(inc: str, current_file: Path, tools_dir: Path, repo: Path) -> Optional[Path]:
     candidates = [
         current_file.parent / inc,
         tools_dir / inc,
         tools_dir / os.path.basename(inc),
         repo / "engine" / "include" / inc,
+        *(d / inc for d in _addon_include_dirs(repo)),
     ]
     for cand in candidates:
         if cand.is_file():
@@ -811,7 +833,7 @@ def _collect_unwired_header_refs(
     if not unwired_names:
         return aux_refs
 
-    for p in _iter_repo_files(repo, ("tools", "engine", "tests"), CPP_EXTENSIONS):
+    for p in _iter_repo_files(repo, ("tools", "engine", "addons", "tests"), CPP_EXTENSIONS):
         if p.name in unwired_names:
             continue
         incs = {os.path.basename(i) for i in _extract_includes(p, cpp_cache)}
@@ -830,7 +852,7 @@ def audit_cpp_driver_headers(
     if not tools_dir.is_dir():
         return []
 
-    target_headers = sorted(tools_dir.glob("banz_*_*.hpp"))
+    target_headers = sorted(tools_dir.glob("banz_*_*.hpp")) + sorted(repo.glob("addons/*/runner/banz_*_*.hpp"))
     if not target_headers:
         return []
 
@@ -918,7 +940,7 @@ def _scan_cpp_env_levers(
     cpp_cache: Optional[Dict[Path, str]],
 ) -> _EnvScanAccumulator:
     acc = _EnvScanAccumulator()
-    for p in _iter_repo_files(repo, ("tools", "engine"), CPP_ENV_EXTENSIONS):
+    for p in _iter_repo_files(repo, ("tools", "engine", "addons"), CPP_ENV_EXTENSIONS):
         clean = _get_clean_cpp(p, cpp_cache)
         if "BANZ_" in clean:
             acc.record_file(clean, _rel_posix(p, repo), getenv_only)

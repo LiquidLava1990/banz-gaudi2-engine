@@ -4,16 +4,21 @@
 // step, the thinking flag, seeded sampling, pings, a bad line, shutdown, and the 1214 server's effort names.
 
 #include "banz_dsv41_serve.hpp"
+#include "banz/core/serve/kv_mirror.hpp"
 
+#include <algorithm>
+#include <array>
 #include <cstdio>
 #include <functional>
+#include <limits>
 #include <string>
 #include <vector>
 
 namespace {
 
 namespace sv = banz::dsv41::serve;
-namespace p3 = banz_glm53_p3;
+namespace ck = banz::core::serve::kv_mirror;
+namespace p3 = ::banz::core::stdio;
 
 constexpr size_t kVocab = 200000u;
 
@@ -177,6 +182,11 @@ void test_inbox() {
               "{\"event\":\"ready\",\"model\":\"deepseek_v4.1_flash_1214\",\"tp\":4,\"protocol_version\":1,\"max_slots\":1}",
           "ready line: protocol v1, one slot");
     const std::string ready_off = sv::format_ready(4u, 8u, true, false);
+    check(sv::format_ready(4u, 8u, true, false, 0u) == ready_off && ready_off.find("queue_room") == std::string::npos,
+          "ready line: no queue room, today's bytes");
+    check(has(sv::format_ready(4u, 8u, true, false, 7u), ",\"queue_room\":7"), "ready line: v2 names its queue room");
+    check(sv::format_ready(4u, 1u, true, false, 7u).find("queue_room") == std::string::npos,
+          "ready line: one slot, no queue room");
     check(has(ready_off, "\"prefix_checkpoints\":false"), "ready line: v2 prefix_checkpoints off by default");
     const std::string ready_on = sv::format_ready(4u, 8u, true, true);
     check(has(ready_on, "\"prefix_checkpoints\":true") && has(ready_on, "\"continuous_batching\":true"),
@@ -188,6 +198,32 @@ void test_inbox() {
     check(has(ready_env, sv::radix_checkpoints_env_enabled() ? "\"prefix_checkpoints\":true"
                                                              : "\"prefix_checkpoints\":false"),
           "ready line: default follows BANZ_DSV41_RADIX_CHECKPOINTS env");
+}
+
+// A sampled chat without a seed gets a fresh one from the core Inbox (the own loop's rule, host_row.hpp
+// generate_unseeded_nonce), kept on the queued request so a rerun of a failed step draws the same tokens; two equal
+// prompts without a seed draw apart. A client seed and a greedy chat stay as sent; has_seed stays the client's.
+void test_inbox_fresh_seed() {
+    std::vector<std::string> frames;
+    sv::Wire                 wire([&](const std::string& l) { frames.push_back(l); });
+    sv::Inbox                inbox(wire, true, false);
+    const auto line = [](uint64_t id, const char* temp, const std::string& seed) {
+        return "{\"cmd\":\"enqueue\",\"req_id\":" + std::to_string(id) +
+               ",\"prompt_ids\":[10,11,12],\"max_tokens\":4,\"temperature\":" + temp + seed + "}";
+    };
+    inbox.line(line(1u, "0.8", ""));
+    inbox.line(line(2u, "0.8", ""));
+    inbox.line(line(3u, "0.8", ",\"seed\":0"));
+    inbox.line(line(4u, "0.0", ""));
+    std::vector<p3::StdioGenerateReq> got(4u);
+    for (p3::StdioGenerateReq& r : got) check(inbox.try_next(r), "fresh seed: every request queued");
+    check(got[0].sampling.seed != 0u && got[1].sampling.seed != 0u && got[0].sampling.seed != got[1].sampling.seed,
+          "fresh seed: two equal sampled prompts without a seed get their own seeds (" +
+              std::to_string(got[0].sampling.seed) + ", " + std::to_string(got[1].sampling.seed) + ")");
+    check(!got[0].sampling.has_seed && !got[1].sampling.has_seed, "fresh seed: not marked as the client's");
+    check(got[2].sampling.has_seed && got[2].sampling.seed == 0u, "fresh seed: a client seed (0) stays");
+    check(got[3].sampling.seed == 0u, "fresh seed: a greedy chat gets none");
+    check(frames.empty(), "fresh seed: no frame");
 }
 
 // Multi-slot fake BatchStepper supporting bit-exact in-HBM resume_slot for radix checkpoint tests.
@@ -256,6 +292,96 @@ bool any_frame_has(const std::vector<std::string>& frames, const std::string& a,
         if (has(f, a) && (b.empty() || has(f, b))) return true;
     }
     return false;
+}
+
+// L4 step 4 hook 3: the second pass runs the loop tests with the core KV pool's copy attached (BANZ_CORE_KV_POOL=1);
+// OnFault::kStop aborts the test at any fault (the core less strict than the serve, or rows that differ).
+bool     g_core_kv   = false;
+uint64_t g_kv_events = 0u;
+
+using KvCopy = std::unique_ptr<ck::ExtentMirror>;
+
+KvCopy attach_core_kv(sv::BatchLoop& loop, const sv::BatchStepper& stepper, const banz::dsv41::sched::SchedConfig& cfg) {
+    std::string err;
+    KvCopy      m = ck::make_mirror(g_core_kv ? "1" : nullptr, banz::dsv41::core_kv::shape(), cfg.max_slots, cfg.max_positions,
+                                    stepper.max_prefix_truncate_room(), ck::OnFault::kStop, err);
+    check(err.empty(), "core KV copy starts: " + err);
+    loop.set_kv_events(m.get());
+    return m;
+}
+
+void tally(const KvCopy& m) {
+    if (m != nullptr) g_kv_events += m->stats().events;
+}
+
+// A tree verify from position 2 wrote 8 rows and kept 4 (the anchor and 3 drafts): rows 6, high mark 10.
+void check_tree_rows(const KvCopy& m, const std::string& what) {
+    if (m == nullptr) return;
+    bool seen = false;
+    for (uint32_t s = 0u; s < 4u; ++s) seen = seen || (m->extent(s).device_len == 6u && m->extent(s).high_mark == 10u);
+    check(seen, what + ": core rows 6, high mark 10 (4 rejected tree rows)");
+    tally(m);
+}
+
+// A stepper that steers (BANZ_CORE_STEER): it notes, for every row it is given, the chat slot's value at that step.
+class FakeSteerStepper final : public sv::BatchStepper {
+public:
+    banz::core::steer::Chats          chats{2u, 7u};
+    FakeCheckpointBatchStepper        card;
+    std::vector<std::pair<int32_t, bool>> seen;  // a row's token and whether its chat is steered
+
+    banz::core::steer::Chats* steering() override { return &chats; }
+    uint32_t max_prefix_truncate_room() const override { return card.trunc_room; }
+    bool     reset_slot(uint32_t s, std::string& err) override { return card.reset_slot(s, err); }
+    bool     resume_slot(uint32_t s, std::span<const int32_t> t, uint64_t n, bool c, std::string& err) override {
+        return card.resume_slot(s, t, n, c, err);
+    }
+    bool step_batch(const std::vector<sv::BatchRow>& rows, uint32_t b, bool z, std::vector<std::vector<float>>& out,
+                    std::string& err) override {
+        for (const sv::BatchRow& r : rows) seen.push_back({r.token, chats.on(r.slot_id)});
+        return card.step_batch(rows, b, z, out, err);
+    }
+    uint64_t free_hbm_bytes() const override { return card.free_hbm_bytes(); }
+};
+
+// The request's "steer" field reaches every row of its chat, prompt and decode alike, and a chat never starts on rows
+// another steer state wrote.
+void test_steer_field_reaches_every_row() {
+    std::vector<std::string>        frames;
+    sv::Wire                        wire([&](const std::string& l) { frames.push_back(l); });
+    sv::Inbox                       inbox(wire, true, false);
+    FakeSteerStepper                stepper;
+    banz::dsv41::sched::SchedConfig cfg{};
+    cfg.max_slots     = 2u;
+    cfg.max_positions = 256u;
+    sv::BatchLoop              loop(stepper, wire, inbox, kVocab, cfg);
+    std::vector<int32_t>       prompt = run_of(1, 100);
+    const auto all = [&stepper](bool on) {
+        return !stepper.seen.empty() && std::all_of(stepper.seen.begin(), stepper.seen.end(),
+                                                    [on](const auto& s) { return s.second == on; });
+    };
+    const auto chat = [&](uint64_t id, const std::string& extra) {
+        stepper.seen.clear();
+        stepper.card.resume_calls.clear();
+        inbox.line(enqueue_v2(id, prompt, 4u, extra));
+        drain_loop(loop);
+        prompt.push_back(int32_t(id) + 1);  // the next chat goes on from this one's prompt
+    };
+    chat(1u, ",\"steer\":false");
+    check(all(false) && stepper.seen.size() >= 103u, "steer false: no prompt or decode row is steered");
+    chat(2u, "");
+    check(all(true) && stepper.card.resume_calls.empty(), "steer left out: every row is steered, none read from the plain chat");
+    chat(3u, ",\"steer\":true");
+    check(all(true) && stepper.card.resume_calls.size() == 1u, "steer true: goes on from the steered chat's rows");
+    chat(4u, ",\"steer\":false");
+    check(all(false), "steer false again: no row is steered");
+    check(stepper.card.resume_calls.empty() && stepper.seen.size() >= 106u,
+          "steer false again: the steered chats' rows are not taken, the prompt is read whole");
+    chat(5u, ",\"steer\":false");
+    check(all(false) && stepper.card.resume_calls.size() == 1u, "steer false twice: goes on from the plain chat's rows");
+    frames.clear();
+    inbox.line(enqueue_v2(6u, prompt, 1u, ",\"steer\":\"yes\""));
+    check(any_frame_has(frames, "Invalid 'steer'"), "a steer field that is no true or false is refused");
 }
 
 void test_radix_checkpoints_pin_reuse_evict_lru() {
@@ -399,6 +525,159 @@ void test_radix_checkpoints_pin_reuse_evict_lru() {
           "radix post-evict: done reports prefix_prefill_skipped=false after eviction");
 }
 
+// A crew whose step a rank refused twice (banz/core/step_rerun.hpp): the first step that holds every one of `chats`
+// slots fails with last_step_refused() set and both counts up; `stood` instead counts a rerun that stood.
+class FakeRefusingStepper final : public sv::BatchStepper {
+public:
+    uint32_t                   chats   = 1u;
+    bool                       stood   = false;
+    bool                       refused = false;  // the refusal is spent
+    bool                       refused_now = false;
+    std::vector<uint32_t>      refused_slots;
+    banz::core::rerun::Counts  counts{};
+
+    bool reset_slot(uint32_t, std::string&) override { return true; }
+    uint64_t free_hbm_bytes() const override { return 48ull << 30; }
+    bool last_step_refused() const override { return refused_now; }
+    banz::core::rerun::Counts step_rerun_counts() const override { return counts; }
+
+    bool step_batch(const std::vector<sv::BatchRow>& rows, uint32_t, bool, std::vector<std::vector<float>>& logits_out,
+                    std::string& err) override {
+        refused_now = false;
+        std::vector<uint32_t> slots;
+        for (const sv::BatchRow& r : rows) {
+            if (std::find(slots.begin(), slots.end(), r.slot_id) == slots.end()) slots.push_back(r.slot_id);
+        }
+        if (!refused && slots.size() == chats) {
+            refused = true;
+            ++counts.reruns;
+            if (!stood) {
+                ++counts.refused_twice;
+                refused_now   = true;
+                refused_slots = slots;
+                return (err = "live step: non-finite router weights on rank 1 at layer 3, row 0", false);
+            }
+        }
+        logits_out.assign(rows.size(), {});
+        for (size_t i = 0u; i < rows.size(); ++i) {
+            if (!rows[i].want_logits) continue;
+            logits_out[i].assign(kVocab, 0.0f);
+            logits_out[i][size_t(rows[i].token + 1) % kVocab] = 10.0f;
+        }
+        return true;
+    }
+};
+
+size_t frames_with(const std::vector<std::string>& frames, const std::string& a, const std::string& b = "") {
+    size_t n = 0u;
+    for (const std::string& f : frames) n += (has(f, a) && (b.empty() || has(f, b))) ? 1u : 0u;
+    return n;
+}
+
+// `chats` chats on as many slots and one more waiting: a step refused twice ends exactly the chats of that step with
+// an error frame, the loop goes on, the waiting chat runs to its end, and a step_rerun frame carries the counts.
+void test_refused_step_fails_only_its_chats(uint32_t chats) {
+    const std::string               tag = "refused step, " + std::to_string(chats) + " chats: ";
+    std::vector<std::string>        frames;
+    sv::Wire                        wire([&](const std::string& l) { frames.push_back(l); });
+    sv::Inbox                       inbox(wire, true, false);
+    FakeRefusingStepper             stepper;
+    banz::dsv41::sched::SchedConfig cfg{};
+    cfg.max_slots     = chats;
+    cfg.max_positions = 1024u;
+    stepper.chats     = chats;
+    sv::BatchLoop loop(stepper, wire, inbox, kVocab, cfg);
+    for (uint32_t c = 0u; c <= chats; ++c) inbox.line(enqueue_v2(c + 1u, {10, 11, 12, int32_t(13 + c)}, 6u));
+    drain_loop(loop, 400);
+    check(stepper.refused && stepper.refused_slots.size() == chats, tag + "the refused step held every chat");
+    size_t errors = 0u;
+    for (uint32_t c = 0u; c < chats; ++c) {
+        errors += frames_with(frames, "\"req_id\":" + std::to_string(c + 1u) + ",", "refused twice");
+    }
+    const std::string waiting = "\"req_id\":" + std::to_string(chats + 1u) + ",";
+    check(errors == chats, tag + "each chat of the step gets one error frame naming the refusal");
+    check(frames_with(frames, waiting, "\"event\":\"done\"") == 1u && frames_with(frames, waiting, "error") == 0u,
+          tag + "the waiting chat goes on to its end");
+    check(frames_with(frames, "\"event\":\"step_rerun\"", "\"reruns\":1,\"refused_twice\":1") == 1u,
+          tag + "one step_rerun frame with the counts");
+}
+
+// A rerun that stood: nothing fails, the chat ends as usual, and the frame counts the rerun alone.
+void test_stood_rerun_only_counts() {
+    std::vector<std::string>        frames;
+    sv::Wire                        wire([&](const std::string& l) { frames.push_back(l); });
+    sv::Inbox                       inbox(wire, true, false);
+    FakeRefusingStepper             stepper;
+    banz::dsv41::sched::SchedConfig cfg{};
+    cfg.max_slots     = 1u;
+    cfg.max_positions = 1024u;
+    stepper.stood     = true;
+    sv::BatchLoop loop(stepper, wire, inbox, kVocab, cfg);
+    inbox.line(enqueue_v2(1u, {10, 11, 12, 13}, 6u));
+    drain_loop(loop);
+    check(frames_with(frames, "\"event\":\"done\"") == 1u && frames_with(frames, "error") == 0u,
+          "stood rerun: the chat ends with no error");
+    check(frames_with(frames, "\"event\":\"step_rerun\"", "\"reruns\":1,\"refused_twice\":0") == 1u,
+          "stood rerun: one step_rerun frame counting the rerun");
+}
+
+// Each row's logits peak at token + 1, except the rows of the chat whose prompt ends in `nan_key` from position
+// `nan_from` on: all NaN (a draw with no finite value).
+class FakeNanStepper final : public sv::BatchStepper {
+public:
+    int32_t                           nan_key  = 0;
+    int32_t                           nan_from = 0;
+    std::vector<int32_t>              key_of_slot = std::vector<int32_t>(32u, -1);
+
+    bool reset_slot(uint32_t, std::string&) override { return true; }
+    uint64_t free_hbm_bytes() const override { return 48ull << 30; }
+    bool step_batch(const std::vector<sv::BatchRow>& rows, uint32_t, bool, std::vector<std::vector<float>>& logits_out,
+                    std::string&) override {
+        logits_out.assign(rows.size(), {});
+        for (size_t i = 0u; i < rows.size(); ++i) {
+            const sv::BatchRow& r = rows[i];
+            if (r.position == 3) key_of_slot[r.slot_id] = r.token;
+            if (!r.want_logits) continue;
+            const bool nan = key_of_slot[r.slot_id] == nan_key && r.position >= nan_from;
+            logits_out[i].assign(kVocab, nan ? std::numeric_limits<float>::quiet_NaN() : 0.0f);
+            if (!nan) logits_out[i][size_t(r.token + 1) % kVocab] = 10.0f;
+        }
+        return true;
+    }
+};
+
+// `chats` chats, one of them (the second) draws a row with no finite value at its third token: only that chat ends,
+// with one error frame naming the non-finite row; the loop goes on and every other chat (and one waiting) ends done.
+void test_non_finite_draw_ends_only_its_chat(uint32_t chats) {
+    const std::string               tag = "non-finite draw, " + std::to_string(chats) + " chats: ";
+    std::vector<std::string>        frames;
+    sv::Wire                        wire([&](const std::string& l) { frames.push_back(l); });
+    sv::Inbox                       inbox(wire, true, false);
+    FakeNanStepper                  stepper;
+    banz::dsv41::sched::SchedConfig cfg{};
+    cfg.max_slots     = chats;
+    cfg.max_positions = 1024u;
+    const uint32_t bad = chats > 1u ? 2u : 1u;
+    stepper.nan_key    = int32_t(12 + bad);
+    stepper.nan_from   = 5;
+    sv::BatchLoop loop(stepper, wire, inbox, kVocab, cfg);
+    for (uint32_t c = 1u; c <= chats + 1u; ++c) inbox.line(enqueue_v2(c, {10, 11, 12, int32_t(12 + c)}, 6u));
+    bool ticks_ok = true;
+    for (int i = 0; i < 400 && (!loop.scheduler().empty() || loop.pending_count() != 0u || i == 0); ++i) {
+        ticks_ok = loop.tick() && ticks_ok;
+    }
+    check(ticks_ok, tag + "every tick goes on");
+    const std::string bad_id = "\"req_id\":" + std::to_string(bad) + ",";
+    check(frames_with(frames, bad_id, "non-finite") == 1u && frames_with(frames, bad_id, "\"event\":\"done\"") == 0u,
+          tag + "the chat with the non-finite row gets one error frame");
+    for (uint32_t c = 1u; c <= chats + 1u; ++c) {
+        if (c == bad) continue;
+        const std::string id = "\"req_id\":" + std::to_string(c) + ",";
+        check(frames_with(frames, id, "\"event\":\"done\"") == 1u && frames_with(frames, id, "error") == 0u,
+              tag + "chat " + std::to_string(c) + " goes on to its end");
+    }
+}
+
 // A stepper with a host RAM tier whose copies are done by the next order.
 class FakeHostStepper final : public sv::BatchStepper {
 public:
@@ -446,6 +725,7 @@ void test_host_tier_brings_a_chat_back() {
     cfg.max_slots     = 2u;
     cfg.max_positions = 1024u;
     sv::BatchLoop loop(stepper, wire, inbox, kVocab, cfg);
+    const KvCopy  kv     = attach_core_kv(loop, stepper, cfg);
     const auto    prompt = [](int32_t seed) {
         std::vector<int32_t> ids(300u);
         for (size_t i = 0u; i < ids.size(); ++i) ids[i] = (int32_t(i) * 7 + seed) % 50 + 10;
@@ -466,6 +746,132 @@ void test_host_tier_brings_a_chat_back() {
     check(!stepper.tails.empty() && std::equal(stepper.tails[0].begin(), stepper.tails[0].end(), next.begin() + 249),
           "host tier: the n-gram look back is the prompt's own tokens");
     check(any_frame_has(frames, "\"event\":\"done\"", "\"cached_tokens\":256"), "host tier: done reports 256 cached tokens");
+    tally(kv);
+}
+
+// Window rings as the card holds them: which position each ring row was last fed for, -1 when nobody knows. A step row
+// reads the 128 rows before it; one that holds another position is a stale read.
+class FakeRingStepper final : public sv::BatchStepper {
+public:
+    static constexpr uint32_t   kRing = 512u, kWindow = 128u, kSlots = 2u;
+    banz::dsv41::kvhost::Store  store;
+    std::vector<uint64_t>       resumed_at;
+    size_t                      stale = 0u;
+    banz::core::PromptLadder          ladder{};      // what prompt_ladder() gives (empty: none)
+    uint32_t                          piece = 0u;    // prompt_piece_rows()
+    std::vector<std::vector<std::pair<int32_t, int32_t>>> ladder_ends;  // a chat's rows: {position, ladder_end}
+    std::vector<int32_t>                                  ladder_froms;  // a chat's first row's ladder_from
+    struct Piece {
+        uint32_t step, slot, rows;
+        int32_t  first;
+    };
+    std::vector<Piece> pieces;  // each step's run of rows a slot (BANZ_CORE_SOLO_PIECE tests)
+    uint32_t           steps = 0u;
+
+    FakeRingStepper() { store.init(kSlots, 64u, 5u, kRing, 4u); }
+    banz::dsv41::kvhost::Store* kv_host() override { return &store; }
+    uint32_t kv_page(uint32_t slot_id, uint32_t p) const override { return slot_id * 64u + p; }
+    bool     kv_host_pump(std::string&) override { return finish_copies(); }
+    uint32_t max_prefix_truncate_room() const override { return kRing - kWindow - 16u; }
+    uint64_t free_hbm_bytes() const override { return 48ull << 30; }
+    banz::core::PromptLadder prompt_ladder() const override { return ladder; }
+    uint32_t                 prompt_piece_rows() const override { return piece; }
+    bool     reset_slot(uint32_t slot, std::string&) override {
+        fed_[slot].fill(-1);
+        ladder_ends.emplace_back();
+        return true;
+    }
+    bool resume_slot(uint32_t, std::span<const int32_t>, uint64_t committed, bool, std::string&) override {
+        resumed_at.push_back(committed);
+        ladder_ends.emplace_back();
+        return true;
+    }
+    bool step_batch(const std::vector<sv::BatchRow>& rows, uint32_t, bool, std::vector<std::vector<float>>& logits_out,
+                    std::string&) override {
+        logits_out.assign(rows.size(), {});
+        ++steps;
+        for (size_t i = 0u; i < rows.size(); ++i) {
+            const bool same_run = i > 0u && rows[i - 1u].slot_id == rows[i].slot_id;
+            if (same_run) ++pieces.back().rows;
+            else pieces.push_back(Piece{steps, rows[i].slot_id, 1u, rows[i].position});
+            feed(fed_[rows[i].slot_id], rows[i].position);
+            if (!ladder_ends.empty()) {
+                if (ladder_ends.back().empty()) ladder_froms.push_back(rows[i].ladder_from);
+                ladder_ends.back().push_back({rows[i].position, rows[i].ladder_end});
+            }
+            if (!rows[i].want_logits) continue;
+            logits_out[i].assign(kVocab, 0.0f);
+            logits_out[i][size_t(rows[i].token + 1) % kVocab] = 10.0f;
+        }
+        return finish_copies();
+    }
+
+private:
+    using Ring = std::array<int32_t, kRing>;
+
+    void feed(Ring& ring, int32_t position) {
+        ring[size_t(position) % kRing] = position;
+        for (int32_t q = std::max(0, position - int32_t(kWindow) + 1); q <= position; ++q) {
+            stale += ring[size_t(q) % kRing] != q ? 1u : 0u;
+        }
+    }
+    bool finish_copies() {
+        for (const banz::dsv41::kvhost::Job& j : store.queues()[1].jobs) {
+            for (uint32_t q = j.end - std::min(j.end, kWindow); q < j.end; ++q) fed_[j.slot][q % kRing] = int32_t(q);
+        }
+        store.retire({store.queues()[0].end(), store.queues()[1].end()});
+        return true;
+    }
+
+    std::array<Ring, kSlots> fed_{};
+};
+
+// `shared` tokens every such prompt begins with, then `own` tokens of chat `seed`.
+std::vector<int32_t> branch(uint32_t shared, uint32_t own, int32_t seed) {
+    std::vector<int32_t> ids(shared + own);
+    for (size_t i = 0u; i < ids.size(); ++i) ids[i] = (int32_t(i) * 7 + (i < shared ? 0 : seed)) % 50 + 10;
+    return ids;
+}
+
+// `extras[i]` (when given) is added to prompt i's enqueue line; `setup` (when set) runs on the loop once it is made.
+void run_prompts(FakeRingStepper& stepper, const std::vector<std::vector<int32_t>>& prompts,
+                 const std::vector<std::string>& extras = {},
+                 const std::function<void(sv::BatchLoop&)>& setup = nullptr) {
+    sv::Wire                        wire([](const std::string&) {});
+    sv::Inbox                       inbox(wire, true, false);
+    banz::dsv41::sched::SchedConfig cfg{};
+    cfg.max_slots     = FakeRingStepper::kSlots;
+    cfg.max_positions = 1200u;
+    sv::BatchLoop loop(stepper, wire, inbox, kVocab, cfg);
+    const KvCopy  kv = attach_core_kv(loop, stepper, cfg);
+    if (setup) setup(loop);
+    for (size_t i = 0u; i < prompts.size(); ++i) {
+        inbox.line(enqueue_v2(i + 1u, prompts[i], 2u, i < extras.size() ? extras[i] : std::string{}));
+        drain_loop(loop);
+    }
+    tally(kv);
+}
+
+void test_a_second_cut_reads_no_row_of_the_longer_chat() {
+    FakeRingStepper stepper;
+    run_prompts(stepper, {branch(600u, 360u, 1), branch(600u, 10u, 2), branch(596u, 10u, 3)});
+    check(stepper.resumed_at == std::vector<uint64_t>{600u, 596u}, "two cuts: a cut the ring still holds resumes");
+    check(stepper.stale == 0u, "two cuts: no stale ring row at 596");
+
+    FakeRingStepper deeper;
+    run_prompts(deeper, {branch(600u, 360u, 1), branch(600u, 10u, 2), branch(300u, 10u, 3)});
+    check(deeper.stale == 0u, "two cuts: " + std::to_string(deeper.stale) + " stale ring rows after a cut to 300");
+}
+
+void test_a_cut_below_a_restored_window_reads_no_unknown_row() {
+    FakeRingStepper stepper;
+    std::vector<int32_t> next = branch(0u, 300u, 1);
+    next.insert(next.end(), {70, 71, 72, 73});
+    std::vector<int32_t> cut(next.begin(), next.begin() + 200);
+    cut.insert(cut.end(), {80, 81, 82, 83});
+    run_prompts(stepper, {branch(0u, 300u, 1), branch(0u, 300u, 2), branch(0u, 300u, 3), next, cut});
+    check(!stepper.resumed_at.empty() && stepper.resumed_at[0] == 256u, "restored window: the chat comes back at 256");
+    check(stepper.stale == 0u, "restored window: " + std::to_string(stepper.stale) + " unknown ring rows after a cut to 200");
 }
 
 // Fake BatchStepper spying on BatchRow tree metadata, compact_tree_kv calls, and rollback calls.
@@ -620,7 +1026,7 @@ void test_serve_tree_branch_a_and_b_and_conf_gate() {
         sv::mtp::MtpConfig mcfg{};
         mcfg.mode         = sv::mtp::MtpMode::Auto;
         mcfg.tree_enabled = true;
-        sv::SpecDecoder spec(stepper, drafter, mcfg);
+        sv::SpecDecoder spec(stepper, drafter, mcfg, sv::spec_switches());
         spec.set_suffix_enabled(false);
 
         banz::dsv41::sched::SchedConfig scfg{};
@@ -628,6 +1034,7 @@ void test_serve_tree_branch_a_and_b_and_conf_gate() {
         scfg.max_positions = 256u;
         sv::BatchLoop loop(stepper, wire, inbox, 256u, scfg);
         loop.set_speculation(&spec);
+        const KvCopy kv = attach_core_kv(loop, stepper, scfg);
 
         inbox.line(enqueue_v2(101u, {8, 9}, 5u));
         check(loop.tick(), "tree A: prefill tick ok");
@@ -645,6 +1052,7 @@ void test_serve_tree_branch_a_and_b_and_conf_gate() {
         check(any_frame_has(frames, "\"tok\":20") && any_frame_has(frames, "\"tok\":21") &&
                   any_frame_has(frames, "\"tok\":22") && any_frame_has(frames, "\"tok\":99"),
               "tree A: emitted winning Branch A tokens 20,21,22 and bonus 99");
+        check_tree_rows(kv, "tree A");
     }
 
     // 2) Branch B wins: compact_tree_kv called with [{5->1},{6->2},{7->3}], rollback & commit_batch carry winning state!
@@ -669,7 +1077,7 @@ void test_serve_tree_branch_a_and_b_and_conf_gate() {
         sv::mtp::MtpConfig mcfg{};
         mcfg.mode         = sv::mtp::MtpMode::Auto;
         mcfg.tree_enabled = true;
-        sv::SpecDecoder spec(stepper, drafter, mcfg);
+        sv::SpecDecoder spec(stepper, drafter, mcfg, sv::spec_switches());
         spec.set_suffix_enabled(false);
 
         banz::dsv41::sched::SchedConfig scfg{};
@@ -677,6 +1085,7 @@ void test_serve_tree_branch_a_and_b_and_conf_gate() {
         scfg.max_positions = 256u;
         sv::BatchLoop loop(stepper, wire, inbox, 256u, scfg);
         loop.set_speculation(&spec);
+        const KvCopy kv = attach_core_kv(loop, stepper, scfg);
 
         inbox.line(enqueue_v2(102u, {8, 9}, 6u));
         check(loop.tick(), "tree B: prefill tick ok");
@@ -700,6 +1109,7 @@ void test_serve_tree_branch_a_and_b_and_conf_gate() {
               "tree B: commit_batch receives exact 3 kv_copies for tap compaction");
         check(spec.stats().tree_verifies == 1u && spec.stats().tree_branch_b_wins == 1u,
               "tree B: stats recorded 1 tree verify, 1 Branch B win");
+        check_tree_rows(kv, "tree B");
         check(any_frame_has(frames, "\"tok\":50") && any_frame_has(frames, "\"tok\":51") &&
                   any_frame_has(frames, "\"tok\":52") && any_frame_has(frames, "\"tok\":77"),
               "tree B: emitted winning Branch B tokens 50,51,52 and bonus 77");
@@ -732,7 +1142,7 @@ void test_serve_tree_branch_a_and_b_and_conf_gate() {
         mcfg.conf_gate  = true;
         mcfg.conf_min_p = 0.12f;
         mcfg.conf_high_p = 0.35f;
-        sv::SpecDecoder spec(stepper, drafter, mcfg);
+        sv::SpecDecoder spec(stepper, drafter, mcfg, sv::spec_switches());
         spec.set_suffix_enabled(false);
 
         banz::dsv41::sched::SchedConfig scfg{};
@@ -776,18 +1186,447 @@ void test_serve_tree_branch_a_and_b_and_conf_gate() {
     }
 }
 
+// A prompt of `n` tokens of chat `seed` that shares no beginning with branch().
+std::vector<int32_t> alone(uint32_t n, int32_t seed) {
+    std::vector<int32_t> ids(n);
+    for (size_t i = 0u; i < ids.size(); ++i) ids[i] = (int32_t(i) * 11 + seed * 3 + 1) % 50 + 10;
+    return ids;
+}
+
+// Each chat's rows as the stepper saw them (one list from each reset or resume), the first row's ladder end, the
+// resume points and stale ring reads, with the ladder on or off.
+struct LadderRun {
+    std::vector<size_t>   rows;
+    std::vector<int32_t>  first_end;
+    std::vector<uint64_t> resumed;
+    size_t                stale = 0u;
+    std::vector<int32_t>  first_from;  // BANZ_CORE_LADDER_LAYERS: each chat's first row's ladder start
+};
+
+// `layers`: the BANZ_CORE_LADDER_LAYERS value while the loop is made (nullptr: unset); `extras` and `setup` as in
+// run_prompts.
+LadderRun ladder_run(const std::vector<std::vector<int32_t>>& prompts, bool on, const char* layers = nullptr,
+                     const std::vector<std::string>& extras = {},
+                     const std::function<void(sv::BatchLoop&)>& setup = nullptr) {
+    FakeRingStepper stepper;
+    if (on) stepper.ladder = banz::core::PromptLadder{40u, 21u, 8u, 5u};
+    stepper.piece = 16u;
+    if (layers != nullptr) ::setenv("BANZ_CORE_LADDER_LAYERS", layers, 1);
+    run_prompts(stepper, prompts, extras, setup);
+    ::unsetenv("BANZ_CORE_LADDER_LAYERS");
+    LadderRun r;
+    for (const auto& chat : stepper.ladder_ends) {
+        r.rows.push_back(chat.size());
+        r.first_end.push_back(chat.empty() ? -1 : chat.front().second);
+    }
+    r.resumed    = stepper.resumed_at;
+    r.stale      = stepper.stale;
+    r.first_from = stepper.ladder_froms;
+    return r;
+}
+
+// BANZ_CORE_LADDER_LAYERS in the request loop (read when the loop is made; ladder as below: L 40, a 21, W 8, D 5,
+// pieces of 16, truncate room 368). Value 1: a fresh 900 token prompt's rows carry the start before alignment, 380
+// (end 368 as today), its floor rises from 520 to 532 = P - R, and every chat reuses, reads fresh and comes back from
+// host RAM as with the switch off. Value 2 (resume rows: the larger of the drafter's 5 rows and a host page, 128):
+// start 620, end 608, floor 772, so the chat sharing 600 tokens reads them fresh (the one hit this value gives up),
+// the next turn goes on from the end, and the host RAM chat still comes back at 896 (its floor 872). A bad value is
+// off. No stale ring row in any run.
+void test_ladder_layers_in_loop() {
+    const std::vector<int32_t>              first = branch(900u, 0u, 1);
+    const std::vector<std::vector<int32_t>> share{first, branch(600u, 300u, 2), branch(500u, 400u, 3)};
+    const LadderRun off = ladder_run(share, true), one = ladder_run(share, true, "1"), two = ladder_run(share, true, "2");
+    const LadderRun bad = ladder_run(share, true, "yes");
+    check(one.rows == off.rows && one.first_end == off.first_end && one.resumed == off.resumed,
+          "ladder layers 1: every chat reads, reuses and resumes as with the switch off");
+    check(!one.first_from.empty() && one.first_from[0] == 380 && off.first_from[0] == 0 && bad.first_from[0] == 0,
+          "ladder layers 1: the rows carry the start before alignment (380); off and a bad value carry none");
+    check(bad.rows == off.rows && bad.first_end == off.first_end, "ladder layers: a bad value runs as off");
+    check(two.rows.size() == 3u && two.first_end[0] == 608 && two.first_from[0] == 620,
+          "ladder layers 2: end 608, start 620 (resume rows 128)");
+    check(two.rows.size() == 3u && two.rows[1] > off.rows[1] && two.rows[1] >= 600u,
+          "ladder layers 2: the chat sharing 600 tokens (below the floor 772) reads them fresh");
+    std::vector<int32_t> next = first;
+    for (int32_t t = 0; t < 20; ++t) next.push_back(10 + t);
+    const LadderRun turn = ladder_run({first, next}, true, "2");
+    check(turn.rows.size() == 2u && turn.rows[1] < 30u, "ladder layers 2: the next turn goes on from the end");
+    std::vector<int32_t> back = branch(1000u, 0u, 1);
+    const std::vector<std::vector<int32_t>> moved{back, alone(400u, 1), alone(400u, 2),
+                                                  [&] { auto n = back; n.insert(n.end(), {70, 71, 72, 73}); return n; }()};
+    const LadderRun ram_off = ladder_run(moved, true), ram1 = ladder_run(moved, true, "1");
+    const LadderRun ram2 = ladder_run(moved, true, "2");
+    check(ram1.resumed == ram_off.resumed && ram2.resumed == ram_off.resumed && !ram2.resumed.empty() &&
+              ram2.resumed.back() == 896u,
+          "ladder layers 1 and 2: a chat moved to host RAM comes back at 896 as with the switch off");
+    check(one.stale == 0u && two.stale == 0u && turn.stale == 0u && ram1.stale == 0u && ram2.stale == 0u,
+          "ladder layers: no stale ring row read");
+}
+
+// The first chat cancelled in its reply, then the edit of its last message, BANZ_CORE_LADDER_LAYERS `layers`
+// (nullptr: unset). A cancel clears the chat's slot (cancel_active), so the edit reads fresh in every value.
+LadderRun cancel_then_edit(const std::vector<int32_t>& first, const std::vector<int32_t>& edit, const std::string& turn,
+                           const char* layers) {
+    FakeRingStepper stepper;
+    stepper.ladder = banz::core::PromptLadder{40u, 21u, 8u, 5u};
+    stepper.piece  = 16u;
+    if (layers != nullptr) ::setenv("BANZ_CORE_LADDER_LAYERS", layers, 1);
+    std::vector<std::string>        frames;
+    sv::Wire                        wire([&](const std::string& l) { frames.push_back(l); });
+    sv::Inbox                       inbox(wire, true, false);
+    banz::dsv41::sched::SchedConfig cfg{};
+    cfg.max_slots     = FakeRingStepper::kSlots;
+    cfg.max_positions = 1200u;
+    sv::BatchLoop loop(stepper, wire, inbox, kVocab, cfg);
+    ::unsetenv("BANZ_CORE_LADDER_LAYERS");
+    const KvCopy kv = attach_core_kv(loop, stepper, cfg);
+    inbox.line(enqueue_v2(1u, first, 30u, turn));
+    for (int i = 0; i < 400 && !any_frame_has(frames, "\"tok\""); ++i) check(loop.tick(), "turn cancel: tick ok");
+    inbox.line("{\"cmd\":\"cancel\",\"id\":1}");
+    drain_loop(loop);
+    check(any_frame_has(frames, "\"event\":\"cancelled\""),
+          "turn cancel: the first chat is cancelled (" + std::to_string(frames.size()) + " frames, last " +
+              (frames.empty() ? std::string{} : frames.back().substr(0, 120)) + ")");
+    inbox.line(enqueue_v2(2u, edit, 2u, turn));
+    drain_loop(loop);
+    tally(kv);
+    LadderRun r;
+    for (const auto& chat : stepper.ladder_ends) r.rows.push_back(chat.size());
+    r.resumed = stepper.resumed_at;
+    r.stale   = stepper.stale;
+    return r;
+}
+
+// BANZ_CORE_LADDER_LAYERS 3 in the request loop (the ladder as above, pieces of 16, truncate room 368, host page 128):
+// a 900 token prompt whose last message starts at 700 keeps its page edge 640 (260 rows: above value 2's 128, within
+// the room): start 488, end 480, floor 640. A second turn that edits the last message goes on from 700 (value 2 reads
+// it fresh), a side request that leaves the last turn out from 640, a retry from the end, a later chat below 640 reads
+// fresh (no row below the kept start has state; 636 too, above the floor 632 the ladder end 480 alone would give), a
+// third turn goes on from the end, after a cancelled reply the edit
+// reads fresh as with the switch off (a cancel clears the slot in every value), and a 1,000 token chat moved to host
+// RAM comes back at its kept start 640 for an edited last message (value 2: fresh). Without a turn start (no field, no
+// turn token in the facts) value 3 runs as value 2; the facts' turn token gives the same start as the field. No stale
+// ring row in any run.
+void test_ladder_turn_in_loop() {
+    const std::vector<int32_t> first = branch(900u, 0u, 1), edit = branch(700u, 200u, 5), side = branch(640u, 50u, 7);
+    const std::vector<int32_t> below = branch(600u, 300u, 9);
+    const std::string          t700  = ",\"last_turn_start\":700";
+    const LadderRun e3 = ladder_run({first, edit}, true, "3", {t700, t700}), e2 = ladder_run({first, edit}, true, "2");
+    check(!e3.first_from.empty() && e3.first_from[0] == 488 && e3.first_end[0] == 480,
+          "turn 3: the kept start 640 moves the ladder start to 488 (end 480)");
+    check(e3.resumed == std::vector<uint64_t>{700u} && e3.rows.size() == 2u && e3.rows[1] < 220u,
+          "turn 3: an edited last message goes on from 700");
+    check(e2.rows.size() == 2u && e2.rows[1] >= 600u, "turn 2: the same edit reads the prompt fresh");
+    const LadderRun s3 = ladder_run({first, side}, true, "3", {t700, t700});
+    check(s3.resumed == std::vector<uint64_t>{640u}, "turn 3: a side request without the last turn goes on from 640");
+    const LadderRun r3 = ladder_run({first, first}, true, "3", {t700, t700});
+    check(!r3.rows.empty() && (r3.rows.size() == 1u || r3.rows[1] < 4u), "turn 3: a retry goes on from the end");
+    const LadderRun b3 = ladder_run({first, below}, true, "3", {t700, t700});
+    check(b3.resumed.empty() && b3.rows.size() == 2u && b3.rows[1] >= 600u,
+          "turn 3: a chat sharing 600 (below the kept start) reads fresh");
+    const LadderRun g3 = ladder_run({first, branch(636u, 264u, 11)}, true, "3", {t700, t700});
+    check(g3.resumed.empty() && g3.rows.size() == 2u && g3.rows[1] >= 636u && g3.stale == 0u,
+          "turn 3: a chat sharing 636 (above the end's own floor 632, below the kept start 640) reads fresh");
+    std::vector<int32_t> third = edit;
+    for (int32_t t = 0; t < 20; ++t) third.push_back(10 + t);
+    const LadderRun t3 = ladder_run({first, edit, third}, true, "3", {t700, t700, t700});
+    check(t3.resumed.size() == 2u && t3.resumed[0] == 700u && t3.resumed[1] == 900u,
+          "turn 3: the third turn goes on from the end of the second");
+    const LadderRun c3 = cancel_then_edit(first, edit, t700, "3"), c0 = cancel_then_edit(first, edit, t700, nullptr);
+    check(c3.rows == c0.rows && c3.resumed == c0.resumed && c3.resumed.empty() && c3.rows.size() == 2u,
+          "turn 3: after a cancelled reply (its slot cleared) the edit reads fresh as with the switch off");
+    const std::vector<int32_t>              back = branch(1000u, 0u, 1);
+    const std::vector<std::vector<int32_t>> moved{back, alone(400u, 1), alone(400u, 2), branch(760u, 60u, 4)};
+    const std::string                       t760 = ",\"last_turn_start\":760";
+    const LadderRun m3 = ladder_run(moved, true, "3", {t760, "", "", t760}), m2 = ladder_run(moved, true, "2");
+    check(!m3.resumed.empty() && m3.resumed.back() == 640u,
+          "turn 3: a chat moved to host RAM comes back at its kept start 640 for an edited last message");
+    check(m2.resumed.empty() || m2.resumed.back() != 640u, "turn 2: host RAM holds no window at 640");
+    const LadderRun n3 = ladder_run({first, edit}, true, "3"), two = ladder_run({first}, true, "2");
+    check(!n3.first_from.empty() && n3.first_from[0] == two.first_from[0] && n3.resumed.empty(),
+          "turn 3 without a turn start: value 2 (start 620, the edit reads fresh)");
+    std::vector<int32_t> marked = first;
+    marked[700]                 = 99;
+    const auto facts = [](sv::BatchLoop& loop) {
+        loop.set_model_facts(banz::core::serve::with_turn_opens(
+            banz::core::serve::facts_last_token_thinking({sv::kEosId}, sv::kThinkOpen, sv::kThinkClose), {99}));
+    };
+    const LadderRun f3 = ladder_run({marked}, true, "3", {}, facts);
+    check(!f3.first_from.empty() && f3.first_from[0] == 488, "turn 3: the facts' turn token gives the kept start");
+    const LadderRun off = ladder_run({first, edit}, true, nullptr, {t700, t700}), off0 = ladder_run({first, edit}, true);
+    check(off.rows == off0.rows && off.first_from == off0.first_from && off.resumed == off0.resumed,
+          "turn: with the switch off the field changes nothing");
+    const size_t stale = e3.stale + s3.stale + r3.stale + b3.stale + g3.stale + t3.stale + c3.stale + m3.stale;
+    check(stale + n3.stale + f3.stale == 0u, "turn 3: no stale ring row read");
+}
+
+// BANZ_CORE_SOLO_PIECE in the request loop: base pieces of 16 rows, solo pieces of `solo` rows (0: off), the ladder
+// L 40, a 21, W 8, D 5 with BANZ_CORE_LADDER_LAYERS=1 (a fresh 900 token prompt starts its upper layers at 380, so its
+// solo pieces end at or below 368). `between(loop, inbox, tick)` runs before each tick (joins, cancels).
+struct SoloRig {
+    FakeRingStepper                 stepper;
+    std::vector<std::string>        frames;
+    sv::Wire                        wire{[this](const std::string& l) { frames.push_back(l); }};
+    sv::Inbox                       inbox{wire, true, false};
+    banz::dsv41::sched::SchedConfig cfg{};
+
+    explicit SoloRig(uint32_t solo) {
+        stepper.ladder            = banz::core::PromptLadder{40u, 21u, 8u, 5u};
+        stepper.piece             = 16u;
+        cfg.max_slots             = FakeRingStepper::kSlots;
+        cfg.max_positions         = 1200u;
+        cfg.solo_prefill_budget   = 16u;
+        cfg.concurrent_prefill_budget = 16u;
+        cfg.solo_piece_rows       = solo;
+    }
+};
+
+using Between = std::function<void(sv::BatchLoop&, sv::Inbox&, int)>;
+
+// Each prompt on its own (the loop drained between them), `between` before every tick; the active chat count before
+// each step in `active` (index: the stepper's step number - 1).
+void solo_drive(SoloRig& rig, const std::vector<std::vector<int32_t>>& prompts, const Between& between,
+                std::vector<uint32_t>& active) {
+    ::setenv("BANZ_CORE_LADDER_LAYERS", "1", 1);
+    sv::BatchLoop loop(rig.stepper, rig.wire, rig.inbox, kVocab, rig.cfg);
+    ::unsetenv("BANZ_CORE_LADDER_LAYERS");
+    const KvCopy kv = attach_core_kv(loop, rig.stepper, rig.cfg);
+    int          t  = 0;
+    for (size_t i = 0u; i < prompts.size(); ++i) {
+        rig.inbox.line(enqueue_v2(i + 1u, prompts[i], 2u));
+        for (int k = 0; k < 400; ++k, ++t) {
+            if (between) between(loop, rig.inbox, t);
+            const uint32_t before = rig.stepper.steps;
+            check(loop.tick(), "solo: tick ok");
+            for (uint32_t s = before; s < rig.stepper.steps; ++s) active.push_back(loop.scheduler().active_count());
+            if (loop.scheduler().empty() && loop.pending_count() == 0u) break;
+        }
+    }
+    tally(kv);
+}
+
+// The rows of each piece of slot 0's first chat, in order, as text ("32,32,...").
+std::string solo_rows(const FakeRingStepper& s, uint32_t first_step, uint32_t last_step, uint32_t slot) {
+    std::string out;
+    for (const FakeRingStepper::Piece& p : s.pieces) {
+        if (p.slot != slot || p.step < first_step || p.step > last_step || p.rows < 2u) continue;
+        out += (out.empty() ? "" : ",") + std::to_string(p.rows);
+    }
+    return out;
+}
+
+// Whether every prompt position of a chat [from, plen) ran exactly once, in order, in slot `slot`'s pieces.
+bool read_once(const FakeRingStepper& s, uint32_t slot, int32_t from, int32_t plen) {
+    int32_t next = from;
+    for (const FakeRingStepper::Piece& p : s.pieces) {
+        if (p.slot != slot || p.first >= plen || p.first + int32_t(p.rows) <= from) continue;
+        if (p.first != next) return false;
+        next += int32_t(p.rows);
+    }
+    return next >= plen;
+}
+
+void test_solo_pieces_alone() {
+    const std::vector<int32_t> first = branch(900u, 0u, 1);
+    std::vector<uint32_t>      act_on, act_off;
+    SoloRig                    on(32u), off(0u);
+    solo_drive(on, {first}, nullptr, act_on);
+    solo_drive(off, {first}, nullptr, act_off);
+    std::string want_on = "32,32,32,32,32,32,32,32,32,32,32", want_off;
+    for (int i = 0; i < 34; ++i) want_on += ",16";
+    for (int i = 0; i < 56; ++i) want_off += (want_off.empty() ? "" : ",") + std::string("16");
+    check(solo_rows(on.stepper, 1u, 999u, 0u) == want_on + ",4", "solo: 11 pieces of 32 below the cut edge 368");
+    check(solo_rows(off.stepper, 1u, 999u, 0u) == want_off + ",4", "solo off: today's 16 row pieces");
+    check(on.stepper.ladder_ends == off.stepper.ladder_ends && on.stepper.ladder_froms == off.stepper.ladder_froms,
+          "solo: every row with the same ladder end and start as off");
+    check(read_once(on.stepper, 0u, 0, 900) && on.stepper.stale == 0u, "solo: every row once, no stale ring row");
+    check(frames_with(on.frames, "\"event\":\"done\"") == 1u && frames_with(off.frames, "\"event\":\"done\"") == 1u,
+          "solo: the chat ends as with the switch off");
+}
+
+void test_solo_pieces_join_and_cancel() {
+    const std::vector<int32_t> first = branch(900u, 0u, 1);
+    SoloRig                    join(32u);
+    std::vector<uint32_t>      act;
+    solo_drive(join, {first}, [](sv::BatchLoop&, sv::Inbox& in, int t) {
+        if (t == 3) in.line(enqueue_v2(7u, alone(100u, 7), 2u));
+    }, act);
+    bool two_base = true, had_two = false;
+    for (const FakeRingStepper::Piece& p : join.stepper.pieces) {
+        if (p.step - 1u >= act.size() || act[p.step - 1u] < 2u) continue;
+        had_two  = true;
+        two_base = two_base && p.rows <= 16u;
+    }
+    check(had_two && two_base, "solo: while a second chat reads or writes, pieces of 16 at most");
+    check(read_once(join.stepper, 0u, 0, 900) && read_once(join.stepper, 1u, 0, 100) && join.stepper.stale == 0u,
+          "solo: a chat joining in the middle; both read every row once, no stale ring row");
+
+    SoloRig cancel(32u);
+    act.clear();
+    solo_drive(cancel, {first}, [](sv::BatchLoop&, sv::Inbox& in, int t) {
+        if (t == 3) in.line(enqueue_v2(7u, alone(300u, 7), 2u));
+        if (t == 4) in.line("{\"cmd\":\"cancel\",\"req_id\":7,\"id\":7}");
+    }, act);
+    bool solo_after = false;
+    for (const FakeRingStepper::Piece& p : cancel.stepper.pieces) solo_after |= p.step > 5u && p.rows == 32u;
+    check(solo_after && read_once(cancel.stepper, 0u, 0, 900), "solo: the joined chat cancelled, solo pieces again");
+    check(any_frame_has(cancel.frames, "\"req_id\":7", "cancelled"), "solo: the joined chat ends cancelled");
+}
+
+void test_solo_pieces_reuse_and_host_ram() {
+    const std::vector<int32_t>              first = branch(900u, 0u, 1);
+    const std::vector<std::vector<int32_t>> share{first, branch(600u, 300u, 2), branch(500u, 400u, 3)};
+    SoloRig                                 on(32u), off(0u);
+    std::vector<uint32_t>                   act;
+    solo_drive(on, share, nullptr, act);
+    solo_drive(off, share, nullptr, act);
+    check(on.stepper.resumed_at == off.stepper.resumed_at && on.stepper.stale == 0u,
+          "solo: shared beginnings reused as with the switch off, no stale ring row");
+    bool from_600 = false;
+    for (const FakeRingStepper::Piece& p : on.stepper.pieces) from_600 |= p.first == 600 && p.rows == 32u;
+    check(from_600, "solo: a chat going on from 600 (no ladder) reads solo pieces from there");
+    std::vector<int32_t>                    back = branch(1000u, 0u, 1);
+    std::vector<int32_t>                    again = back;
+    again.insert(again.end(), {70, 71, 72, 73});
+    const std::vector<std::vector<int32_t>> moved{back, alone(400u, 1), alone(400u, 2), again};
+    SoloRig                                 ram_on(32u), ram_off(0u);
+    solo_drive(ram_on, moved, nullptr, act);
+    solo_drive(ram_off, moved, nullptr, act);
+    check(ram_on.stepper.resumed_at == ram_off.stepper.resumed_at && !ram_on.stepper.resumed_at.empty() &&
+              ram_on.stepper.stale == 0u,
+          "solo: a chat moved to host RAM comes back where it does with the switch off");
+    check(frames_with(ram_on.frames, "\"event\":\"done\"") == 4u && frames_with(on.frames, "\"event\":\"done\"") == 3u,
+          "solo: every reused and returning chat ends");
+}
+
+// 24 chats arriving together, each with its own slot: every chat reads every row once and ends; no step with two or
+// more chats at work holds a solo piece.
+class FakePieceStepper final : public sv::BatchStepper {
+public:
+    std::vector<std::vector<int32_t>> fed;  // a slot's positions in step order
+    std::vector<uint32_t>             big;  // the step numbers with a run of more than 16 rows
+    uint32_t                          steps = 0u;
+
+    bool reset_slot(uint32_t slot, std::string&) override {
+        if (slot >= fed.size()) fed.resize(slot + 1u);
+        fed[slot].clear();
+        return true;
+    }
+    uint64_t free_hbm_bytes() const override { return 48ull << 30; }
+    bool step_batch(const std::vector<sv::BatchRow>& rows, uint32_t, bool, std::vector<std::vector<float>>& logits_out,
+                    std::string&) override {
+        ++steps;
+        logits_out.assign(rows.size(), {});
+        size_t run = 0u;
+        for (size_t i = 0u; i < rows.size(); ++i) {
+            run = (i > 0u && rows[i - 1u].slot_id == rows[i].slot_id) ? run + 1u : 1u;
+            if (run == 17u) big.push_back(steps);
+            if (rows[i].slot_id >= fed.size()) fed.resize(rows[i].slot_id + 1u);
+            fed[rows[i].slot_id].push_back(rows[i].position);
+            if (!rows[i].want_logits) continue;
+            logits_out[i].assign(kVocab, 0.0f);
+            logits_out[i][size_t(rows[i].token + 1) % kVocab] = 10.0f;
+        }
+        return true;
+    }
+};
+
+void test_solo_pieces_24_chats() {
+    std::vector<std::string>        frames;
+    sv::Wire                        wire([&](const std::string& l) { frames.push_back(l); });
+    sv::Inbox                       inbox(wire, true, false);
+    FakePieceStepper                stepper;
+    banz::dsv41::sched::SchedConfig cfg{};
+    cfg.max_slots                 = 24u;
+    cfg.max_positions             = 1024u;
+    cfg.solo_prefill_budget       = 16u;
+    cfg.concurrent_prefill_budget = 16u;
+    cfg.solo_piece_rows           = 32u;
+    sv::BatchLoop loop(stepper, wire, inbox, kVocab, cfg);
+    for (uint32_t c = 0u; c < 24u; ++c) inbox.line(enqueue_v2(c + 1u, alone(100u + 7u * c, int32_t(c)), 3u));
+    std::vector<uint32_t> active;
+    for (int k = 0; k < 2000 && !(loop.scheduler().empty() && loop.pending_count() == 0u && k > 0); ++k) {
+        const uint32_t before = stepper.steps;
+        check(loop.tick(), "solo 24: tick ok");
+        for (uint32_t s = before; s < stepper.steps; ++s) active.push_back(loop.scheduler().active_count());
+    }
+    bool crowd_base = true;
+    for (uint32_t s : stepper.big) crowd_base = crowd_base && s - 1u < active.size() && active[s - 1u] <= 1u;
+    check(crowd_base, "solo 24: no solo piece while two or more chats are at work");
+    check(frames_with(frames, "\"event\":\"done\"") == 24u, "solo 24: every chat ends");
+    bool once = stepper.fed.size() == 24u;
+    for (uint32_t c = 0u; once && c < 24u; ++c) {
+        for (uint32_t p = 0u; p < 100u + 7u * c; ++p) once = once && p < stepper.fed[c].size() && stepper.fed[c][p] == int32_t(p);
+    }
+    check(once, "solo 24: every chat reads every prompt row once, in order");
+}
+
+// BANZ_PROMPT_LADDER in the request loop (the stepper's ladder L 40, a 21, W 8, D 5, pieces of 16 rows; the loop adds
+// the stepper's truncate room, 368 rows, as the ladder's resume rows: tail 520, so a 900 token prompt's end is 368 and
+// its floor 520). No chat reads more rows than with the ladder off:
+// - a later chat sharing 600 tokens (above the floor, within the room of the first chat's 902 rows) reuses them;
+// - one sharing 500 (below the floor and past the room: the ladder off reads it whole too) starts fresh with a ladder;
+// - the next turn goes on from the end and runs no ladder;
+// - a 1,000 token chat moved to host RAM by two others comes back at its prompt's last full page (896; its floor 632).
+void test_ladder_never_behind_live() {
+    const std::vector<int32_t>              first = branch(900u, 0u, 1);
+    const std::vector<std::vector<int32_t>> share{first, branch(600u, 300u, 2), branch(500u, 400u, 3)};
+    const LadderRun                         on = ladder_run(share, true), off = ladder_run(share, false);
+    check(on.rows.size() == 3u && off.rows.size() == 3u, "ladder: three chats stepped");
+    if (on.rows.size() != 3u || off.rows.size() != 3u) return;
+    check(on.first_end[0] == 368 && off.first_end[0] == 0, "ladder: a fresh 900 token prompt runs its ladder to 368");
+    check(on.rows[1] == off.rows[1] && on.rows[1] < 320u,
+          "ladder: a chat sharing 600 tokens (above the floor 520) reuses them as with the ladder off (" +
+              std::to_string(on.rows[1]) + " rows, off " + std::to_string(off.rows[1]) + ")");
+    check(on.rows[2] == off.rows[2] && on.first_end[2] > 0,
+          "ladder: a chat sharing 500 (below the floor, past the room) reads it whole as with the ladder off, with a ladder");
+    std::vector<int32_t> next = first;
+    for (int32_t t = 0; t < 20; ++t) next.push_back(10 + t);
+    const LadderRun turn = ladder_run({first, next}, true);
+    check(turn.rows.size() == 2u && turn.rows[1] < 30u && turn.first_end[1] == 0,
+          "ladder: the next turn goes on from the end and runs no ladder");
+    std::vector<int32_t> back = branch(1000u, 0u, 1);
+    const std::vector<std::vector<int32_t>> moved{back, alone(400u, 1), alone(400u, 2),
+                                                  [&] { auto n = back; n.insert(n.end(), {70, 71, 72, 73}); return n; }()};
+    const LadderRun ram = ladder_run(moved, true), ram_off = ladder_run(moved, false);
+    check(ram.resumed == ram_off.resumed && !ram.resumed.empty() && ram.resumed.back() == 896u,
+          "ladder: a chat moved to host RAM comes back at 896 as with the ladder off");
+    check(on.stale == 0u && turn.stale == 0u && ram.stale == 0u, "ladder: no stale ring row read");
+}
+
 } // namespace
 
 int main() {
     ::setenv("BANZ_DSV41_PREFIX_REUSE", "1", 1);  // read once, by the first match of a prompt over 64 tokens
+    ::setenv("BANZ_PROMPT_LADDER", "1", 1);  // read once; only a stepper that gives a ladder runs one
     test_greedy_length();
     test_eos_and_cancel();
     test_bounds_and_failure();
     test_thinking_and_sampling();
     test_inbox();
+    test_inbox_fresh_seed();
     test_radix_checkpoints_pin_reuse_evict_lru();
+    test_steer_field_reaches_every_row();
     test_host_tier_brings_a_chat_back();
+    test_a_second_cut_reads_no_row_of_the_longer_chat();
+    test_a_cut_below_a_restored_window_reads_no_unknown_row();
     test_serve_tree_branch_a_and_b_and_conf_gate();
+    test_ladder_never_behind_live();
+    test_ladder_layers_in_loop();
+    test_ladder_turn_in_loop();
+    test_solo_pieces_alone();
+    test_solo_pieces_join_and_cancel();
+    test_solo_pieces_reuse_and_host_ram();
+    test_solo_pieces_24_chats();
+    for (uint32_t chats : {1u, 2u, 4u, 8u, 12u, 16u, 24u}) test_refused_step_fails_only_its_chats(chats);
+    test_stood_rerun_only_counts();
+    for (uint32_t chats : {1u, 2u, 4u, 8u, 12u, 16u, 24u}) test_non_finite_draw_ends_only_its_chat(chats);
+    check(g_kv_events == 0u, "core KV copy off: no row event reaches it");
+    g_core_kv = true;  // the same loops again, each row event compared with the core pool's copy
+    test_host_tier_brings_a_chat_back();
+    test_a_second_cut_reads_no_row_of_the_longer_chat();
+    test_a_cut_below_a_restored_window_reads_no_unknown_row();
+    test_serve_tree_branch_a_and_b_and_conf_gate();
+    check(g_kv_events > 0u, "core KV copy on: " + std::to_string(g_kv_events) + " row events compared");
     std::printf("test_banz_dsv41_serve: %d checks, %d failures\n", g_checks, g_fails);
     return g_fails == 0 ? 0 : 1;
 }

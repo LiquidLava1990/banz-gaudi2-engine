@@ -192,9 +192,6 @@ public:
         const Plan& p = plans_[slot];
         return pos < p.n_prompt ? p.rope_idx[pos] : int32_t(int64_t(pos) + p.delta);
     }
-    void rows_for_batch(const uint32_t* slots, const int32_t* pos, uint32_t n, int32_t* out) const {
-        for (uint32_t i = 0; i < n; ++i) out[i] = pos[i] < 0 ? pos[i] : row(slots[i], uint32_t(pos[i]));
-    }
 
 private:
     struct Plan {

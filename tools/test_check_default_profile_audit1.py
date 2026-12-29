@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: Apache-2.0
-"""Unit tests for Opus Deep Audit #1 fixes in tools/check_default_profile.py.
+"""Unit tests for Deep Audit #1 fixes in tools/check_default_profile.py.
 
 Covers:
   - P2-3: fail closed whenever any required policy-lock key is missing, null, or malformed.

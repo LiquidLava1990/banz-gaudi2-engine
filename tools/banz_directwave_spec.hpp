@@ -32,6 +32,7 @@
 
 #pragma once
 
+#include "banz/core/chain/tpc_tensor.hpp"
 #include "banz/async_mtp.hpp"
 #include "banz/chained_step_ecb.hpp"
 #include "banz/contracts.hpp"
@@ -128,14 +129,6 @@ struct DirectWaveSpecConfig {
     return u;
 }
 
-[[nodiscard]] inline constexpr bool bf16_is_nan(uint16_t b) noexcept {
-    return ((b & 0x7F80u) == 0x7F80u) && ((b & 0x007Fu) != 0u);
-}
-
-[[nodiscard]] inline constexpr bool bf16_is_inf(uint16_t b) noexcept {
-    return (b & 0x7FFFu) == 0x7F80u;
-}
-
 [[nodiscard]] inline constexpr bool bf16_is_nan_or_inf(uint16_t b) noexcept {
     return (b & 0x7F80u) == 0x7F80u;
 }
@@ -178,38 +171,6 @@ inline size_t sanitize_bf16_nan_inf(uint16_t* data, size_t count, uint16_t repla
     uint32_t dim0_size,
     bool bypass_l0_cache = false) noexcept {
     return ::ge::make_tpc_tensor_2d(dev_va, dt, dim0_size, 1u, bypass_l0_cache);
-}
-
-// 3D contiguous Gaudi 2 TPC tensor descriptor [dim0, dim1, dim2] (dim0 fastest).
-// Populates high stride bits if `dim0 * dim1` exceeds 32 bits.
-[[nodiscard]] inline ::ge::BlockTpcTensor make_tpc_tensor_3d(
-    uint64_t dev_va,
-    ::ge::TpcTensorDataType dt,
-    uint32_t dim0_size,
-    uint32_t dim1_size,
-    uint32_t dim2_size,
-    bool bypass_l0_cache = false) noexcept {
-    ::ge::BlockTpcTensor t{};
-    t.base_addr_low  = static_cast<uint32_t>(dev_va & 0xFFFFFFFFULL);
-    t.base_addr_high = static_cast<uint32_t>(dev_va >> 32);
-    const uint32_t last_dim = (dim2_size > 1u) ? 2u : ((dim1_size > 1u) ? 1u : 0u);
-    t.tensor_config = (static_cast<uint32_t>(dt) & 0xFu)
-                    | (0x1Fu << 8)
-                    | (last_dim << 16)
-                    | (bypass_l0_cache ? (1u << 25) : 0u);
-    const uint64_t s2 = static_cast<uint64_t>(dim0_size) * static_cast<uint64_t>(dim1_size);
-    t.dim_0_size   = dim0_size;
-    t.dim_0_stride = 1u;
-    t.dim_1_size   = dim1_size;
-    t.dim_1_stride = dim0_size;
-    t.dim_2_size   = dim2_size;
-    t.dim_2_stride = static_cast<uint32_t>(s2 & 0xFFFFFFFFULL);
-    t.dim_2_size_stride_high = static_cast<uint32_t>((s2 >> 32) << 16);
-    t.dim_3_size   = 1u;
-    t.dim_3_stride = 0u;
-    t.dim_4_size   = 1u;
-    t.dim_4_stride = 0u;
-    return t;
 }
 
 // ============================================================================
@@ -450,7 +411,7 @@ struct MtpVerifyLaunchConfig {
         ::ge::ChainOpSpec sp{};
         sp.engine_group = ::ge::kScalGroupTpc;
         sp.wait_before  = ::ge::ChainBarrierMode::kNone;
-        sp.signal_after = true; // Safe for `in_chain_sob_reset = true` (Opus P1-1)
+        sp.signal_after = true; // Safe for `in_chain_sob_reset = true` (Review P1-1)
         if (!make_mtp_verify_tpc_params(kernel_text_va, kernel_code_hash, small_vlm,
                                         batch_dev[b], cfg, sp.tpc, err_msg)) {
             return false;
@@ -716,9 +677,6 @@ public:
     }
 
     [[nodiscard]] const ::banz::HybridSpecStateBank& bank() const noexcept { return bank_; }
-    [[nodiscard]] uint32_t ple_canonical_local(uint32_t seq) const noexcept {
-        return (seq < ple_canonical_.size()) ? ple_canonical_[seq] : 0u;
-    }
     [[nodiscard]] uint64_t total_rollbacks() const noexcept { return rollbacks_; }
 
 private:
@@ -820,13 +778,6 @@ struct EarlyTapCapturePlan {
         return static_cast<uint64_t>(num_rows) * row_stride_bytes();
     }
 
-    [[nodiscard]] constexpr uint64_t tap_slot_va(uint64_t base_va,
-                                                 uint32_t row,
-                                                 uint32_t tap_slot) const noexcept {
-        return base_va +
-               static_cast<uint64_t>(row) * row_stride_bytes() +
-               static_cast<uint64_t>(tap_slot) * hidden_dim * elem_bytes;
-    }
 };
 
 // Interleaves independent tail target layer stages with early-tapped 5-layer drafter
@@ -1195,70 +1146,6 @@ public:
 #endif
     }
 
-    // Allocates one private disjoint `sm=1` SOB+monitor pair targeting this stream's scheduler.
-    [[nodiscard]] bool init_cross_sob(CrossStreamSobHandle& out,
-                                      uint32_t slot_offset = 0u,
-                                      uint8_t fence_id = static_cast<uint8_t>(::ge::kChainFenceId),
-                                      std::string* err_msg = nullptr) const {
-        out = CrossStreamSobHandle{};
-        if (!ready_ || !scal_ || !sched_handle_) {
-            if (err_msg) *err_msg = "Secondary stream not open";
-            return false;
-        }
-#if !defined(__unix__)
-        (void)slot_offset; (void)fence_id;
-        return false;
-#else
-        if (scal_detail::is_hcl_loaded_in_process()) {
-            if (err_msg) *err_msg = "HCL loaded in-process; sm=1 pool blocked";
-            return false;
-        }
-        using FnGetByName   = int (*)(void*, const char*, void**);
-        using FnSoPoolInfo  = int (*)(void*, scal_detail::SoPoolInfoAbi*);
-        using FnCoreInfoV2  = int (*)(void*, scal_detail::ControlCoreInfoV2Abi*);
-        auto fn_so_pool   = reinterpret_cast<FnGetByName>(api_.scal_get_so_pool_handle_by_name);
-        auto fn_so_info   = reinterpret_cast<FnSoPoolInfo>(api_.scal_so_pool_get_info);
-        auto fn_mon_pool  = reinterpret_cast<FnGetByName>(api_.scal_get_so_monitor_handle_by_name);
-        auto fn_mon_info  = reinterpret_cast<FnSoPoolInfo>(dlsym(api_.handle, "scal_monitor_pool_get_info"));
-        auto fn_core_info = reinterpret_cast<FnCoreInfoV2>(dlsym(api_.handle, "scal_control_core_get_infoV2"));
-        if (!fn_so_pool || !fn_so_info || !fn_mon_pool || !fn_mon_info || !fn_core_info) {
-            if (err_msg) *err_msg = "Missing libscal.so monitor/core symbols";
-            return false;
-        }
-        void* sp = nullptr;
-        void* mp = nullptr;
-        scal_detail::SoPoolInfoAbi spi{};
-        scal_detail::SoPoolInfoAbi mpi{};
-        if (fn_so_pool(scal_, "network_gp_sos_2", &sp) != 0 || !sp ||
-            fn_mon_pool(scal_, "network_gp_monitors_2", &mp) != 0 || !mp ||
-            fn_so_info(sp, &spi) != 0 || fn_mon_info(mp, &mpi) != 0 ||
-            spi.smIndex != mpi.smIndex) {
-            if (err_msg) *err_msg = "Same-SM network_gp_*_2 pool unavailable";
-            return false;
-        }
-        if (spi.size <= scal_detail::kPchainReservedTopSobs + slot_offset ||
-            mpi.size <= scal_detail::kPchainReservedTopMons + slot_offset) {
-            if (err_msg) *err_msg = "Insufficient headroom below PreparedChain reserved top SOBs/mons";
-            return false;
-        }
-        scal_detail::ControlCoreInfoV2Abi cinfo{};
-        if (fn_core_info(sched_handle_, &cinfo) != 0 || cinfo.dccm_message_queue_address == 0ULL) {
-            if (err_msg) *err_msg = "Failed to query scheduler DCCM message queue address";
-            return false;
-        }
-        out.ready         = true;
-        out.sm_index      = spi.smIndex;
-        out.sm_base_addr  = (spi.smBaseAddr != 0ULL)
-                                ? spi.smBaseAddr
-                                : (0x1000007FFC100000ULL + static_cast<uint64_t>(spi.smIndex) * 0x200000ULL);
-        out.sob_id        = static_cast<uint16_t>(spi.baseIdx + slot_offset);
-        out.mon_id        = static_cast<uint16_t>(mpi.baseIdx + slot_offset);
-        out.sched_dccm_mq = cinfo.dccm_message_queue_address;
-        out.fence_id      = fence_id;
-        return true;
-#endif
-    }
-
     [[nodiscard]] bool submit(const std::vector<uint8_t>& pkt,
                               uint64_t* out_target,
                               uint32_t cg_increments = 1u,
@@ -1319,32 +1206,6 @@ public:
                 }
             }
         }
-    }
-
-    [[nodiscard]] static bool query_cg_value(::ge::DirectScalCard& card,
-                                             const char* cg_name,
-                                             uint64_t& out_val) noexcept {
-        out_val = 0ULL;
-        if (!card.is_open() || !card.scal_handle()) return false;
-#if !defined(__unix__)
-        (void)cg_name;
-        return false;
-#else
-        ::ge::ScalApiTable api{};
-        if (!::ge::load_scal_api(api, nullptr)) return false;
-        using FnGetByName = int (*)(void*, const char*, void**);
-        using FnCgInfoV3  = int (*)(void*, scal_detail::CgInfoV3Abi*);
-        void* cg = nullptr;
-        scal_detail::CgInfoV3Abi info{};
-        const bool ok =
-            reinterpret_cast<FnGetByName>(api.scal_get_completion_group_handle_by_name)(
-                card.scal_handle(), cg_name, &cg) == 0 &&
-            cg != nullptr &&
-            reinterpret_cast<FnCgInfoV3>(api.scal_completion_group_get_infoV3)(cg, &info) == 0;
-        if (ok) out_val = info.current_value;
-        ::ge::unload_scal_api(api);
-        return ok;
-#endif
     }
 
     void close() noexcept {
@@ -1439,17 +1300,6 @@ struct SramHotExpertConfig {
         c.budget_bytes              = budget;
         c.expert_weight_bytes       = 1536ULL * 1024ULL; // 1.5 MiB (e.g. N=768,K=2048 or N=1024,K=1536 FP8)
         c.expert_scale_bytes        = 512ULL;            // 128 FP32 block-128 scales
-        return c;
-    }
-
-    [[nodiscard]] static constexpr SramHotExpertConfig qwen4_gate_up_2mib(
-        uint64_t sram_base = ::ge::kGaudi2SramBaseAddr,
-        uint64_t sram_bytes = ::ge::kSramTotalBytes,
-        uint64_t budget = 24ULL * 1024ULL * 1024ULL,
-        uint64_t act_headroom = 1024ULL * 1024ULL) noexcept {
-        SramHotExpertConfig c = qwen4_1_5mib(sram_base, sram_bytes, budget, act_headroom);
-        c.expert_weight_bytes = 2048ULL * 1024ULL;       // 2.0 MiB (N=1024, K=2048 FP8)
-        c.expert_scale_bytes  = 512ULL;                  // (1024/128)*(2048/128)*4 = 512 B
         return c;
     }
 
@@ -1631,11 +1481,6 @@ public:
         }
     }
 
-    [[nodiscard]] HotStats expert_stats(uint16_t layer, uint16_t exp_id) const noexcept {
-        auto it = stats_.find(ExpertKey{layer, exp_id}.packed());
-        return (it != stats_.end()) ? it->second : HotStats{};
-    }
-
     [[nodiscard]] std::vector<ExpertKey> top_hot_candidates(uint32_t limit = 0u) const {
         struct Scored {
             ExpertKey key;
@@ -1726,18 +1571,6 @@ public:
         const auto lit = layers_.find(layer);
         if (lit == layers_.end() || exp_id >= lit->second.num_experts) return 0ULL;
         return lit->second.weights_base + static_cast<uint64_t>(exp_id) * lit->second.weight_stride;
-    }
-
-    [[nodiscard]] uint64_t scale_va_for_expert(uint16_t layer, uint16_t exp_id) const noexcept {
-        const auto pit = pinned_.find(ExpertKey{layer, exp_id}.packed());
-        if (pit != pinned_.end() && pit->second.sram_scale_va != 0ULL) {
-            return pit->second.sram_scale_va;
-        }
-        const auto lit = layers_.find(layer);
-        if (lit == layers_.end() || exp_id >= lit->second.num_experts || lit->second.scales_base == 0ULL) {
-            return 0ULL;
-        }
-        return lit->second.scales_base + static_cast<uint64_t>(exp_id) * lit->second.scale_stride;
     }
 
     [[nodiscard]] int32_t sram_slot_for_expert(uint16_t layer, uint16_t exp_id) const noexcept {
@@ -1960,20 +1793,6 @@ private:
     return pkt;
 }
 
-// Builds a Gaudi 2 MME Static QMAN payload for `ChainedMmeOpSpec::raw_qman_override` that
-// omits duplicate static `MME_CTRL_LO_CMD` so Engine ARC `WD_FENCE_AND_EXE` (`MmeWdCtxt`)
-// commits the activation exactly once.
-[[nodiscard]] inline std::vector<uint8_t> build_wd_mme_qman_payload(
-    const std::array<uint32_t, ::ge::kGaudi2MmeDescDwords>& patched_dw) {
-    std::vector<uint8_t> pkt;
-    pkt.reserve(768u);
-    ::ge::append_qman_wreg_bulk(pkt, ::ge::kRegMmeBaseAddrCout1Lo, patched_dw.data(), 1u, false);
-    ::ge::append_qman_wreg_bulk(pkt, static_cast<uint16_t>(::ge::kRegMmeBaseAddrCout1Lo + 0x08u), patched_dw.data() + 2u, 3u, false);
-    ::ge::append_qman_wreg_bulk(pkt, static_cast<uint16_t>(::ge::kRegMmeBaseAddrCout1Lo + 0x20u), patched_dw.data() + 8u, 87u, false);
-    ::ge::append_qman_nop(pkt, /*eng_barrier=*/true, /*msg_barrier=*/true, /*swtc=*/true);
-    return pkt;
-}
-
 // Safely patches the first `ALLOC_BARRIER_V2::target_value` inside a CCB built by
 // `ChainedStepBuilder` to add `force_order_inc` (e.g. +1 when SCAL completion group
 // has `force_order == true`). Walks commands strictly by opcode and alignment.
@@ -2033,57 +1852,6 @@ private:
     return patched > 0u;
 }
 
-// Re-encodes an outer single-doorbell CCB directly from a finalized `ChainedStepImage`
-// targeting `card.compute_cg_index()` with exact `force_order_inc` and engine groups.
-[[nodiscard]] inline bool build_live_ccb_from_chained_image(
-    const ::banz::ChainedStepImage& img,
-    uint8_t cg_index,
-    uint16_t barrier_target,
-    uint32_t cmd_align,
-    bool include_recipe_base,
-    std::vector<uint8_t>& out_ccb,
-    std::string* err_msg = nullptr) {
-    if (!img.valid() || img.active_engine_groups.empty()) {
-        if (err_msg) *err_msg = "Invalid ChainedStepImage";
-        return false;
-    }
-    ::ge::CommandStreamBuilder ccb;
-    ccb.set_command_alignment(cmd_align);
-    if (include_recipe_base) {
-        ccb.emit_update_recipe_base0(img.recipe_base_dev_va,
-                                     img.active_engine_groups.data(),
-                                     static_cast<uint8_t>(img.active_engine_groups.size()));
-    }
-    ccb.emit_alloc_barrier_v2(cg_index,
-                              barrier_target,
-                              img.active_engine_groups.data(),
-                              static_cast<uint8_t>(img.active_engine_groups.size()),
-                              img.allocate_so_set,
-                              img.release_so_set,
-                              img.watch_dog_sig_value,
-                              img.b2b_exec_with_no_fence);
-    for (uint8_t g : img.active_engine_groups) {
-        const uint8_t sl = (g == ::ge::kScalGroupMme) ? 0u : ((g == ::ge::kScalGroupTpc) ? 1u : 2u);
-        const auto& gs = img.groups[sl];
-        if (!gs.active) continue;
-        ccb.emit_dispatch_ecb_v3(gs.engine_group_type,
-                                 gs.dyn_core_addr,
-                                 gs.static_offset_chunks,
-                                 gs.single_static_chunk,
-                                 gs.single_dynamic_chunk,
-                                 gs.static_eng_offset_chunks);
-    }
-    ccb.emit_dispatch_barrier(img.active_engine_groups.data(),
-                              static_cast<uint8_t>(img.active_engine_groups.size()));
-    ccb.pad_to_256();
-    if (ccb.has_error()) {
-        if (err_msg) *err_msg = "CommandStreamBuilder overflow";
-        return false;
-    }
-    out_ccb = ccb.bytes();
-    return true;
-}
-
 struct N2OrdinalGuardResult {
     bool exact_finalize_ok       = false;
     bool exact_integrity_ok      = false;
@@ -2094,7 +1862,7 @@ struct N2OrdinalGuardResult {
     std::string under_thresh_err;
 };
 
-// Verifies the Opus N-2 producer-ordinal wait contract in `ChainedStepBuilder`:
+// Verifies the Review N-2 producer-ordinal wait contract in `ChainedStepBuilder`:
 //   - Case A (positive): 2 TPC producers (`sig_inc=4`, 24 TPCs -> ordinal 3 then 6 units of 32)
 //     followed by an MME consumer waiting on `thresh=6` -> PASS finalize + integrity + DAG.
 //   - Case B (negative): same 2 TPC producers, MME consumer waiting on `thresh=3` (< 6) ->

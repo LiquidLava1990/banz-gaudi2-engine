@@ -21,6 +21,7 @@
 
 #pragma once
 
+#include "banz/core/scalar.hpp"
 #include "banz/mme_cache.hpp"
 #include "banz/native_mme_desc.hpp"
 #include "banz/scal_packets.hpp"
@@ -226,21 +227,8 @@ struct MmeRmwChainValidation {
 }
 
 // Software BF16 RNE conversion helpers for exact Item #18 wave-accumulation oracle.
-[[nodiscard]] inline uint16_t f32_to_bf16_rne(float f) noexcept {
-    uint32_t u = 0u;
-    std::memcpy(&u, &f, sizeof(u));
-    if ((u & 0x7FFFFFFFu) > 0x7F800000u) return 0x7FC0u; // qNaN
-    const uint32_t lsb = (u >> 16) & 1u;
-    u += 0x7FFFu + lsb;
-    return static_cast<uint16_t>(u >> 16);
-}
-
-[[nodiscard]] inline float bf16_to_f32(uint16_t b) noexcept {
-    const uint32_t u = static_cast<uint32_t>(b) << 16;
-    float f = 0.0f;
-    std::memcpy(&f, &u, sizeof(f));
-    return f;
-}
+using ::banz::core::scalar::f32_to_bf16_rne;
+using ::banz::core::scalar::bf16_to_f32;
 
 // Emulates Gaudi 2 MME hardware RMW BF16 ADD RNE across `expert_outputs[0..U-1]`:
 //   - Slot 0 overwrites `out` (ignores any pre-existing garbage in `out`)

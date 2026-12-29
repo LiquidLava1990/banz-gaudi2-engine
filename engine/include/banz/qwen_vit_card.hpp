@@ -12,6 +12,7 @@
 //   void icache_invalidate();
 #pragma once
 
+#include "banz/core/chain/tpc_tensor.hpp"
 #include "banz/hw_direct_scal.hpp"
 #include "banz/qwen_vision.hpp"
 #include "banz/tpc_elf.hpp"
@@ -108,10 +109,10 @@ inline ge::BlockTpcTensor tensor_nd(uint64_t va, ge::TpcTensorDataType dt, std::
     t.dim_1_stride = sz[0];
     t.dim_2_size = sz[2];
     t.dim_2_stride = uint32_t(st2 & 0xFFFFFFFFULL);
-    t.dim_2_size_stride_high = uint32_t((st2 >> 32) << 16);
+    t.dim_2_size_stride_high = ::banz::core::chain::tpc_stride_high(st2);
     t.dim_3_size = sz[3];
     t.dim_3_stride = uint32_t(st3 & 0xFFFFFFFFULL);
-    t.dim_3_size_stride_high = uint32_t((st3 >> 32) << 16);
+    t.dim_3_size_stride_high = ::banz::core::chain::tpc_stride_high(st3);
     t.dim_4_size = 1u;
     t.dim_4_stride = 0u;
     return t;

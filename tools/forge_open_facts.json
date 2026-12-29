@@ -1,0 +1,72 @@
+{
+  "about": "What a model does that neither its config.json nor its tensor names say (banz_forge_open.py). questions: asked of every model; look: words that mark the place in the reference code. answers: read by hand from that code, by text model type; says: the line that proves it, looked up again on every run. differences: why a field of the forged spec differs from the served one.",
+  "reference_roots": ["/opt/banz-work"],
+  "skip_places": "(?i)vision|visual|image|audio|mtp",
+  "questions": [
+    {"path": "dimensions.attention.rope.interleaved", "when": {"path": "dimensions.attention.rope.enabled"}, "look": ["view_as_complex", "x\\.shape\\[-1\\] // 2", "\\[\\.\\.\\., (0|1)?::2\\]", "torch\\.cat\\(\\(-x"], "ask": "which two values of a head turn together: true for 2i with 2i + 1, false for i with the value half a turned part on (rotate_half)"},
+    {"path": "dimensions.attention.output_gate_type", "when": {"path": "dimensions.attention.attention_output_gate"}, "look": ["sigmoid\\((self\\.gate_proj|gate)", "tanh\\((self\\.gate_proj|gate)", "gate_proj\\("], "ask": "the function of the attention output gate"},
+    {"path": "dimensions.norm.type", "look": ["rsqrt", "pow\\(mean\\w*, -0\\.5\\)", "rms_norm\\(", "mean\\(-1, keepdim=True\\)"], "ask": "the form of the layer norms (RMSNorm, or another one)"},
+    {"path": "dimensions.norm.weight_offset", "look": ["1(\\.0)? \\+ self\\.weight", "\\* self\\.weight", "rms_norm\\("], "ask": "the layer norms multiply by the weight (0.0) or by 1 + weight (1.0)"},
+    {"path": "dimensions.norm.final_weight_offset", "look": ["self\\.norm = "], "ask": "the same for the norm before the head, which may be another class"},
+    {"path": "dimensions.norm.embedding_norm.kind", "look": ["embed_norm\\(", "embed_scale", "hidden_size\\s*\\*\\*\\s*0\\.5", "self\\.embed_tokens\\(", "self\\.embed\\("], "ask": "a norm on the token embedding (rms_no_weight) or none; a plain factor on it has no field in the spec yet"},
+    {"path": "dimensions.norm.qk_norm", "look": ["qk_norm\\(", "q_norm\\(", "query_states = ", "def forward\\(.*start_pos"], "ask": "are queries and keys normed before the rope, also without a weight"},
+    {"path": "dimensions.norm.qk_norm_type", "when": {"path": "dimensions.norm.qk_norm"}, "look": ["qk_norm\\(", "q_norm\\("], "ask": "over a head with a weight (per_head), a head without one (per_head_no_weight) or the whole row (per_dim)"},
+    {"path": "dimensions.ffn.activation", "look": ["act_fn", "F\\.silu", "F\\.gelu"], "ask": "the activation of the FFN"}
+  ],
+  "answers": {
+    "muse_glimmer_text": [
+      {"path": "dimensions.attention.rope.interleaved", "value": false, "file": "modeling_muse_glimmer.py", "in": "rotate_half", "says": "x[..., x.shape[-1] // 2 :]"},
+      {"path": "dimensions.attention.output_gate_type", "value": "sigmoid", "file": "modeling_muse_glimmer.py", "in": "MuseGlimmerTextAttention.forward", "says": "attn_output * torch.sigmoid(self.gate_proj(hidden_states))"},
+      {"path": "dimensions.norm.type", "value": "RMSNorm", "file": "modeling_muse_glimmer.py", "in": "MuseGlimmerTextCenteredRMSNorm._norm", "says": "x * torch.rsqrt(x.pow(2).mean(-1, keepdim=True) + self.eps)"},
+      {"path": "dimensions.norm.weight_offset", "value": 1.0, "file": "modeling_muse_glimmer.py", "in": "MuseGlimmerTextCenteredRMSNorm.forward", "says": "output * (1.0 + self.weight.float())"},
+      {"path": "dimensions.norm.final_weight_offset", "value": 0.0, "file": "modeling_muse_glimmer.py", "in": "MuseGlimmerTextModel.__init__", "says": "self.norm = MuseGlimmerRMSNorm("},
+      {"path": "dimensions.norm.embedding_norm.kind", "value": "rms_no_weight", "file": "modeling_muse_glimmer.py", "in": "MuseGlimmerTextNormedEmbedding.__init__", "says": "MuseGlimmerRMSNorm(eps=norm_eps, with_scale=False)"},
+      {"path": "dimensions.norm.embedding_norm.eps", "value_of": "rms_norm_eps", "detail": true, "file": "modeling_muse_glimmer.py", "in": "MuseGlimmerTextModel.__init__", "says": "self.padding_idx, config.rms_norm_eps"},
+      {"path": "dimensions.norm.qk_norm", "value": true, "file": "modeling_muse_glimmer.py", "in": "MuseGlimmerTextAttention.forward", "says": "self.qk_norm(query_states) * self.qk_scale_factor"},
+      {"path": "dimensions.norm.qk_norm_type", "value": "per_head_no_weight", "file": "modeling_muse_glimmer.py", "in": "MuseGlimmerTextAttention.__init__", "says": "MuseGlimmerRMSNorm(eps=config.rms_norm_eps, with_scale=False)"}
+    ],
+    "deepseek_v41_text": [
+      {"path": "dimensions.attention.rope.interleaved", "value": true, "file": "model.py", "in": "apply_rotary_emb", "says": "view_as_complex(x.float().unflatten(-1, (-1, 2)))"}
+    ],
+    "qwen4_moe_text": [
+      {"path": "dimensions.attention.rope.interleaved", "value": false, "file": "modeling_qwen4_moe.py", "in": "rotate_half", "says": "x[..., x.shape[-1] // 2 :]"}
+    ]
+  },
+  "meaning": {
+    "muse_glimmer_text": {"module": "transformers.models.muse_glimmer.modeling_muse_glimmer", "rope": "apply_rotary_pos_emb", "rotary": "MuseGlimmerTextRotaryEmbedding", "layer_norm": "MuseGlimmerTextCenteredRMSNorm", "final_norm": "MuseGlimmerRMSNorm", "bare_norm": "MuseGlimmerRMSNorm", "ffn": "MuseGlimmerTextMLP", "head": "MuseGlimmerForConditionalGeneration"},
+    "deepseek_v41_text": {"module": "meaning_latent", "rope": "rope", "rotary": "rotary", "rotary_sparse": "rotary_sparse", "layer_norm": "Norm", "final_norm": "Norm", "ffn": "ffn", "ffn_matrices": ["w1", "w3", "w2"], "left_out": {"softcap": "the model has none"}},
+    "qwen4_moe_text": {"module": "transformers.models.qwen4_moe.modeling_qwen4_moe", "rope": "apply_rotary_pos_emb", "rotary": "Qwen4MoeTextRotaryEmbedding", "layer_norm": "Qwen4MoeTextRMSNorm", "final_norm": "Qwen4MoeTextRMSNorm", "grouped_norm": "qwen4_hc_ops_bf16", "ffn": "Qwen4MoeTextMLP", "ffn_sizes": ["moe_intermediate_size"], "left_out": {"softcap": "the model has none"}}
+  },
+  "differences": {
+    "every model": {
+      "(levers|runner_levers|tp1_runner_levers)\\..*": {"why": "tuned switches, set by card runs"},
+      "context_regimes\\..*": {"why": "sizes and names of the prompt forms, a serving choice"},
+      "model_id": {"why": "a label"},
+      "thinking_efforts": {"why": "read from the chat template and tried by hand, told to clients in /v1/models"},
+      "vision\\..*": {"why": "the picture tower is served from its own files"}
+    },
+    "deepseek_v41_text": {
+      "decode_loop\\.speculation\\.draft_walk_width": {"why": "how many drafts are walked at once, a serving choice", "served": 64},
+      "dimensions\\.attention\\.sparse_indexer\\.candidate_block_size": {"why": "the forge keeps it in the layouts block", "same_as": "deepseek_v41.layers.candidate_block_size"},
+      "dimensions\\.attention\\.sparse_indexer\\.candidate_source_layer": {"why": "the forge keeps it in the layouts block", "same_as": "deepseek_v41.layers.candidate_source_layer"},
+      "dimensions\\.attention\\.sparse_indexer\\.candidate_topk_blocks": {"why": "the forge keeps it in the layouts block", "same_as": "deepseek_v41.layers.candidate_topk_blocks"},
+      "layer_schedule\\.index_source_layers": {"why": "the forge keeps it in the layouts block", "same_as": "deepseek_v41.layers.index_source_layers"}
+    },
+    "qwen4_moe_text": {
+      "decode_loop\\.speculation\\..*": {"why": "drafter choices, set by card runs"},
+      "dimensions\\.attention\\.sparse_indexer\\.(index_share_for_mtp_iteration|tensors\\..*)": {"why": "notes on the drafter and on tensor shapes; the parser takes the shapes from the pack"},
+      "dimensions\\.engram_host_prefetch\\.(rows_per_shard|table_rows|total_ngram_rows|weight_scale_bf16_f32)": {"why": "sizes and scale of the stored table, read from its tensors when it is made"},
+      "family": {"why": "names the backend that serves it", "served": "hybrid_gdn_qsa_mhc_engram_host_ddr_moe"},
+      "kv_cache\\.dtype": {"why": "card memory form chosen for speed, not a fact of the model", "served": "int4_symmetric_group256"},
+      "kv_cache\\.scale_dtype": {"why": "card memory form chosen for speed, not a fact of the model", "served": "fp32"},
+      "layer_schedule\\.sliding_attention_layers": {"why": "an empty list and no list say the same: no window layer"},
+      "sharding\\..*": {"why": "card counts and placement, a serving choice"}
+    },
+    "muse_glimmer_text": {
+      "architecture\\.bos_token_id": {"why": "the chat template writes it; the engine's parser does not read the field"},
+      "architecture\\.step_lowering": {"why": "names the runner that serves it", "served": "row_decoder"},
+      "hf_reference\\.quantization": {"why": "the form of our pack, the checkpoint is BF16", "served": "fp8_dense_per_nblk128"},
+      "kv_cache\\.dtype": {"why": "card memory form chosen for speed, not a fact of the model", "served": "fp4_e2m1_group32"}
+    }
+  }
+}

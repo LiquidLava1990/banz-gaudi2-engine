@@ -1,0 +1,129 @@
+diff --git a/tools/banz_forge.py b/tools/banz_forge.py
+index 259ab03f2d127c6379c7b1c019080e8386b9bf5a..bb4b597b4a7bbc589dbaa834d14b610e8233d1b3 100644
+--- a/tools/banz_forge.py
++++ b/tools/banz_forge.py
+@@ -52,6 +52,7 @@
+ import argparse
+ import hashlib
+ import functools
++import importlib
+ import json
+ import math
+ import os
+@@ -62,6 +63,7 @@
+ from pathlib import Path
+ from typing import Any, Dict, FrozenSet, List, Optional, Sequence, Set, Tuple
+ import banz_forge_open as forge_open  # what no config key says: asked, never filled in here
++forge_layouts = importlib.import_module("banz_forge_layouts")  # own module beside this file; BANZ_FORGE_LAYOUTS=0 is V1
+ 
+ # Default repository paths (resolved relative to this script)
+ REPO_ROOT = Path(__file__).resolve().parent.parent
+@@ -2706,7 +2708,7 @@
+     shared_inter = int(text_cfg.get("shared_intermediate_size", moe_inter if n_shared > 0 else 0))
+     default_score = "sigmoid" if arch_family in ("glm5_next", "deepseek_v3", "deepseek_v4", "minimax") else "softmax"
+     scoring_func = str(text_cfg.get("scoring_func", default_score)).lower()
+-    if scoring_func not in ("sigmoid", "softmax"):
++    if scoring_func not in ("sigmoid", "softmax") + forge_layouts.router_score_funcs():
+         scoring_func = "softmax"
+     use_bias = bool(
+         text_cfg.get("use_routing_bias", False)
+@@ -3024,7 +3026,9 @@
+ 
+     arch_family = detect_arch_family(root_cfg, text_cfg)
+     has_vision = isinstance(root_cfg.get("vision_config"), dict)
+-    quant_summary, expert_wt_dtype = _detect_quantization(root_cfg, text_cfg, weight_keys)
++    quant_summary, expert_wt_dtype = forge_layouts.expert_dtype_overlay(
++        root_cfg, text_cfg, _detect_quantization(root_cfg, text_cfg, weight_keys)
++    )
+     engram_cfg = _detect_engram(root_cfg, text_cfg, weight_keys)
+     block_diff_cfg = _detect_block_diffusion(root_cfg, text_cfg)
+ 
+@@ -3167,6 +3171,8 @@
+         },
+         "decode_loop": decode_loop,
+     }
++    spec = forge_layouts.apply(spec, root_cfg, text_cfg, weight_index, hf_dir, build_tp_topology)
++    is_mla, supported_tp, default_tp = forge_layouts.lever_inputs(spec, is_mla)
+     forge_open.put_answers(spec, text_cfg)
+     _attach_spec_levers(
+         spec,
+@@ -4469,7 +4475,7 @@
+     H = int(arch["hidden_size"])
+     V = int(arch["vocab_size"])
+ 
+-    rep_layers, rep_labels = _pick_representative_2_layers(spec)
++    rep_layers, rep_labels = forge_layouts.representative_layers(spec) or _pick_representative_2_layers(spec)
+ 
+     # Estimate 2-layer synthetic HBM footprint per rank (weights + KV + activation scratch)
+     sched = spec.get("layer_schedule", {})
+@@ -4499,14 +4505,14 @@
+ 
+     extrap_mult = round(n_layers / 2.0, 3)
+ 
+-    tier2 = _extract_tier2_shards(weight_index, layers_to_load=(0, 1))
++    tier2 = forge_layouts.tier2_shards(spec, weight_index) or _extract_tier2_shards(weight_index, layers_to_load=(0, 1))
+ 
+     tier3_checklist = [
+         "1. Keep `rank{r}.bnzw` weight arena pinned in HBM (zero re-stream across code/kernel iterations).",
+         "2. Recompile modified TPC-C `.c` -> `.o` via CPU-only `tpc-clang -march=gaudi2 -O2` (<0.8s per kernel).",
+         "3. Refresh `.bzf1` MME cache offline via `banz_dump_mme` only if GEMM shapes changed (<2.0s CPU-only).",
+         "4. Hot-swap TPC ELF bytes into SRAM/HBM code arena and rebuild Direct-SCAL Host-ECB packet ring (<200ms).",
+-        "5. Re-run deterministic greedy token parity + p50/p99 decode latency check on Node A (modules 4,5,6,7).",
++        f"5. Re-run deterministic greedy token parity + p50/p99 decode latency check on {forge_layouts.tier3_target(spec, tp) or 'Node A (modules 4,5,6,7)'}.",
+     ]
+ 
+     return {
+@@ -4519,7 +4525,7 @@
+             "representative_layers": rep_layers,
+             "representative_labels": rep_labels,
+             "estimated_hbm_per_rank_gib": tier1_total_gib_per_rank,
+-            "full_model_hbm_per_rank_gib": round((full_wt_bytes / tp) / (1024.0 ** 3), 2),
++            "full_model_hbm_per_rank_gib": forge_layouts.rank_gib(spec, tp) or round((full_wt_bytes / tp) / (1024.0 ** 3), 2),
+             "extrapolation_multiplier": extrap_mult,
+             "extrapolation_formula": f"full_step_ms ~= (two_layer_step_ms * {extrap_mult:.3f}) + embed_lmhead_ms",
+         },
+@@ -6141,7 +6147,7 @@
+     else:
+         safe_node_a = [4, 5, 7]
+         default_mods = ",".join(str(m) for m in safe_node_a[:tp]) if tp <= len(safe_node_a) else ""
+-    return default_mods
++    return forge_layouts.default_modules(spec, tp) or default_mods
+ 
+ 
+ def _render_fw_v13_auto_mount_block(runner_name: str, plan: Dict[str, Any], accepted: FrozenSet[str]) -> List[str]:
+@@ -6526,7 +6532,7 @@
+ 
+     lines.extend(f"{item} \\" for item in cmd_args)
+     lines.append('  "$@"')
+-    return "\n".join(lines) + "\n"
++    return forge_layouts.finish_wrapper("\n".join(lines) + "\n", spec)
+ 
+ 
+ def print_lever_plan_report(plan: Dict[str, Any]) -> None:
+@@ -8007,7 +8013,7 @@
+     open_rows = banz_forge_ready.open_of(spec, root_cfg, widx, Path(model_dir))
+     if args.out is not None:
+         target = forge_open.draft_path(args.out) if open_rows else args.out
+-        written = forge_open.write_spec(spec, open_rows, args.out)
++        written = forge_open.write_spec(forge_layouts.split_to_layouts_file(spec, target), open_rows, args.out)
+     if args.json:
+         payload: Dict[str, Any] = {"spec": spec, "arch_family": arch_family, "schema_errors": errs, "kernel_gap": gap,
+                                    "open": open_rows, "roofline": analyze_spec_roofline(spec)}
+@@ -8082,7 +8088,7 @@
+ 
+ 
+ def _cmd_lever_plan(args: argparse.Namespace) -> int:
+-    spec = json.loads(args.spec_json.read_text(encoding="utf-8"))
++    spec = forge_layouts.load_spec(args.spec_json)
+     errs = validate_spec_against_schema(spec, schema_path=args.schema)
+     if errs:
+         print(f"ERROR: {args.spec_json} failed schema validation ({len(errs)} error(s)):", file=sys.stderr)
+@@ -8122,7 +8128,7 @@
+ 
+ 
+ def _cmd_turbo_plan(args: argparse.Namespace) -> int:
+-    spec = json.loads(args.spec_json.read_text(encoding="utf-8"))
++    spec = forge_layouts.load_spec(args.spec_json)
+     tp = args.tp if args.tp is not None else int(spec.get("sharding", {}).get("default_tp", 4))
+     hf_hint = args.hf_dir or spec.get("hf_reference", {}).get("checkpoint_hint")
+     widx = None

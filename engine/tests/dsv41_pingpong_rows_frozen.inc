@@ -1,0 +1,8 @@
+    {"ep4_plan", 0x8a0042dacc28fcd8ULL, 60u, 1980u},
+    {"ep4_r1", 0xfb7075cc5377d206ULL, 6598u, 502928u},
+    {"ep4_r2", 0xd694f96a04f91ebdULL, 6759u, 511936u},
+    {"ep4_r3", 0xbf2c2a0a8aa06aeeULL, 6749u, 511414u},
+    {"ep4_r4", 0x6402bca57ac33cfdULL, 6569u, 497173u},
+    {"ep4_r5", 0xa473bff3f1ca010eULL, 6632u, 504300u},
+    {"ep4_r6", 0x1eed08ba7eacf227ULL, 6693u, 508090u},
+    {"refusals", 0xff99ddcef32854acULL, 12u, 0u},

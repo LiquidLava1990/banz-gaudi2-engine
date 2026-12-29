@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 // CPU-Only Unit Tests for:
-//   (1) Dedicated second kSob QP pair in RoceOrShmCollective (W=4 and W=8), verifying complete
+//   (1) Dedicated second kSob QP pair in RoceOrShmCollective (W=2, 4 and 8), verifying complete
 //       isolation from live kCqUsr QPs (distinct QP indices, QPNs, and SWQ/RWQ rings) and exact
 //       coexistence with alltoall_roce_rank;
 //   (2) Offline TP4 -> DP4-Attention + EP4-MoE `.bnzw` v2 repacker (`banz_ep4_pack_format.hpp`),
@@ -31,8 +31,8 @@ int g_failed = 0;
         }                                                                                         \
     } while (0)
 
-void test_dedicated_ksob_qp_pair_w4_and_w8() {
-    for (uint32_t W : {4u, 8u}) {
+void test_dedicated_ksob_qp_pair_each_world() {
+    for (uint32_t W : {2u, 4u, 8u}) {
         banz::RoceCollectiveConfig cfg{};
         cfg.roce_scratch_bytes = 65536u;
         cfg.links_per_peer     = 3u;
@@ -80,7 +80,7 @@ void test_dedicated_ksob_qp_pair_w4_and_w8() {
         coll.shutdown();
         REQUIRE(!coll.has_dedicated_ksob_qps());
     }
-    std::printf("[PASS] (1) Dedicated second kSob QP pair isolated from kCqUsr QPs (W=4 and W=8)\n");
+    std::printf("[PASS] (1) Dedicated second kSob QP pair isolated from kCqUsr QPs (W=2, 4 and 8)\n");
 }
 
 void write_synthetic_tp4_pack(const std::filesystem::path& dir, uint32_t W,
@@ -293,7 +293,7 @@ int main(int argc, char** argv) {
     const std::filesystem::path tmp_root =
         (argc > 1 && argv[1] && argv[1][0]) ? std::filesystem::path(argv[1])
                                             : std::filesystem::path("ep4_repack_test_tmp");
-    test_dedicated_ksob_qp_pair_w4_and_w8();
+    test_dedicated_ksob_qp_pair_each_world();
     test_ep4_repack_roundtrip(tmp_root);
     if (g_failed != 0) {
         std::fprintf(stderr, "FAILED %d test(s)\n", g_failed);

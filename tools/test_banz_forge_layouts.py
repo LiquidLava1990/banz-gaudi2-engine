@@ -23,11 +23,13 @@ if str(TOOLS_DIR) not in sys.path:
 
 import banz_forge as bf  # noqa: E402
 import banz_forge_layouts as fl  # noqa: E402
+import banz_forge_layouts_export as export  # noqa: E402
+import unified_runner_bin  # noqa: E402
 
 MODEL_DIR = Path(os.environ.get("DSV41_MODEL_DIR", "/mnt/data2/models/DeepSeek-V4.1-Flash-1214"))
-LIVE_FORGE = Path(os.environ.get("BANZ_LIVE_FORGE", "/mnt/fastmodels/banz-f1/tools/banz_forge.py"))
-RUNNER_BIN = Path(os.environ.get("BANZ_UNIFIED_RUNNER_BIN", str(TOOLS_DIR.parent / "build" / "bin" / "banz_unified_runner")))
-PATCH = TOOLS_DIR / "banz_forge_layouts.patch"
+RUNNER_BIN = unified_runner_bin.find(TOOLS_DIR.parent)
+FORGE = TOOLS_DIR.parent / export.FORGE
+PATCH = TOOLS_DIR.parent / export.PATCH
 VISION = ["vision.", "aligner.", "image_"]
 
 
@@ -368,20 +370,22 @@ def test_fp4_tile_unpack_exactness_rule_matches_kernel_mirror() -> None:
         assert fl.fp4_tile_unpack_exact(spread) is exact, spread
 
 
-def _forge_without_hooks(tmp_dir: Path) -> tuple[str, Path]:
-    """(source, path it runs as) of the forge without the layouts hooks: the live tree's forge while it still lacks
-    them, or, once they are landed there, tools/banz_forge.py with the exported patch taken back out, which also
-    proves the export still matches the code."""
-    ours = TOOLS_DIR / "banz_forge.py"
-    if not LIVE_FORGE.is_file():
-        pytest.skip(f"no live forge at {LIVE_FORGE}")
-    live_text = LIVE_FORGE.read_text(encoding="utf-8")
-    if "banz_forge_layouts" not in live_text:
-        return live_text, LIVE_FORGE
-    base = tmp_dir / "banz_forge_without_hooks.py"
-    undo = subprocess.run(["patch", "-R", "-s", "-o", str(base), str(ours), str(PATCH)], capture_output=True, text=True)
-    assert undo.returncode == 0, f"{PATCH.name} no longer reverses out of {ours}; re-export it: {undo.stdout}{undo.stderr}"
-    return base.read_text(encoding="utf-8"), ours
+def _patched(direction: list[str], source: Path, tmp_dir: Path) -> bytes:
+    """`patch` (forward or -R) of the export onto source, written beside, not in place."""
+    out = tmp_dir / f"patched{len(direction)}.py"
+    done = subprocess.run(["patch", *direction, "-s", "-o", str(out), str(source), str(PATCH)], capture_output=True,
+                          text=True, check=False)
+    assert done.returncode == 0, f"{PATCH.name} does not apply ({direction}): {done.stdout}{done.stderr}; " \
+                                 "run tools/banz_forge_layouts_export.py export"
+    return out.read_bytes()
+
+
+@pytest.fixture(scope="module")
+def v1_forge(tmp_path_factory: pytest.TempPathFactory) -> Path:
+    """Our forge with every hook at its V1 form, built here: edits outside the hooks never make these tests red."""
+    path = tmp_path_factory.mktemp("v1") / "banz_forge_v1.py"
+    path.write_text(export.v1_text(FORGE.read_text(encoding="utf-8")), encoding="utf-8")
+    return path
 
 
 def _load_forge(source: str, runs_as: Path) -> Any:
@@ -392,22 +396,35 @@ def _load_forge(source: str, runs_as: Path) -> Any:
     return mod
 
 
-def test_layouts_off_is_the_live_forge(cfg: dict[str, Any], widx: dict[str, Any], monkeypatch: pytest.MonkeyPatch,
-                                       tmp_path: Path) -> None:
+def test_patch_taken_back_out_leaves_no_hook(tmp_path: Path) -> None:
+    text = _patched(["-R"], FORGE, tmp_path).decode("utf-8")
+    assert "forge_layouts" not in text
+
+
+def test_patch_onto_the_v1_of_our_forge_gives_our_forge(v1_forge: Path, tmp_path: Path) -> None:
+    """The export (from the pinned base blob) carries exactly our hooks: red only when the hooks differ."""
+    assert _patched([], v1_forge, tmp_path) == FORGE.read_bytes()
+
+
+def test_export_holds_no_copy_of_the_forge() -> None:
+    assert not (TOOLS_DIR.parent / "tests" / "fixtures" / "banz_forge_v1.py.txt").exists()
+    assert not hasattr(export, "V1")  # the base is a git blob pinned in the patch index line, checked by `check`
+
+
+def test_layouts_off_is_the_v1(cfg: dict[str, Any], widx: dict[str, Any], v1_forge: Path,
+                               monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("BANZ_FORGE_LAYOUTS", "0")
     ours, _ = bf.build_model_spec(str(MODEL_DIR), cfg, widx)
-    live, _ = _load_forge(*_forge_without_hooks(tmp_path)).build_model_spec(str(MODEL_DIR), cfg, widx)
-    assert ours == live and "deepseek_v41" not in ours and "vision" not in ours
+    v1, _ = _load_forge(v1_forge.read_text(encoding="utf-8"), FORGE).build_model_spec(str(MODEL_DIR), cfg, widx)
+    assert ours == v1 and "deepseek_v41" not in ours and "vision" not in ours
     assert ours["sharding"]["default_tp"] == 8 and ours["dimensions"]["ffn"]["moe"]["expert_weight_dtype"] == "F8_E4M3"
 
 
-def test_hook_points_are_thin_and_exported(tmp_path: Path) -> None:
-    live = _forge_without_hooks(tmp_path)[0].splitlines(keepends=True)
-    ours = (TOOLS_DIR / "banz_forge.py").read_text(encoding="utf-8").splitlines(keepends=True)
-    diff = list(difflib.unified_diff(live, ours, n=0))
+def test_hook_points_are_thin(v1_forge: Path) -> None:
+    v1 = v1_forge.read_text(encoding="utf-8").splitlines(keepends=True)
+    ours = FORGE.read_text(encoding="utf-8").splitlines(keepends=True)
+    diff = list(difflib.unified_diff(v1, ours, n=0))
     added = [ln[1:] for ln in diff if ln.startswith("+") and not ln.startswith("+++")]
     removed = [ln for ln in diff if ln.startswith("-") and not ln.startswith("---")]
-    assert 0 < len(added) <= 20 and len(removed) <= 10, (len(added), len(removed))
+    assert 0 < len(added) <= 20 and len(removed) <= 12, (len(added), len(removed))  # base cc32d3a: 17 and 11
     assert sum("forge_layouts" in ln for ln in added) >= 8
-    patch = PATCH.read_text(encoding="utf-8")
-    assert all(ln.rstrip("\n") in patch for ln in added)

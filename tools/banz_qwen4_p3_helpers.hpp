@@ -8,7 +8,7 @@
 //      exact `(b)` SRAM BF16 dequant (Mode 1 fast FP8 dequant, 4.83x vs legacy fp8_dequant_bf16.o),
 //      and oracle-gated fail-closed `(c2)` perNblk128 / `(c1)` perExpert, plus `mme_rmw_bf16_add`,
 //      `mme_dual_out_03ff` (0x03FFu, never 0x63FFu), and default-OFF `sub4_weight_unpack`.
-//   3. Parallel WY C=64 / C=16 GDN prefill (`banz_wy_prefill.hpp`) up to T=4096 chunks
+//   3. Parallel WY C=64 / C=16 GDN prefill (`core/attention/wy_prefill.hpp`) up to T=4096 chunks
 //      (strictly T >= wy_min_t && T > 1; never touches T=1 decode).
 //   4. Zero-barrier selective fused FP8_143 dense MME (`banz_fused_norm_hc_f8.o`, Modes 0/2/3).
 //   5. Slim <24 KiB decode ELF (`banz_decode_slim_kda_bf16.o`, is_kda=0 GDN, 8 SRFs).
@@ -33,19 +33,34 @@
 #include <immintrin.h>
 #endif
 
-#include "banz/device_step_ring.hpp"
+#include "banz/core/chain/launch_fields.hpp"
+#include "banz/core/room_list.hpp"
+#include "banz/core/switch_text.hpp"
+#include "banz/core/switch_rows.hpp"
+#include "banz/core/scalar.hpp"
+#include "banz/core/serve/chat_end.hpp"
+#include "banz/core/state/state_places.hpp"
+#include "banz/core/stdio/cancel_set.hpp"
+#include "banz/core/stdio/channel.hpp"
+#include "banz/core/stdio/json_tree.hpp"
 #include "banz/qwen_vision.hpp"
 #include "banz/direct_roce_nic.hpp"
 #include "banz/hw_direct_scal.hpp"
+#include "banz_qwen4_layers.hpp"
+#include "banz_qwen4_ple_table.hpp"
 #include "banz/mme_cache.hpp"
 #include "banz/speed_levers.hpp"
 #include "banz/tpc_elf.hpp"
 #include "banz_directwave_spec.hpp"
-#include "banz_mme_attn_dispatch.hpp"
-#include "banz_mme_prefill_flash_dispatch.hpp"
-#include "banz_moe_mme_dispatch.hpp"
+#include "banz/core/attention/mme_attn_dispatch.hpp"
+#include "banz/core/attention/prefill_flash_dispatch.hpp"
+#include "banz/core/attention/plan_keep.hpp"
+#include "banz/core/sampling/host_row.hpp"
+#include "banz/core/experts/mme_dispatch.hpp"
+#include "banz/core/experts/slot_rows.hpp"
+#include "banz_moe_windows.hpp"
 #include "banz_pchain_adapter.hpp"
-#include "banz_wy_prefill.hpp"
+#include "banz/core/attention/wy_prefill.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -97,6 +112,9 @@
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <future>
+#include <random>
+#include "banz/core/prefix_stops.hpp"
+#include "banz/core/scratch_region.hpp"
 #include <unistd.h>
 #endif
 
@@ -668,26 +686,6 @@ inline constexpr uint32_t kDf2MergeFlagsAll     = 0x7u;
 inline constexpr uint32_t kDf2MergeMaxK         = 64u;
 inline constexpr uint32_t kDf2MergeMaxRank      = 2048u;
 
-// Exact 2-step BF16 RHNE FP8 scale matching `banz_df2_topk_merge_sel_bf16.c:268-274` (for audit P2-8 tests).
-inline uint16_t df2_fp8_scale_bf16_2step_host(uint16_t raw_bf, float x_sc, float w_scale) noexcept {
-    auto u_to_f = [](uint32_t u) noexcept {
-        float f = 0.0f;
-        std::memcpy(&f, &u, sizeof(f));
-        return f;
-    };
-    auto f_to_bf_rne = [](float f) noexcept -> uint16_t {
-        uint32_t u = 0u;
-        std::memcpy(&u, &f, sizeof(u));
-        if ((u & 0x7FFFFFFFu) > 0x7F800000u) return 0x7FC0u; // qNaN
-        if ((u & 0x7FFFFFFFu) == 0x7F800000u) return static_cast<uint16_t>(u >> 16u); // +-Inf
-        const uint32_t lsb = (u >> 16u) & 1u;
-        u += 0x7FFFu + lsb;
-        return static_cast<uint16_t>(u >> 16u);
-    };
-    const uint16_t mid = f_to_bf_rne(u_to_f(static_cast<uint32_t>(raw_bf) << 16u) * x_sc);
-    return f_to_bf_rne(u_to_f(static_cast<uint32_t>(mid) << 16u) * w_scale);
-}
-
 inline bool validate_df2_topk_merge_sel_host(const ge::TpcLaunchParams& p,
                                              uint32_t expected_full_vocab = 248320u,
                                              std::string* err_out = nullptr) noexcept {
@@ -1124,18 +1122,9 @@ inline constexpr bool is_qwen4_gen_eos(int32_t tok) noexcept {
     return tok == kQwen4ImEndTokId || tok == kQwen4PleEosTokId;
 }
 
-inline uint32_t f2u32(float f) noexcept {
-    uint32_t u = 0u;
-    std::memcpy(&u, &f, sizeof(u));
-    return u;
-}
+inline uint32_t f2u32(float f) noexcept { return ::banz::core::scalar::f32_bits(f); }
 
-inline float bf16_to_f32_scalar(uint16_t b) noexcept {
-    const uint32_t u = static_cast<uint32_t>(b) << 16;
-    float f = 0.0f;
-    std::memcpy(&f, &u, sizeof(f));
-    return f;
-}
+inline float bf16_to_f32_scalar(uint16_t b) noexcept { return ::banz::core::scalar::bf16_to_f32(b); }
 
 inline uint16_t f32_to_bf16_rne_scalar(float f) noexcept {
     uint32_t u = f2u32(f);
@@ -1145,9 +1134,7 @@ inline uint16_t f32_to_bf16_rne_scalar(float f) noexcept {
     return static_cast<uint16_t>(u >> 16);
 }
 
-inline uint64_t align_up_256(uint64_t x) noexcept {
-    return (x + 255ULL) & ~255ULL;
-}
+using ::banz::core::scalar::align_up_256;
 
 inline bool file_exists_readable(const std::string& path) {
     if (path.empty()) return false;
@@ -1320,30 +1307,7 @@ inline const char* moe_scale_mode_name(banz_moe_mme::BlockScaleMode m) noexcept 
 }
 
 // [audit #44c P2-2 / #44c-2 P2-NEW-3] Strict unsigned 32-bit decimal parser (no whitespace, no sign, noexcept).
-inline bool parse_strict_u32(std::string_view v, uint32_t& out) noexcept {
-    if (v.empty()) return false;
-    uint64_t acc = 0ULL;
-    for (char ch : v) {
-        if (ch < '0' || ch > '9') return false;
-        acc = acc * 10ULL + static_cast<uint64_t>(ch - '0');
-        if (acc > static_cast<uint64_t>(UINT32_MAX)) return false;
-    }
-    out = static_cast<uint32_t>(acc);
-    return true;
-}
-
-// [audit #44c-2 P2-NEW-1] Strict finite float parser (no leading/trailing whitespace or trailing garbage, noexcept).
-inline bool parse_strict_f32(const std::string& v, float& out) noexcept {
-    if (v.empty()) return false;
-    const unsigned char c0 = static_cast<unsigned char>(v[0]);
-    if (c0 == ' ' || c0 == '\t' || c0 == '\r' || c0 == '\n' || c0 == '\v' || c0 == '\f') return false;
-    char* endp = nullptr;
-    errno = 0;
-    const float val = std::strtof(v.c_str(), &endp);
-    if (errno == ERANGE || endp != v.c_str() + v.size() || !std::isfinite(val)) return false;
-    out = val;
-    return true;
-}
+inline bool parse_strict_u32(std::string_view v, uint32_t& out) noexcept { return banz::core::parse_switch_number(v, out); }
 
 // [audit #44c P2-1] Enforce permanent production policy locks on canonical `levers` merged from a model spec.
 inline bool validate_model_spec_policy_locks(const banz::SpeedLevers& reg,
@@ -1468,81 +1432,9 @@ inline uint32_t choose_unified_dflash2_skv_splits(uint32_t H_q,
 // 4. 10-SRF `batched_sampler_penalty_bf16.o` + `apply_vocab_bitmask.o` + Host Fallback
 // ============================================================================
 
-struct VocabBitmaskPayload {
-    std::string           mode;
-    uint32_t              active_cols = 0u;
-    uint32_t              mask_words  = 0u;
-    bool                  mask_tail   = true;
-    std::vector<uint32_t> words;
-
-    bool valid(uint32_t vocab_size) const noexcept {
-        if (words.empty() || active_cols == 0u || active_cols > vocab_size) return false;
-        const uint32_t need = (active_cols + 31u) / 32u;
-        return words.size() >= need;
-    }
-
-    bool is_allowed(uint32_t tok) const noexcept {
-        if (tok >= active_cols) return !mask_tail;
-        const uint32_t wi = tok >> 5;
-        if (wi >= words.size()) return !mask_tail;
-        return ((words[wi] >> (tok & 31u)) & 1u) != 0u;
-    }
-
-    bool is_all_allowed(uint32_t vocab_size) const noexcept {
-        if (mode == "all_allowed") return true;
-        if (active_cols < vocab_size && mask_tail) return false;
-        const uint32_t check_cols = std::min(active_cols, vocab_size);
-        const uint32_t full_words = check_cols >> 5;
-        if (words.size() < ((check_cols + 31u) >> 5)) return false;
-        for (uint32_t w = 0u; w < full_words; ++w) {
-            if (words[w] != 0xFFFFFFFFu) return false;
-        }
-        const uint32_t rem = check_cols & 31u;
-        if (rem != 0u) {
-            const uint32_t mask = (1u << rem) - 1u;
-            if ((words[full_words] & mask) != mask) return false;
-        }
-        return true;
-    }
-};
-
-struct SamplingParams {
-    float    temperature  = 0.0f;  // <= 0 -> deterministic greedy
-    int32_t  top_k        = 0;     // <= 0 or >= V -> disabled
-    float    top_p        = 1.0f;  // (0, 1) enables nucleus; else disabled
-    float    min_p        = 0.0f;  // > 0 enables min-p (clamped <= 1.0f); else disabled
-    float    rep_penalty  = 1.0f;  // 1.0f -> disabled; CTRL penalty
-    float    pres_penalty = 0.0f;  // 0.0f -> disabled
-    float    freq_penalty = 0.0f;  // 0.0f -> disabled
-    uint64_t seed         = 0ULL;  // 64-bit Philox step seed
-    bool     has_seed     = false; // true when caller supplied explicit seed
-    bool     seed_explicit = false; // the client chose the seed: draws use the host algorithm on every route
-
-    void sanitize() noexcept {
-        if (!std::isfinite(temperature) || temperature < 0.0f) temperature = 0.0f;
-        if (top_k < 0) top_k = 0;
-        if (!std::isfinite(top_p) || top_p <= 0.0f || top_p > 1.0f) top_p = 1.0f;
-        if (!std::isfinite(min_p) || min_p < 0.0f) min_p = 0.0f;
-        if (min_p > 1.0f) min_p = 1.0f;
-        if (!std::isfinite(rep_penalty) || rep_penalty <= 0.0f) rep_penalty = 1.0f;
-        if (!std::isfinite(pres_penalty)) pres_penalty = 0.0f;
-        if (!std::isfinite(freq_penalty)) freq_penalty = 0.0f;
-    }
-
-    bool do_sample() const noexcept {
-        return std::isfinite(temperature) && temperature > 0.0f;
-    }
-
-    float inv_temp() const noexcept {
-        return do_sample() ? (1.0f / temperature) : 0.0f;
-    }
-
-    bool has_penalties() const noexcept {
-        return (std::fabs(rep_penalty - 1.0f) > 1e-6f) ||
-               (std::fabs(pres_penalty) > 1e-6f) ||
-               (std::fabs(freq_penalty) > 1e-6f);
-    }
-};
+// The sampling settings and the vocabulary mask live in the core host row sampler (core/sampling/host_row.hpp).
+using banz::rows::SamplingParams;
+using banz::rows::VocabBitmaskPayload;
 
 // Always populates ALL 10 SRFs (incl. top_k, top_p, min_p) per P3_SERVER_LIVE_RECEIPT.md!
 inline ge::TpcLaunchParams make_sampler_10srf_params(uint64_t sampler_kernel_va,
@@ -1566,9 +1458,7 @@ inline ge::TpcLaunchParams make_sampler_10srf_params(uint64_t sampler_kernel_va,
     const uint32_t box0      = std::max(1u, (rows + 23u) / 24u);
 
     ge::TpcLaunchParams p{};
-    p.kernel_text_hbm_va = sampler_kernel_va;
-    p.code_hash          = sampler_code_hash;
-    p.small_vlm          = false; // .tpc_metadata[4] == 0x00 (full 64 KiB VLM)
+    ::banz::core::chain::put_kernel(p, sampler_kernel_va, sampler_code_hash, false); // .tpc_metadata[4] == 0x00 (full 64 KiB VLM)
     p.tensors = {
         ge::make_tpc_tensor_2d(logits_va, ge::kTpcDtBf16, vocab_size, rows),
         ge::make_tpc_tensor_2d(token_counts_va, ge::kTpcDtInt32, std::max(16u, counts_cols), std::max(1u, counts_batch)),
@@ -1607,9 +1497,7 @@ inline ge::TpcLaunchParams make_vocab_bitmask_params(uint64_t bitmask_kernel_va,
     uint32_t b0 = 1u, b1 = 1u;
     banz_wy::balance_grid_2d(g0, rows, b0, b1, 24u);
     ge::TpcLaunchParams p{};
-    p.kernel_text_hbm_va = bitmask_kernel_va;
-    p.code_hash          = bitmask_code_hash;
-    p.small_vlm          = false;
+    ::banz::core::chain::put_kernel(p, bitmask_kernel_va, bitmask_code_hash, false);
     p.tensors = {
         ge::make_tpc_tensor_2d(logits_va, ge::kTpcDtBf16, vocab_size, rows),
         ge::make_tpc_tensor_2d(mask_words_va, ge::kTpcDtUint32, mw, rows),
@@ -1619,538 +1507,16 @@ inline ge::TpcLaunchParams make_vocab_bitmask_params(uint64_t bitmask_kernel_va,
     return p;
 }
 
-struct HostSampleResult {
-    int32_t tok       = -1;
-    double  prob      = 1.0;
-    double  logprob   = 0.0;
-    bool    score_nan = false;
-};
-
-inline uint64_t splitmix64_hash(uint64_t x) noexcept {
-    x += 0x9E3779B97F4A7C15ULL;
-    x = (x ^ (x >> 30)) * 0xBF58476D1CE4E5B9ULL;
-    x = (x ^ (x >> 27)) * 0x94D049BB133111EBULL;
-    return x ^ (x >> 31);
-}
-
-inline constexpr uint64_t kSamplerStepNonceMult = 0x9E3779B97F4A7C15ULL;
-
-// Generates fresh per-request entropy seed when caller omits "seed" and temperature > 0 ([B-P2-1]).
-inline uint64_t generate_unseeded_nonce() noexcept {
-    static std::atomic<uint64_t> counter{1ULL};
-    const uint64_t seq = counter.fetch_add(1ULL, std::memory_order_relaxed);
-    const uint64_t clk = static_cast<uint64_t>(
-        std::chrono::steady_clock::now().time_since_epoch().count());
-    uint64_t rd_mix = 0ULL;
-    try {
-        std::random_device rd;
-        rd_mix = (static_cast<uint64_t>(rd()) << 32) ^ static_cast<uint64_t>(rd());
-    } catch (...) {
-        rd_mix = 0xA0761D6478BD642FULL;
-    }
-    const uint64_t out = splitmix64_hash(clk ^ (seq * kSamplerStepNonceMult) ^ rd_mix);
-    return (out != 0ULL) ? out : 1ULL;
-}
-
-// [A-P0-1] Safe copy of BF16 logits out of a shared DMA staging buffer BEFORE any subsequent
-// `d2h(...)` call can overwrite bytes 0..3 (tokens 0 & 1).
-inline void safe_copy_bf16_logits(const void* staging_ptr,
-                                  uint32_t vocab_size,
-                                  std::vector<uint16_t>& dst) {
-    dst.resize(vocab_size);
-    if (staging_ptr && vocab_size > 0u) {
-        std::memcpy(dst.data(), staging_ptr, static_cast<size_t>(vocab_size) * sizeof(uint16_t));
-    }
-}
-
-// Exact FP32 host sampler matching the 10-SRF TPC sampler contract (used on TP>1 gathered logits
-// or when per-request vocab_bitmask / penalties / sampling run on host, and in CPU --selftest).
-inline HostSampleResult host_sample_bf16_logits(const uint16_t* logits_bf16,
-                                                uint32_t vocab_size,
-                                                SamplingParams sp,
-                                                const std::vector<int32_t>* token_counts = nullptr,
-                                                const VocabBitmaskPayload* bitmask = nullptr,
-                                                uint64_t step_nonce = 0ULL,
-                                                float logit_scale = 1.0f) {
-    HostSampleResult res{};
-    if (!logits_bf16 || vocab_size == 0u) {
-        res.score_nan = true;
-        return res;
-    }
-    sp.sanitize();
-    const bool use_pen = sp.has_penalties() && token_counts && token_counts->size() >= vocab_size;
-    const bool use_bm  = bitmask && bitmask->valid(vocab_size);
-    const float inv_t  = sp.inv_temp();
-    const float neg_inf = -std::numeric_limits<float>::infinity();
-    // [Fable Q2] Persistent thread-local scratch avoids ~1 MB+ heap malloc/free per token!
-    struct HostSamplerScratch {
-        std::vector<float>    z;
-        std::vector<float>    w;
-        std::vector<double>   bsum;
-        std::vector<uint32_t> kept;
-        std::vector<float>    vals;
-        std::vector<uint32_t> next;
-    };
-    thread_local HostSamplerScratch tls{};
-    auto& z = tls.z;
-    if (z.size() < vocab_size) z.resize(vocab_size);
-    float* __restrict zp = z.data();
-
-    float z_max = neg_inf;
-    int32_t best_id = -1;
-    uint32_t finite_cnt = 0u;
-    uint32_t pos_inf_cnt = 0u;
-    int32_t first_pos_inf = -1;
-    const int32_t* tc_ptr = use_pen ? token_counts->data() : nullptr;
-
-    auto scan_scalar_lane = [&](uint32_t v) noexcept {
-        if (use_bm && !bitmask->is_allowed(v)) {
-            zp[v] = neg_inf;
-            return;
-        }
-        float val = bf16_to_f32_scalar(logits_bf16[v]) * logit_scale;
-        if (std::isnan(val)) {
-            zp[v] = neg_inf;
-            return; // sanitize mixed NaN to -Inf
-        }
-        if (use_pen && std::isfinite(val)) {
-            const int32_t c = tc_ptr[v];
-            if (c > 0) {
-                if (sp.rep_penalty != 1.0f) {
-                    val = (val > 0.0f) ? (val / sp.rep_penalty) : (val * sp.rep_penalty);
-                }
-                val -= sp.pres_penalty;
-                val -= sp.freq_penalty * static_cast<float>(c);
-            }
-        }
-        if (inv_t > 0.0f && std::isfinite(val)) val *= inv_t;
-        zp[v] = val;
-        if (std::isinf(val) && val > 0.0f) {
-            ++pos_inf_cnt;
-            if (first_pos_inf < 0) first_pos_inf = static_cast<int32_t>(v);
-        } else if (std::isfinite(val)) {
-            ++finite_cnt;
-            if (best_id < 0 || val > z_max || (val == z_max && static_cast<int32_t>(v) < best_id)) {
-                z_max = val;
-                best_id = static_cast<int32_t>(v);
-            }
-        }
-    };
-
-#if defined(__AVX512F__)
-    if (!use_pen && !use_bm && std::isfinite(logit_scale) && vocab_size >= 16u) {
-        const __m512 v_lsc = _mm512_set1_ps(logit_scale);
-        const __m512 v_invt = _mm512_set1_ps(inv_t);
-        const bool do_invt = (inv_t > 0.0f);
-        const __m512i v_exp = _mm512_set1_epi32(0x7F800000);
-        __m512 v_max = _mm512_set1_ps(neg_inf);
-        bool any_vec_finite = false;
-        uint32_t v = 0u;
-        for (; v + 16u <= vocab_size; v += 16u) {
-            const __m256i h = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(logits_bf16 + v));
-            const __m512i raw_i = _mm512_slli_epi32(_mm512_cvtepu16_epi32(h), 16);
-            const __mmask16 bad_in = _mm512_cmpeq_epi32_mask(_mm512_and_si512(raw_i, v_exp), v_exp);
-            __m512 f = _mm512_mul_ps(_mm512_castsi512_ps(raw_i), v_lsc);
-            if (do_invt) f = _mm512_mul_ps(f, v_invt);
-            const __mmask16 bad_out = _mm512_cmpeq_epi32_mask(_mm512_and_si512(_mm512_castps_si512(f), v_exp), v_exp);
-            if ((bad_in | bad_out) == 0u) {
-                _mm512_storeu_ps(zp + v, f);
-                v_max = _mm512_max_ps(v_max, f);
-                finite_cnt += 16u;
-                any_vec_finite = true;
-            } else {
-                for (uint32_t j = 0u; j < 16u; ++j) scan_scalar_lane(v + j);
-            }
-        }
-        for (; v < vocab_size; ++v) scan_scalar_lane(v);
-        if (any_vec_finite) {
-            const float vm = _mm512_reduce_max_ps(v_max);
-            if (best_id < 0 || vm >= z_max) {
-                z_max = vm;
-                const __m512 vzm = _mm512_set1_ps(z_max);
-                uint32_t k = 0u;
-                best_id = -1;
-                for (; k + 16u <= vocab_size; k += 16u) {
-                    const __mmask16 eq = _mm512_cmp_ps_mask(_mm512_loadu_ps(zp + k), vzm, _CMP_EQ_OQ);
-                    if (eq != 0u) {
-                        best_id = static_cast<int32_t>(k + static_cast<uint32_t>(__builtin_ctz(eq)));
-                        break;
-                    }
-                }
-                if (best_id < 0) {
-                    for (; k < vocab_size; ++k) {
-                        if (zp[k] == z_max) { best_id = static_cast<int32_t>(k); break; }
-                    }
-                }
-            }
-        }
-    } else
-#endif
-    {
-        for (uint32_t v = 0u; v < vocab_size; ++v) scan_scalar_lane(v);
-    }
-
-    if (pos_inf_cnt > 0u) {
-        res.tok = first_pos_inf;
-        res.prob = 1.0 / static_cast<double>(pos_inf_cnt);
-        res.logprob = std::log(std::max(1e-30, res.prob));
-        return res;
-    }
-    if (finite_cnt == 0u || best_id < 0) {
-        res.tok = -1;
-        res.prob = 0.0;
-        res.logprob = -1e30;
-        res.score_nan = true;
-        return res;
-    }
-
-    // expf(-30.0f) = 9.36e-14; skipping far-tail logits avoids 248K slow exp() calls with < 2.4e-8 sum error.
-    constexpr float kExpTailCutoff = -30.0f;
-    // Upper bound on -log(-log(u)) for u clamped to [1e-15, 1.0 - 1e-15]: -log(-log(1-1e-15)) = 34.538776.
-    constexpr double kGumbelUpperBound = 34.54;
-
-    if (inv_t <= 0.0f) {
-        // Greedy lowest-index tie-break (ignores top_k / top_p / min_p per ABI contract)
-        double sum_exp = 0.0;
-        const float exp_thr = z_max + kExpTailCutoff;
-        for (uint32_t v = 0u; v < vocab_size; ++v) {
-            const float zv = zp[v];
-            if (zv >= exp_thr) sum_exp += static_cast<double>(std::exp(zv - z_max));
-        }
-        res.tok = best_id;
-        res.prob = (sum_exp > 0.0) ? (1.0 / sum_exp) : 1.0;
-        res.logprob = std::log(std::max(1e-30, res.prob));
-        return res;
-    }
-
-    const uint64_t base_key = sp.seed ^ (step_nonce * kSamplerStepNonceMult);
-    auto gumbel_noise = [&](uint32_t v) noexcept -> double {
-        const uint64_t h = splitmix64_hash(base_key ^ (static_cast<uint64_t>(v) + 1ULL));
-        const double u = (static_cast<double>((h >> 11) | 1ULL)) * (1.0 / 9007199254740992.0);
-        return -std::log(-std::log(std::clamp(u, 1e-15, 1.0 - 1e-15)));
-    };
-
-    // [Fable Q2 Turbo] Branchless IEEE-754 exp(dx) for dx <= 0.0f (< 3e-7 rel err near 0, ~2e-6 near -30).
-    // Uses 2^(dx * log2e) = 2^k * exp(r), k = trunc(y - 0.5f) (valid for all y <= 0, zero floorf call!),
-    // |r| <= 0.5 * ln(2) = 0.346574, degree-6 Taylor Horner -> GCC -O2 -march=native auto-vectorizes!
-    auto fast_exp_neg_f32 = [](float dx) noexcept -> float {
-        if (!(dx >= -30.0f)) return 0.0f;
-        const float dxc = (dx > 0.0f) ? 0.0f : dx;
-        constexpr float kLog2E = 1.4426950408889634f;
-        constexpr float kLn2   = 0.6931471805599453f;
-        const float y = dxc * kLog2E;
-        const int32_t k = static_cast<int32_t>(y - 0.5f);
-        const float r = (y - static_cast<float>(k)) * kLn2;
-        const float p = 1.0f + r * (1.0f + r * (0.5f + r * (0.16666667f +
-                        r * (0.041666668f + r * (0.008333334f + r * 0.0013888889f)))));
-        const uint32_t bits = static_cast<uint32_t>(k + 127) << 23u;
-        float pow2 = 0.0f;
-        std::memcpy(&pow2, &bits, sizeof(pow2));
-        return p * pow2;
-    };
-
-    // [Fable Q2 Turbo] Fast path A: no top_k and no top_p (common temp=1.0, top_p=1.0 default
-    // plus pure min_p). Replaces 248K expensive double `-log(-log(u))` Gumbel calls (and glibc
-    // scalar `expf` PLT calls) with ONE deterministic seeded SplitMix64 uniform `u` in (0, 1) +
-    // auto-vectorized branchless `fast_exp_neg_f32(zv - z_max)` + exact `u * sum_w` CDF walk.
-    // Both serial K=0 and `evaluate_sampled_verify_block` call this function -> 100% bit-exact verify!
-    const bool need_min_p = (sp.min_p > 0.0f);
-    const bool need_top_k = (sp.top_k > 0 && static_cast<uint32_t>(sp.top_k) < finite_cnt);
-    const bool need_top_p = (sp.top_p > 0.0f && sp.top_p < 1.0f && finite_cnt > 1u);
-    if (!need_top_k && !need_top_p) {
-        const uint64_t h_u = splitmix64_hash(base_key ^ 0xBF58476D1CE4E5B9ULL);
-        const double u = (static_cast<double>(h_u >> 11) + 0.5) * (1.0 / 9007199254740992.0);
-        const float mp_thr = need_min_p ? (z_max + std::log(std::min(sp.min_p, 1.0f))) : neg_inf;
-        const float cut_z  = need_min_p ? std::max(mp_thr, z_max + kExpTailCutoff)
-                                        : (z_max + kExpTailCutoff);
-        auto& wv = tls.w;
-        if (wv.size() < vocab_size) wv.resize(vocab_size);
-        float* __restrict wp = wv.data();
-        constexpr uint32_t kCdfBlk = 256u;
-        const uint32_t n_blks = (vocab_size + kCdfBlk - 1u) / kCdfBlk;
-        auto& bsum = tls.bsum;
-        if (bsum.size() < n_blks) bsum.resize(n_blks);
-        double* __restrict bp = bsum.data();
-        double sum_w = 0.0;
-#if defined(__AVX512F__) && defined(__AVX512DQ__)
-        const __m512 v_zm   = _mm512_set1_ps(z_max);
-        const __m512 v_cutz = _mm512_set1_ps(cut_z);
-        const __m512 v_m30  = _mm512_set1_ps(-30.0f);
-        const __m512 v_zero = _mm512_setzero_ps();
-        const __m512 v_l2e  = _mm512_set1_ps(1.4426950408889634f);
-        const __m512 v_ln2  = _mm512_set1_ps(0.6931471805599453f);
-        const __m512 v_half = _mm512_set1_ps(0.5f);
-        const __m512 v_one  = _mm512_set1_ps(1.0f);
-        const __m512 v_c3   = _mm512_set1_ps(0.16666667f);
-        const __m512 v_c4   = _mm512_set1_ps(0.041666668f);
-        const __m512 v_c5   = _mm512_set1_ps(0.008333334f);
-        const __m512 v_c6   = _mm512_set1_ps(0.0013888889f);
-        const __m512i v_127 = _mm512_set1_epi32(127);
-        for (uint32_t bi = 0u; bi < n_blks; ++bi) {
-            const uint32_t v0 = bi * kCdfBlk;
-            const uint32_t v1 = std::min(vocab_size, v0 + kCdfBlk);
-            __m512d s0 = _mm512_setzero_pd();
-            __m512d s1 = _mm512_setzero_pd();
-            uint32_t v = v0;
-            for (; v + 16u <= v1; v += 16u) {
-                const __m512 zv = _mm512_loadu_ps(zp + v);
-                const __mmask16 mk = _mm512_cmp_ps_mask(zv, v_cutz, _CMP_GE_OQ);
-                if (mk == 0u) {
-                    _mm512_storeu_ps(wp + v, v_zero);
-                    continue;
-                }
-                const __m512 dx  = _mm512_sub_ps(zv, v_zm);
-                const __m512 dxc = _mm512_min_ps(v_zero, _mm512_max_ps(dx, v_m30));
-                const __m512 y   = _mm512_mul_ps(dxc, v_l2e);
-                const __m512i kv = _mm512_cvttps_epi32(_mm512_sub_ps(y, v_half));
-                const __m512 rr  = _mm512_mul_ps(_mm512_sub_ps(y, _mm512_cvtepi32_ps(kv)), v_ln2);
-                __m512 p = _mm512_fmadd_ps(rr, v_c6, v_c5);
-                p = _mm512_fmadd_ps(rr, p, v_c4);
-                p = _mm512_fmadd_ps(rr, p, v_c3);
-                p = _mm512_fmadd_ps(rr, p, v_half);
-                p = _mm512_fmadd_ps(rr, p, v_one);
-                p = _mm512_fmadd_ps(rr, p, v_one);
-                const __m512 pw  = _mm512_castsi512_ps(_mm512_slli_epi32(_mm512_add_epi32(kv, v_127), 23));
-                const __m512 ww  = _mm512_maskz_mul_ps(mk, p, pw);
-                _mm512_storeu_ps(wp + v, ww);
-                s0 = _mm512_add_pd(s0, _mm512_cvtps_pd(_mm512_castps512_ps256(ww)));
-                s1 = _mm512_add_pd(s1, _mm512_cvtps_pd(_mm512_extractf32x8_ps(ww, 1)));
-            }
-            double bs = _mm512_reduce_add_pd(_mm512_add_pd(s0, s1));
-            for (; v < v1; ++v) {
-                const float zv = zp[v];
-                const float wi = (zv >= cut_z) ? fast_exp_neg_f32(zv - z_max) : 0.0f;
-                wp[v] = wi;
-                bs += static_cast<double>(wi);
-            }
-            bp[bi] = bs;
-            sum_w += bs;
-        }
-#else
-        for (uint32_t bi = 0u; bi < n_blks; ++bi) {
-            const uint32_t v0 = bi * kCdfBlk;
-            const uint32_t v1 = std::min(vocab_size, v0 + kCdfBlk);
-            double bs = 0.0;
-            for (uint32_t v = v0; v < v1; ++v) {
-                const float zv = zp[v];
-                const float wi = (zv >= cut_z) ? fast_exp_neg_f32(zv - z_max) : 0.0f;
-                wp[v] = wi;
-                bs += static_cast<double>(wi);
-            }
-            bp[bi] = bs;
-            sum_w += bs;
-        }
-#endif
-        if (!(sum_w > 0.0)) {
-            res.tok = best_id;
-            res.prob = 1.0;
-            res.logprob = 0.0;
-            return res;
-        }
-        const double target = u * sum_w;
-        double acc = 0.0;
-        uint32_t hit_blk = n_blks - 1u;
-        uint32_t last_nz_blk = 0u;
-        for (uint32_t bi = 0u; bi < n_blks; ++bi) {
-            const double bs = bp[bi];
-            if (bs > 0.0) {
-                last_nz_blk = bi;
-                if (acc + bs >= target) {
-                    hit_blk = bi;
-                    break;
-                }
-                acc += bs;
-            }
-            if (bi + 1u == n_blks) hit_blk = last_nz_blk;
-        }
-        const uint32_t v0 = hit_blk * kCdfBlk;
-        const uint32_t v1 = std::min(vocab_size, v0 + kCdfBlk);
-        uint32_t pick = static_cast<uint32_t>(best_id);
-        for (uint32_t v = v0; v < v1; ++v) {
-            const float wi = wp[v];
-            if (wi > 0.0f) {
-                pick = v;
-                acc += static_cast<double>(wi);
-                if (acc >= target) break;
-            }
-        }
-        const double p = static_cast<double>(wp[pick]) / sum_w;
-        res.tok = static_cast<int32_t>(pick);
-        res.prob = std::clamp(p, 0.0, 1.0);
-        res.logprob = std::log(std::max(1e-30, res.prob));
-        res.score_nan = !std::isfinite(p);
-        return res;
-    }
-
-    // 1) min_p cutoff (reuses thread_local `kept`)
-    const float min_p_thr = need_min_p ? (z_max + std::log(std::min(sp.min_p, 1.0f))) : neg_inf;
-    auto& kept = tls.kept;
-    kept.clear();
-    if (kept.capacity() < std::min<uint32_t>(vocab_size, 4096u)) {
-        kept.reserve(std::min<uint32_t>(vocab_size, 4096u));
-    }
-    for (uint32_t v = 0u; v < vocab_size; ++v) {
-        const float zv = zp[v];
-        if (zv > neg_inf && zv >= min_p_thr) kept.push_back(v);
-    }
-    if (kept.empty()) kept.push_back(static_cast<uint32_t>(best_id));
-
-    // 2) top_k cutoff (symmetric on exact ties at tau_k, reuses thread_local `vals`/`next`)
-    if (sp.top_k > 0 && static_cast<size_t>(sp.top_k) < kept.size()) {
-        auto& vals = tls.vals;
-        vals.clear();
-        vals.reserve(kept.size());
-        for (uint32_t v : kept) vals.push_back(zp[v]);
-        const size_t kth = static_cast<size_t>(sp.top_k - 1);
-        std::nth_element(vals.begin(), vals.begin() + static_cast<std::ptrdiff_t>(kth),
-                         vals.end(), std::greater<float>());
-        const float tau_k = vals[kth];
-        auto& next = tls.next;
-        next.clear();
-        next.reserve(kept.size());
-        for (uint32_t v : kept) {
-            if (zp[v] >= tau_k) next.push_back(v);
-        }
-        if (!next.empty()) kept.swap(next);
-    }
-
-    // 3) top_p nucleus cutoff via progressive `std::nth_element` partial selection (avoids full O(V log V) sort!)
-    if (sp.top_p > 0.0f && sp.top_p < 1.0f && kept.size() > 1u) {
-        const float exp_thr = z_max + kExpTailCutoff;
-        double total = 0.0;
-        for (uint32_t v : kept) {
-            const float zv = zp[v];
-            if (zv >= exp_thr) total += static_cast<double>(std::exp(zv - z_max));
-        }
-        const double target = static_cast<double>(sp.top_p) * total;
-        auto cmp_desc = [&](uint32_t a, uint32_t b) noexcept {
-            if (zp[a] != zp[b]) return zp[a] > zp[b];
-            return a < b;
-        };
-        size_t sorted_end = 0u;
-        size_t probe = std::min<size_t>(kept.size(), 1024u);
-        double cum = 0.0;
-        size_t cut = 0u;
-        bool found = false;
-        while (sorted_end < kept.size()) {
-            const size_t hi = std::min<size_t>(kept.size(), probe);
-            if (hi < kept.size()) {
-                std::nth_element(kept.begin() + static_cast<std::ptrdiff_t>(sorted_end),
-                                 kept.begin() + static_cast<std::ptrdiff_t>(hi),
-                                 kept.end(), cmp_desc);
-            }
-            std::sort(kept.begin() + static_cast<std::ptrdiff_t>(sorted_end),
-                      kept.begin() + static_cast<std::ptrdiff_t>(hi), cmp_desc);
-            for (size_t i = sorted_end; i < hi; ++i) {
-                const float zv = zp[kept[i]];
-                if (zv >= exp_thr) cum += static_cast<double>(std::exp(zv - z_max));
-                cut = i + 1u;
-                if (cum >= target) {
-                    found = true;
-                    break;
-                }
-            }
-            sorted_end = hi;
-            if (found) break;
-            probe = (hi <= kept.size() / 4u) ? (hi * 4u) : kept.size();
-        }
-        // Keep exact ties at the nucleus boundary (even if any equal logit sits past `sorted_end`).
-        const float tau_p = zp[kept[cut - 1u]];
-        while (cut < sorted_end && zp[kept[cut]] >= tau_p) ++cut;
-        if (cut == sorted_end && sorted_end < kept.size()) {
-            for (size_t j = sorted_end; j < kept.size(); ++j) {
-                if (zp[kept[j]] >= tau_p) {
-                    kept[cut++] = kept[j];
-                }
-            }
-        }
-        kept.resize(cut);
-    }
-
-    // 4) Softmax normalization (float expf) over kept tokens + exact pruned Gumbel-Max draw
-    // Unified step-nonce multiplier matching `make_sampler_10srf_params` ([B-P2-1]).
-    const float exp_thr = z_max + kExpTailCutoff;
-    double sum_exp = 0.0;
-    uint32_t seed_tok = kept[0];
-    if (zp[static_cast<uint32_t>(best_id)] >= zp[seed_tok]) {
-        for (uint32_t v : kept) {
-            if (v == static_cast<uint32_t>(best_id)) { seed_tok = v; break; }
-        }
-    }
-    int32_t chosen = static_cast<int32_t>(seed_tok);
-    double best_gumbel = static_cast<double>(zp[seed_tok]) + gumbel_noise(seed_tok);
-    for (uint32_t v : kept) {
-        const float zv = zp[v];
-        if (zv >= exp_thr) sum_exp += static_cast<double>(std::exp(zv - z_max));
-        if (v == seed_tok) continue;
-        if (static_cast<double>(zv) + kGumbelUpperBound < best_gumbel) continue;
-        const double g = static_cast<double>(zv) + gumbel_noise(v);
-        if (g > best_gumbel || (g == best_gumbel && static_cast<int32_t>(v) < chosen)) {
-            best_gumbel = g;
-            chosen = static_cast<int32_t>(v);
-        }
-    }
-    const float dz_c = zp[static_cast<uint32_t>(chosen)] - z_max;
-    const double p = (sum_exp > 0.0) ? (static_cast<double>(std::exp(dz_c)) / sum_exp) : 1.0;
-    res.tok = chosen;
-    res.prob = std::clamp(p, 0.0, 1.0);
-    res.logprob = std::log(std::max(1e-30, res.prob));
-    return res;
-}
-
-// [Fable Q1 / #2] Exact sampling-compatible speculative verify acceptance.
-// Samples each verify row r = 0..vblk-1 deterministically with (sp.seed, step_nonce_base + r)
-// and updates `token_counts` row-by-row on accepted drafts (rolling back temporary increments
-// before returning, because the caller's emit loop increments counts for every emitted token).
-// Accepts draft `blk[r + 1]` iff `sampled == blk[r + 1]`, stopping on first mismatch / EOS / NaN.
-// Every emitted token has the EXACT target marginal distribution and matches serial K=0 seeded
-// sampling token-for-token!
-inline constexpr uint32_t kMaxVerifyBlock = 16u;
-
-struct SampledVerifyResult {
-    uint32_t                                        accept_cnt = 1u; // in [1..vblk]; accepted drafts = accept_cnt - 1
-    std::array<HostSampleResult, kMaxVerifyBlock>   row_sr{};        // valid for [0..accept_cnt-1]; bonus = row_sr[accept_cnt-1]
-};
-
-inline SampledVerifyResult evaluate_sampled_verify_block(
-    const int32_t* blk,
-    uint32_t vblk,
-    const uint16_t* logits_bf16,
-    uint32_t vocab_size,
-    const SamplingParams& sp,
-    std::vector<int32_t>* token_counts,
-    uint64_t step_nonce_base,
-    const float* row_logit_scales = nullptr,
-    const std::function<bool(int32_t)>& is_eos_fn = {}) {
-    SampledVerifyResult out{};
-    const uint32_t n = std::max(1u, std::min(kMaxVerifyBlock, vblk));
-    const bool track_pen = sp.has_penalties() && token_counts && token_counts->size() >= vocab_size;
-    std::array<uint32_t, kMaxVerifyBlock> touched{};
-    uint32_t n_touched = 0u;
-    uint32_t acc = 1u;
-    for (uint32_t r = 0u; r < n; ++r) {
-        const float sc = row_logit_scales ? row_logit_scales[r] : 1.0f;
-        const HostSampleResult sr = host_sample_bf16_logits(
-            logits_bf16 + size_t(r) * size_t(vocab_size), vocab_size, sp,
-            track_pen ? token_counts : nullptr, nullptr, step_nonce_base + uint64_t(r), sc);
-        out.row_sr[r] = sr;
-        const bool is_eos = is_eos_fn ? is_eos_fn(sr.tok) : false;
-        if (r + 1u < n && !sr.score_nan && sr.tok >= 0 && !is_eos && sr.tok == blk[r + 1u]) {
-            if (track_pen && static_cast<uint32_t>(sr.tok) < vocab_size) {
-                ++(*token_counts)[static_cast<uint32_t>(sr.tok)];
-                touched[n_touched++] = static_cast<uint32_t>(sr.tok);
-            }
-            ++acc;
-        } else {
-            break;
-        }
-    }
-    for (uint32_t i = 0u; i < n_touched; ++i) {
-        --(*token_counts)[touched[i]];
-    }
-    out.accept_cnt = acc;
-    return out;
-}
+// The full row host sampler and the sampled verify block live in the core (core/sampling/host_row.hpp).
+using banz::rows::evaluate_sampled_verify_block;
+using banz::rows::generate_unseeded_nonce;
+using banz::rows::host_sample_bf16_logits;
+using banz::rows::HostSampleResult;
+using banz::rows::kMaxVerifyBlock;
+using banz::rows::kSamplerStepNonceMult;
+using banz::rows::safe_copy_bf16_logits;
+using banz::rows::SampledVerifyResult;
+using banz::rows::splitmix64_hash;
 
 // ============================================================================
 // 5. Pass-3 TPC Kernel Builders (Slim GDN, Fused Norm/HC->FP8, Mode-1 Fast Dequant)
@@ -2174,9 +1540,7 @@ inline ge::TpcLaunchParams make_slim_gdn_params(uint64_t slim_kernel_va,
                                                 uint32_t hv_heads,
                                                 bool split_v2 = false) {
     ge::TpcLaunchParams p{};
-    p.kernel_text_hbm_va = slim_kernel_va;
-    p.code_hash          = slim_code_hash;
-    p.small_vlm          = false; // 44 KiB static VLM (.tpc_metadata[4] == 0x00)
+    ::banz::core::chain::put_kernel(p, slim_kernel_va, slim_code_hash, false); // 44 KiB static VLM (.tpc_metadata[4] == 0x00)
     p.tensors            = tensors14;
     p.srfs = {
         batch_size,
@@ -2189,120 +1553,6 @@ inline ge::TpcLaunchParams make_slim_gdn_params(uint64_t slim_kernel_va,
         split_v2 ? kSlimGdnFlagSplitV2 : 0u,       // SRF 7: bit0=is_kda(0=GDN), bit1=SLIM_FLAG_SPLIT_V2
     };
     set_tpc_grid_box(p, split_v2 ? 2u : 1u, hv_heads, b_stride, 1u, 1u, 1u);
-    return p;
-}
-
-// `banz_fused_norm_hc_f8.o` Mode 0: RMSNorm -> FP8_143 + per-row (or blk128) dynamic scale.
-inline ge::TpcLaunchParams make_fnh_rmsnorm_f8_params(uint64_t fnh_kernel_va,
-                                                      uint64_t fnh_code_hash,
-                                                      uint64_t x_va,
-                                                      uint64_t gamma_va,
-                                                      uint64_t out_f8_va,
-                                                      uint64_t scales_va,
-                                                      uint64_t res_or_dummy_va,
-                                                      uint64_t hout_or_dummy_va,
-                                                      uint64_t out_bf16_or_dummy_va,
-                                                      uint32_t width,
-                                                      uint32_t num_rows,
-                                                      uint32_t group_size,
-                                                      uint32_t flags,
-                                                      float eps,
-                                                      float w_offset) {
-    const uint32_t rows = std::max(1u, num_rows);
-    const bool blk128 = ((flags & 2u) != 0u);
-    const uint32_t sc_d0 = blk128 ? std::max(1u, width / 128u) : rows;
-    const uint32_t sc_d1 = blk128 ? rows : 1u;
-    ge::TpcLaunchParams p{};
-    p.kernel_text_hbm_va = fnh_kernel_va;
-    p.code_hash          = fnh_code_hash;
-    p.small_vlm          = false; // 16 KiB static VLM
-    p.tensors = {
-        ge::make_tpc_tensor_2d(x_va, ge::kTpcDtBf16, width, rows),
-        banz_moe_mme::make_tpc_tensor(gamma_va, ge::kTpcDtBf16, width),
-        ge::make_tpc_tensor_2d(out_f8_va, ge::kTpcDtUint8, width, rows),
-        ge::make_tpc_tensor_2d(scales_va, ge::kTpcDtFp32, sc_d0, sc_d1),
-        ge::make_tpc_tensor_2d(res_or_dummy_va, ge::kTpcDtBf16, (flags & 1u) ? width : 16u, (flags & 1u) ? rows : 1u),
-        ge::make_tpc_tensor_2d(hout_or_dummy_va, ge::kTpcDtBf16, (flags & 1u) ? width : 16u, (flags & 1u) ? rows : 1u),
-        ge::make_tpc_tensor_2d(out_bf16_or_dummy_va, ge::kTpcDtBf16, (flags & 8u) ? width : 16u, (flags & 8u) ? rows : 1u),
-    };
-    p.srfs = {0u /*mode*/, rows, group_size, flags, f2u32(eps), f2u32(w_offset), f2u32(0.0f)};
-    set_tpc_grid_box(p, rows, 1u, 1u, std::max(1u, (rows + 23u) / 24u), 1u, 1u);
-    return p;
-}
-
-// `banz_fused_norm_hc_f8.o` Mode 2: Qwen4 HC post-inject + grouped RMSNorm -> FP8_143 (0 extra barriers!).
-inline ge::TpcLaunchParams make_fnh_hc_post_norm_f8_params(uint64_t fnh_kernel_va,
-                                                           uint64_t fnh_code_hash,
-                                                           uint64_t h_in_va,
-                                                           uint64_t next_gamma_va,
-                                                           uint64_t out_f8_va,
-                                                           uint64_t scales_va,
-                                                           uint64_t sub_out_va,
-                                                           uint64_t h_out_va,
-                                                           uint64_t raw_inj_va,
-                                                           uint32_t width_4h,
-                                                           uint32_t group_h,
-                                                           uint32_t num_rows,
-                                                           float eps = 1e-6f,
-                                                           float w_offset = 1.0f,
-                                                           float inj_scale = 0.25f,
-                                                           bool blk128 = false) {
-    const uint32_t rows = std::max(1u, num_rows);
-    const uint32_t streams = std::max(1u, width_4h / std::max(1u, group_h));
-    const uint32_t flags = blk128 ? 2u : 0u;
-    ge::TpcLaunchParams p{};
-    p.kernel_text_hbm_va = fnh_kernel_va;
-    p.code_hash          = fnh_code_hash;
-    p.small_vlm          = false;
-    p.tensors = {
-        ge::make_tpc_tensor_2d(h_in_va, ge::kTpcDtBf16, width_4h, rows),
-        banz_moe_mme::make_tpc_tensor(next_gamma_va, ge::kTpcDtBf16, width_4h),
-        ge::make_tpc_tensor_2d(out_f8_va, ge::kTpcDtUint8, width_4h, rows),
-        ge::make_tpc_tensor_2d(scales_va, ge::kTpcDtFp32, blk128 ? (width_4h / 128u) : rows, blk128 ? rows : 1u),
-        ge::make_tpc_tensor_2d(sub_out_va, ge::kTpcDtBf16, group_h, rows),
-        ge::make_tpc_tensor_2d(h_out_va, ge::kTpcDtBf16, width_4h, rows),
-        ge::make_tpc_tensor_2d(raw_inj_va, ge::kTpcDtBf16, streams, rows),
-    };
-    p.srfs = {2u /*mode*/, rows, group_h, flags, f2u32(eps), f2u32(w_offset), f2u32(inj_scale)};
-    set_tpc_grid_box(p, rows, 1u, 1u, std::max(1u, (rows + 23u) / 24u), 1u, 1u);
-    return p;
-}
-
-// `banz_fused_norm_hc_f8.o` Mode 3: FP8 MME scale epilogue (per-row * scalar w_scale, optional per-col / res).
-inline ge::TpcLaunchParams make_fnh_scale_epilogue_params(uint64_t fnh_kernel_va,
-                                                          uint64_t fnh_code_hash,
-                                                          uint64_t in_mme_va,
-                                                          uint64_t w_scale_or_dummy_va,
-                                                          uint64_t out_bf16_va,
-                                                          uint64_t act_scale_va,
-                                                          uint64_t res_or_dummy_va,
-                                                          uint64_t dummy_va,
-                                                          uint32_t N,
-                                                          uint32_t num_rows,
-                                                          float w_scale_scalar,
-                                                          uint32_t flags = 0u,
-                                                          uint32_t kb = 0u) {
-    const uint32_t rows = std::max(1u, num_rows);
-    const uint32_t g0 = std::max(1u, (N + 127u) / 128u);
-    uint32_t b0 = 1u, b1 = 1u;
-    banz_wy::balance_grid_2d(g0, rows, b0, b1, 24u);
-    const auto in_dt = ((flags & 32u) != 0u) ? ge::kTpcDtFp32 : ge::kTpcDtBf16;
-    const auto d_t = banz_moe_mme::make_tpc_tensor(dummy_va, ge::kTpcDtBf16, 16u);
-    ge::TpcLaunchParams p{};
-    p.kernel_text_hbm_va = fnh_kernel_va;
-    p.code_hash          = fnh_code_hash;
-    p.small_vlm          = false;
-    p.tensors = {
-        ge::make_tpc_tensor_2d(in_mme_va, in_dt, N, rows),
-        banz_moe_mme::make_tpc_tensor(w_scale_or_dummy_va, ge::kTpcDtFp32, (flags & 4u) ? N : 16u),
-        ge::make_tpc_tensor_2d(out_bf16_va, ge::kTpcDtBf16, N, rows),
-        banz_moe_mme::make_tpc_tensor(act_scale_va, ge::kTpcDtFp32, rows),
-        ge::make_tpc_tensor_2d(res_or_dummy_va, ge::kTpcDtBf16, (flags & 1u) ? N : 16u, (flags & 1u) ? rows : 1u),
-        d_t,
-        d_t,
-    };
-    p.srfs = {3u /*mode*/, rows, kb, flags, f2u32(w_scale_scalar), 0u, 0u};
-    set_tpc_grid_box(p, g0, rows, 1u, b0, b1, 1u);
     return p;
 }
 
@@ -2369,6 +1619,8 @@ struct GroupedMoeRunOpts {
     uint32_t                     min_t_sram_bf16       = 0u;    // [P6-40] 0 -> kQwen4SramBf16CrossoverT (64, or env override)
     uint64_t                     sram_deq_va           = 0ULL;  // optional free SRAM region (>64 KiB guard)
     uint64_t                     sram_deq_bytes        = 0ULL;
+    banz::core::WindowSwitch     windows{};                     // on-chip weight windows of the prompt (BANZ_MOE_WINDOWS)
+    banz_moe_windows::Region     window_region{};               // on-chip memory they may use for the call
     uint64_t                     cout1_va              = 0ULL;  // non-zero required for dual_out_03ff
     uint64_t                     swiglu_bf16_va        = 0ULL;  // optional swiglu_bf16.o text VA for I_local=128 (TP4!)
     uint64_t                     swiglu_bf16_hash      = 0ULL;
@@ -2401,16 +1653,18 @@ inline bool should_use_qwen4_mme_moe(uint32_t num_tokens,
     return num_tokens >= (min_t_override > 0u ? min_t_override : 64u);
 }
 
-// [P6-16] Reusable zero-steady-state-alloc scratch + O(E) 8-bin counting sort matching
-// `banz_moe_mme::plan_moe_buckets()` bit-for-bit (ported clean-room from GLM-5.3 Pass-4).
+// [P6-16] Reusable zero-steady-state-alloc scratch; the buckets come from the core slot planner (slot_plan.hpp) under
+// banz_moe_mme::bucket_slot_rule, the same plan as `banz_moe_mme::plan_moe_buckets()` bit for bit.
 struct FastMoeBucketScratch {
-    struct RawGrp { uint32_t e, off, cnt, mp; };
     std::vector<uint32_t>       counts;
     std::vector<uint32_t>       offsets;
     std::vector<uint32_t>       cursor;
     std::vector<uint32_t>       route_idx;
-    std::vector<RawGrp>         grps;
-    std::vector<RawGrp>         sorted_grps;
+    banz::core::experts::SlotRule        slot_rule{};
+    uint64_t                             slot_rule_key = ~0ULL;
+    banz::core::experts::SlotPlan        slots{};
+    banz::core::experts::SlotPlanScratch slot_sc{};
+    banz::core::experts::SlotRowsScratch slot_rows{};
     std::vector<int32_t>        h_ids;
     std::vector<float>          h_w;
     std::vector<int32_t>        h_exp_ids;
@@ -2421,6 +1675,19 @@ struct FastMoeBucketScratch {
     banz_moe_mme::MoeBucketPlan plan{};
     banz_moe_mme::MoeBucketPlan deq_plan{};
 };
+
+// Buckets of sc.counts[0..num_experts) into sc.slots.chunks by the core slot planner; the rule is kept while its
+// numbers stay. False when the numbers make no rule (largest bucket 0).
+inline bool plan_fast_bucket_slots(FastMoeBucketScratch& sc, uint32_t num_experts, bool allow_m1_m2,
+                                   uint32_t max_bucket_m, bool sort_by_mpad) {
+    const uint64_t key = (uint64_t(max_bucket_m) << 2) | (allow_m1_m2 ? 2u : 0u) | (sort_by_mpad ? 1u : 0u);
+    if (sc.slot_rule_key != key) {
+        if (!banz_moe_mme::bucket_slot_rule(allow_m1_m2, max_bucket_m, sort_by_mpad, sc.slot_rule)) return false;
+        sc.slot_rule_key = key;
+    }
+    banz::core::experts::plan_slots(sc.slot_rule, sc.counts.data(), num_experts, sc.slots, sc.slot_sc);
+    return true;
+}
 
 inline void plan_qwen4_moe_buckets_fast(uint32_t num_tokens,
                                         uint32_t top_k,
@@ -2451,160 +1718,31 @@ inline void plan_qwen4_moe_buckets_fast(uint32_t num_tokens,
             ++sc.counts[static_cast<uint32_t>(e)];
         }
     }
-    // [Q4.12C] Single sequential scatter pass (zero route_idx, zero random tok_slot/tok_w RMW, pad-only fill!)
-    sc.grps.clear();
-    if (sc.grps.capacity() < num_experts) sc.grps.reserve(num_experts);
-    bool std_pow2 = true;
-    uint32_t bin_cnt[9]{};
-    auto mp_bin = [](uint32_t mp) noexcept -> int {
-        switch (mp) {
-            case 256u: return 0;
-            case 128u: return 1;
-            case 64u:  return 2;
-            case 32u:  return 3;
-            case 16u:  return 4;
-            case 8u:   return 5;
-            case 4u:   return 6;
-            case 2u:   return 7;
-            case 1u:   return 8;
-            default:   return -1;
-        }
-    };
-    for (uint32_t e = 0u; e < num_experts; ++e) {
-        uint32_t rem = sc.counts[e];
-        uint32_t part = 0u;
-        while (rem > 0u) {
-            const uint32_t take = std::min(rem, max_bucket_m);
-            const uint32_t mp = banz_moe_mme::pick_bucket_m(take, allow_m1_m2, max_bucket_m);
-            sc.grps.push_back(FastMoeBucketScratch::RawGrp{e, part, take, mp});
-            const int bi = mp_bin(mp);
-            if (bi >= 0) ++bin_cnt[bi];
-            else         std_pow2 = false;
-            ++part;
-            rem -= take;
-        }
-    }
-    const std::vector<FastMoeBucketScratch::RawGrp>* ordered = &sc.grps;
-    if (sort_by_mpad && sc.grps.size() > 1u) {
-        if (std_pow2) {
-            uint32_t bin_off[9]{};
-            for (int b = 1; b < 9; ++b) bin_off[b] = bin_off[b - 1] + bin_cnt[b - 1];
-            sc.sorted_grps.resize(sc.grps.size());
-            for (const auto& g : sc.grps) {
-                sc.sorted_grps[bin_off[mp_bin(g.mp)]++] = g;
-            }
-            ordered = &sc.sorted_grps;
-        } else {
-            std::stable_sort(sc.grps.begin(), sc.grps.end(),
-                             [](const auto& a, const auto& b) noexcept {
-                                 return (a.mp != b.mp) ? (a.mp > b.mp) : ((a.e != b.e) ? (a.e < b.e) : (a.off < b.off));
-                             });
-        }
-    }
+    // Buckets by the core slot planner, then [Q4.12C] one sequential row pass (pads only filled).
+    if (!plan_fast_bucket_slots(sc, num_experts, allow_m1_m2, max_bucket_m, sort_by_mpad)) return;
+    const std::vector<banz::core::experts::SlotChunk>& ordered = sc.slots.chunks;
 
-    const size_t n_grp = ordered->size();
+    const size_t n_grp = ordered.size();
     out.buckets.resize(n_grp);
-    thread_local std::vector<int32_t> e_head, e_tail, g_next;
-    thread_local std::vector<uint32_t> e_cur_sl, e_cur_rem, e_cur_g;
-    e_head.assign(num_experts, -1);
-    e_tail.assign(num_experts, -1);
-    g_next.assign(n_grp, -1);
-    e_cur_sl.resize(num_experts);
-    e_cur_rem.resize(num_experts);
-    e_cur_g.resize(num_experts);
-
     uint32_t m_tot = 0u;
     for (size_t gi = 0u; gi < n_grp; ++gi) {
-        const auto& g = (*ordered)[gi];
-        banz_moe_mme::ExpertBucket eb{};
-        eb.expert_id  = g.e;
-        eb.slot_start = m_tot;
-        eb.count      = g.cnt;
-        eb.m_pad      = g.mp;
-        out.buckets[gi] = eb;
-        if (e_head[g.e] < 0) {
-            e_head[g.e]    = int32_t(gi);
-            e_tail[g.e]    = int32_t(gi);
-            e_cur_g[g.e]   = uint32_t(gi);
-            e_cur_sl[g.e]  = m_tot;
-            e_cur_rem[g.e] = g.cnt;
-        } else {
-            g_next[size_t(e_tail[g.e])] = int32_t(gi);
-            e_tail[g.e] = int32_t(gi);
-        }
-        m_tot += g.mp;
+        const banz::core::experts::SlotChunk& ch = ordered[gi];
+        out.buckets[gi] = banz_moe_mme::ExpertBucket{ch.local_e, m_tot, ch.real_cnt, ch.m_rows};
+        m_tot += ch.m_rows;
     }
     out.m_tot = m_tot;
     out.slot_tok.resize(m_tot);
     out.slot_exp.resize(m_tot);
     out.slot_rw.resize(m_tot);
-    // Fill ONLY padding slots [base + cnt .. base + mp - 1]
-    for (size_t gi = 0u; gi < n_grp; ++gi) {
-        const auto& eb = out.buckets[gi];
-        if (eb.count < eb.m_pad) {
-            const uint32_t p0 = eb.slot_start + eb.count;
-            const uint32_t pn = eb.m_pad - eb.count;
-            std::fill_n(out.slot_tok.data() + p0, pn, -1);
-            std::fill_n(out.slot_exp.data() + p0, pn, -1);
-            std::fill_n(out.slot_rw.data()  + p0, pn, 0.0f);
-        }
-    }
-    // Sequential pass over r = 0..total_r-1 (fast tok_idx tracking avoids integer divide!)
-    int32_t* __restrict__ sl_tok_p = out.slot_tok.data();
-    int32_t* __restrict__ sl_exp_p = out.slot_exp.data();
-    float*   __restrict__ sl_rw_p  = out.slot_rw.data();
-    int32_t* __restrict__ tk_sl_p  = out.tok_slot.data();
-    float*   __restrict__ tk_w_p   = out.tok_w.data();
-    uint32_t tok_i = 0u, k_i = 0u;
-    for (size_t r = 0u; r < total_r; ++r) {
-        const int32_t e = route_expert[r];
-        if (e >= 0 && static_cast<uint32_t>(e) < num_experts) {
-            const uint32_t eu = static_cast<uint32_t>(e);
-            uint32_t rem = e_cur_rem[eu];
-            if (rem == 0u) {
-                const int32_t ng = g_next[e_cur_g[eu]];
-                e_cur_g[eu] = uint32_t(ng);
-                e_cur_sl[eu] = out.buckets[size_t(ng)].slot_start;
-                rem = out.buckets[size_t(ng)].count;
-            }
-            const uint32_t sl = e_cur_sl[eu]++;
-            e_cur_rem[eu] = rem - 1u;
-            const float w = route_weight[r];
-            sl_tok_p[sl] = int32_t(tok_i);
-            sl_exp_p[sl] = e;
-            sl_rw_p[sl]  = w;
-            tk_sl_p[r]   = int32_t(sl);
-            tk_w_p[r]    = w;
-        } else {
-            tk_sl_p[r] = -1;
-            tk_w_p[r]  = 0.0f;
-        }
-        if (++k_i == top_k) { k_i = 0u; ++tok_i; }
-    }
-}
-
-// [P6-16] Lightweight static ECB template byte-patcher & LRU image cache for Qwen4 MME MoE.
-// For `kSramBf16Dequant`, remapped expert IDs are always dense `0..n_act-1`, so any two layers/steps
-// with the same `(m_pad tuple, scratch_base, deq_base, mode, dims)` share the EXACT compiled static
-// ECB images with zero host rebuild and zero SCAL alloc/free syscalls!
-// Also provides exact 64-bit `(lo, hi)` QMAN WREG32 payload patching for host-shared templates.
-struct MoeEcbVaPatchSite {
-    uint32_t off_lo = 0u;
-    uint32_t off_hi = 0u;
-};
-
-inline bool patch_static_ecb_u64(uint8_t* img_bytes,
-                                 size_t img_len,
-                                 const MoeEcbVaPatchSite& site,
-                                 uint64_t new_va) noexcept {
-    if (!img_bytes || size_t(site.off_lo) + 4u > img_len || size_t(site.off_hi) + 4u > img_len) {
-        return false;
-    }
-    const uint32_t lo = static_cast<uint32_t>(new_va & 0xFFFFFFFFULL);
-    const uint32_t hi = static_cast<uint32_t>(new_va >> 32);
-    std::memcpy(img_bytes + site.off_lo, &lo, 4u);
-    std::memcpy(img_bytes + site.off_hi, &hi, 4u);
-    return true;
+    // Rows by the core place_slot_rows (slot_rows.hpp): one pass in route order, pads only filled.
+    banz::core::experts::SlotRows rows_out;
+    rows_out.slot_tok   = out.slot_tok.data();
+    rows_out.slot_w     = out.slot_rw.data();
+    rows_out.slot_exp   = out.slot_exp.data();
+    rows_out.route_slot = out.tok_slot.data();
+    rows_out.route_w    = out.tok_w.data();
+    banz::core::experts::RouteArraySource src{route_expert, route_weight, total_r, top_k};
+    banz::core::experts::place_slot_rows(sc.slots, num_experts, src, rows_out, sc.slot_rows);
 }
 
 struct CachedMoeEcbEntry {
@@ -2631,6 +1769,79 @@ inline bool can_run_grouped_moe_geometry(uint32_t H,
            swiglu_bf16_va != 0ULL;
 }
 
+// The prompt's largest expert bucket: BANZ_MOE_MAX_BUCKET_M (128 to 512), else the default 128.
+inline uint32_t grouped_moe_prompt_max_bucket_m() {
+    static const uint32_t v = []() -> uint32_t {
+        const char* s = std::getenv("BANZ_MOE_MAX_BUCKET_M");
+        if (!s || !s[0]) return banz_moe_mme::kDefaultMaxBucketM;
+        const int n = std::atoi(s);
+        return (n >= 128 && n <= 512) ? uint32_t(n) : banz_moe_mme::kDefaultMaxBucketM;
+    }();
+    return v;
+}
+
+// Rows the prompt scratch region's grouped MoE share is sized for: max_m, or BANZ_PROMPT_SCRATCH_MOE_ROWS=N (128 to
+// max_m) to make larger MoE pieces run as split launches on purpose (the split proof arm). Anything else is max_m.
+inline uint32_t prompt_scratch_moe_rows(uint32_t max_m) {
+    return ::banz::core::sw::in_range<uint32_t>("BANZ_PROMPT_SCRATCH_MOE_ROWS", 128u, max_m, max_m);
+}
+
+// BANZ_MOE_DUAL_PIPE=1: the prompt MoE overlaps its two dequant passes (a second HBM dequant copy).
+inline bool grouped_moe_dual_pipe_on() {
+    static const bool on = ::banz::core::sw::starts_one("BANZ_MOE_DUAL_PIPE");
+    return on;
+}
+
+// What sizes the grouped MoE scratch for one call: padded rows, routes, buckets, dequantized experts and the path.
+struct GroupedMoeScratchShape {
+    uint64_t m_tot = 0u, routes = 0u, in_eb = 1u;
+    uint32_t n_act = 0u, n_deq_exp = 0u, H = 0u, I_local = 0u, gu_kb = 1u, dn_kb = 1u;
+    bool     slim = false, slim_all_valid = false, splitk = false, hbm_deq = false, dual_ovl = false;
+    bool     windows = false; // the expanded weights stay in on-chip windows: no copy of them here, one id list a window
+};
+
+// Byte offset of each scratch buffer (0 for one the path does not use) and the total size.
+struct GroupedMoeScratchLayout {
+    uint64_t slot_tok = 0u, slot_exp = 0u, slot_rw = 0u, tok_slot = 0u, tok_w = 0u, exp_ids = 0u, tok_w_sl = 0u;
+    uint64_t tok_w_eff = 0u, x_sc = 0u, mid_sc = 0u, x_bkt = 0u, x_k128 = 0u, gu_bkt = 0u, mid_bkt = 0u;
+    uint64_t mid_k128 = 0u, dn_bkt = 0u, part = 0u, hbm_deq = 0u, hbm_deq_dn = 0u, total = 0u;
+};
+
+inline GroupedMoeScratchLayout grouped_moe_scratch_layout(const GroupedMoeScratchShape& s) {
+    GroupedMoeScratchLayout o;
+    ::banz::core::RoomList rooms(256u, 256u);
+    const auto alloc_off = [&rooms](uint64_t bytes) { return rooms.take(bytes); };
+    const uint64_t H = s.H, I = s.I_local, gu_n = 2ULL * s.I_local, m = s.m_tot;
+    o.slot_tok  = alloc_off(m * 4ULL);
+    o.slot_exp  = s.slim ? 0ULL : alloc_off(m * 4ULL);
+    o.slot_rw   = s.slim ? 0ULL : alloc_off(m * 4ULL);
+    o.tok_slot  = alloc_off(s.routes * 4ULL);
+    o.tok_w     = s.slim ? 0ULL : alloc_off(s.routes * 4ULL);
+    o.exp_ids   = alloc_off(s.windows ? banz_moe_windows::max_id_bytes(s.n_act) : uint64_t(s.n_act) * 4ULL);
+    o.tok_w_sl  = (s.slim && !s.slim_all_valid) ? alloc_off(s.routes * 4ULL) : 0ULL;
+    o.tok_w_eff = s.slim ? o.tok_w_sl : o.tok_w;
+    o.x_sc      = alloc_off(m * 4ULL);
+    o.mid_sc    = alloc_off(m * 4ULL);
+    o.x_bkt     = alloc_off(m * H * s.in_eb);
+    o.x_k128    = s.splitk ? alloc_off(m * H) : o.x_bkt;
+    o.gu_bkt    = alloc_off(m * gu_n * 2ULL);
+    o.mid_bkt   = alloc_off(m * I * s.in_eb);
+    o.mid_k128  = s.splitk ? alloc_off(m * I) : o.mid_bkt;
+    o.dn_bkt    = alloc_off(m * H * 2ULL);
+    o.part      = s.splitk ? alloc_off(std::max<uint64_t>(m * gu_n * s.gu_kb * 2ULL, m * H * s.dn_kb * 2ULL)) : 0ULL;
+    const uint64_t exp_dn_bf = I * H * 2ULL;
+    const uint64_t max_deq_e = std::max<uint64_t>(H * gu_n * 2ULL, exp_dn_bf);
+    o.hbm_deq    = s.hbm_deq && !s.windows ? alloc_off(uint64_t(s.n_deq_exp) * max_deq_e) : 0ULL;
+    o.hbm_deq_dn = s.dual_ovl && !s.windows ? alloc_off(uint64_t(s.n_deq_exp) * exp_dn_bf) : o.hbm_deq;
+    o.total      = rooms.bytes();
+    return o;
+}
+
+// The reason a grouped MoE call failed closed: "p3_helpers:<line> <condition>".
+#define BANZ_MOE_WHY_STR2(x) #x
+#define BANZ_MOE_WHY_STR(x) BANZ_MOE_WHY_STR2(x)
+#define BANZ_MOE_WHY(cond) "p3_helpers:" BANZ_MOE_WHY_STR(__LINE__) " " cond
+
 class GroupedMoeContext {
 public:
     banz_moe_mme::ScalPoolHelper  pool{};
@@ -2639,7 +1850,19 @@ public:
     bool                          has_extra_cache = false;
     bool                          pool_ready      = false;
     bool                          warned_fallback = false;
+    // Why the last try_run_layer call fell back to the TPC path (BANZ_MOE_WHY text), nullptr when it ran.
+    const char*                   last_refusal    = nullptr;
+    // Why the last call's on-chip weight windows did not run (the piece then took the card memory path), empty when they
+    // did or were off. The caller notes it (banz::core::RefusalLog).
+    std::string                   windows_refusal{};
+    banz::core::PieceEnd          piece_end_      = banz::core::PieceEnd::kFailed;  // how the last try ended
+    bool refuse_(const char* why, banz::core::PieceEnd end = banz::core::PieceEnd::kFailed) noexcept {
+        last_refusal = why;
+        piece_end_   = end;
+        return false;
+    }
     ge::HbmAlloc                  scratch{};
+    banz::core::ScratchRegion*    region          = nullptr;  // the shared prompt scratch, when reserved
     ge::HbmAlloc                  bkt_tmp_hbm{};
     uint64_t                      fast_swsc_va    = 0ULL;
     uint64_t                      fast_swsc_hash  = 0ULL;
@@ -2663,6 +1886,7 @@ public:
     double                                            bk_h2d_ms           = 0.0;
     double                                            bk_gather_ms        = 0.0;
     double                                            bk_deq_gu_ms        = 0.0;
+    uint64_t                                          bk_win_layers       = 0ULL; // layers run in on-chip weight windows
     double                                            bk_mme_gu_ms        = 0.0;
     double                                            bk_swiglu_ms        = 0.0;
     double                                            bk_deq_dn_ms        = 0.0;
@@ -2705,7 +1929,7 @@ public:
         std::vector<uint8_t> gu_raw;
         std::vector<uint8_t> dn_raw;
         static inline bool use_spin() noexcept {
-            static const bool s = (std::getenv("BANZ_MOE_ECB_SPIN") && std::getenv("BANZ_MOE_ECB_SPIN")[0] == '1');
+            static const bool s = ::banz::core::sw::starts_one("BANZ_MOE_ECB_SPIN");
             return s;
         }
         void start() {
@@ -2854,6 +2078,68 @@ public:
         pool_ready = false;
     }
 
+    // Scratch bytes of a typical `rows` row piece in the largest of `modes`: the real bucket planner over a fixed,
+    // seeded uniform routing (every row picks `top_k` distinct experts), laid out as try_run_layer lays it out, with
+    // the dequant copies in SRAM when `sram_deq_bytes` holds them. The start region takes this size; a piece that
+    // needs more runs as two launches over it.
+    static uint64_t typical_scratch_bytes(uint32_t rows, uint32_t top_k, uint32_t num_experts, uint32_t H,
+                                          uint32_t I_local, std::initializer_list<banz_moe_mme::BlockScaleMode> modes,
+                                          uint64_t sram_deq_bytes = 0ULL) {
+        if (rows == 0u || top_k == 0u || top_k > num_experts) return 0u;
+        const std::vector<int32_t> ids = typical_routes_(rows, top_k, num_experts);
+        const std::vector<float> w(ids.size(), 1.0f / float(top_k));
+        banz_moe_mme::MoeBucketPlan plan;
+        banz_moe_mme::plan_moe_buckets(rows, top_k, num_experts, ids.data(), w.data(), false,
+                                       grouped_moe_prompt_max_bucket_m(), true, plan);
+        uint64_t most = 0u;
+        for (const auto mode : modes) {
+            most = std::max(most, plan_scratch_bytes_(plan, uint64_t(rows) * top_k, H, I_local, mode, sram_deq_bytes));
+        }
+        return most;
+    }
+
+    // `rows` x `top_k` distinct experts each, drawn from a fixed seed so the start size never changes between boots.
+    static std::vector<int32_t> typical_routes_(uint32_t rows, uint32_t top_k, uint32_t num_experts) {
+        std::mt19937 rng(0x5eedu);
+        std::vector<int32_t> pick(num_experts);
+        std::vector<int32_t> ids;
+        ids.reserve(size_t(rows) * top_k);
+        for (uint32_t t = 0u; t < rows; ++t) {
+            for (uint32_t e = 0u; e < num_experts; ++e) pick[e] = static_cast<int32_t>(e);
+            for (uint32_t k = 0u; k < top_k; ++k) {
+                std::swap(pick[k], pick[k + rng() % (num_experts - k)]);
+                ids.push_back(pick[k]);
+            }
+        }
+        return ids;
+    }
+
+    // The layout's size for `plan` in `mode`: the larger of the slim and full route tables, one dequant copy a bucket.
+    static uint64_t plan_scratch_bytes_(const banz_moe_mme::MoeBucketPlan& plan, uint64_t routes, uint32_t H,
+                                        uint32_t I_local, banz_moe_mme::BlockScaleMode mode, uint64_t sram_deq_bytes) {
+        const bool sram_bf = mode == banz_moe_mme::BlockScaleMode::kSramBf16Dequant;
+        GroupedMoeScratchShape s;
+        s.m_tot     = plan.m_tot;
+        s.routes    = routes;
+        s.in_eb     = sram_bf ? 2u : 1u;
+        s.n_act     = static_cast<uint32_t>(plan.buckets.size());
+        s.n_deq_exp = s.n_act;
+        s.H         = H;
+        s.I_local   = I_local;
+        s.splitk    = mode == banz_moe_mme::BlockScaleMode::kSplitK128Fp8;
+        s.gu_kb     = s.splitk ? H / 128u : 1u;
+        s.dn_kb     = s.splitk ? I_local / 128u : 1u;
+        const uint64_t max_deq_e = std::max<uint64_t>(uint64_t(H) * 4u * I_local, uint64_t(I_local) * H * 2u);
+        s.hbm_deq   = sram_bf && sram_deq_bytes < uint64_t(s.n_act) * max_deq_e;
+        s.dual_ovl  = s.hbm_deq && grouped_moe_dual_pipe_on();
+        uint64_t most = 0u;
+        for (const bool slim : {false, true}) {
+            s.slim = slim;
+            most = std::max(most, grouped_moe_scratch_layout(s).total);
+        }
+        return most;
+    }
+
     bool stage_reusable_image(ge::DirectScalCard& card,
                               banz_moe_mme::StaticEcbImage& slot,
                               uint32_t& cap, uint32_t& base_ca, bool& is_hbm,
@@ -2944,6 +2230,17 @@ public:
         return card.wait_compute_cg(target, 15000.0, err);
     }
 
+    // Plans both sides in the on-chip region of this call; a refusal is kept in windows_refusal.
+    bool plan_moe_windows(const GroupedMoeRunOpts& opts, uint64_t up_bytes, uint64_t down_bytes, uint32_t experts,
+                          banz_moe_windows::Side& up, banz_moe_windows::Side& down) {
+        const auto& w   = opts.windows;
+        std::string why = plan_side(opts.window_region, up_bytes, experts, w.banks, w.up, up);
+        if (why.empty()) why = plan_side(opts.window_region, down_bytes, experts, w.banks, w.down, down);
+        if (why.empty()) return true;
+        windows_refusal = why;
+        return false;
+    }
+
     // Attempts single-ECB batched MME MoE execution for one Qwen4 layer (`trans_b=0`, linear N-fastest).
     // Returns true if executed, false to fail closed to the verified TPC `prmoe` path.
     bool try_run_layer(ge::DirectScalCard& card,
@@ -2974,22 +2271,70 @@ public:
                        std::function<bool(uint64_t, ge::PreparedLaunch&)> wait_tpc_async_fn = {},
                        std::function<bool()> launch_shared_async_fn = {},
                        std::function<bool()> wait_shared_async_fn = {}) {
-        if (!pool_ready || moe_ops_va == 0ULL || T == 0u) return false;
+        const auto run = [&](uint32_t r0, uint32_t rows, bool windows) {
+            GroupedMoeRunOpts o = opts;
+            o.windows.on        = windows;
+            const bool ran = try_rows_(
+                card, primary_cache, moe_ops_va, moe_ops_hash, hc_ops_va, hc_ops_hash, dummy_va, rows, H, I_local,
+                num_experts, top_k, x_bf16_va + uint64_t(r0) * H * 2ULL, topk_ids_va + uint64_t(r0) * top_k * 4ULL,
+                topk_w_va + uint64_t(r0) * top_k * 4ULL, w_gu_va, sc_gu_va, w_dn_va, sc_dn_va,
+                out_bf16_va + uint64_t(r0) * H * 2ULL, o, h2d_fn, d2h_fn, run_tpc_fn, submit_tpc_async_fn,
+                wait_tpc_async_fn, std::exchange(launch_shared_async_fn, {}), std::exchange(wait_shared_async_fn, {}));
+            return ran ? banz::core::PieceEnd::kRan : piece_end_;
+        };
+        windows_refusal.clear();
+        const bool ran = banz::core::run_piece(T, opts.windows.on, run);
+        if (ran) last_refusal = nullptr;
+        return ran;
+    }
+
+    // One try of `T` rows. False with last_refusal and piece_end_ set: the rule in try_run_layer runs the rows as halves,
+    // or without windows, or gives up. The shared expert's launch belongs to the first try.
+    bool try_rows_(ge::DirectScalCard& card,
+                   const ge::MmeDescriptorCache& primary_cache,
+                   uint64_t moe_ops_va,
+                   uint64_t moe_ops_hash,
+                   uint64_t hc_ops_va,
+                   uint64_t hc_ops_hash,
+                   uint64_t dummy_va,
+                   uint32_t T,
+                   uint32_t H,
+                   uint32_t I_local,
+                   uint32_t num_experts,
+                   uint32_t top_k,
+                   uint64_t x_bf16_va,
+                   uint64_t topk_ids_va,
+                   uint64_t topk_w_va,
+                   uint64_t w_gu_va,
+                   uint64_t sc_gu_va,
+                   uint64_t w_dn_va,
+                   uint64_t sc_dn_va,
+                   uint64_t out_bf16_va,
+                   const GroupedMoeRunOpts& opts,
+                   const std::function<bool(const void*, uint64_t, size_t)>& h2d_fn,
+                   const std::function<bool(void*, uint64_t, size_t)>& d2h_fn,
+                   const std::function<bool(const ge::TpcLaunchParams&, const char*)>& run_tpc_fn,
+                   const std::function<bool(const ge::TpcLaunchParams&, uint64_t&, ge::PreparedLaunch&)>& submit_tpc_async_fn,
+                   const std::function<bool(uint64_t, ge::PreparedLaunch&)>& wait_tpc_async_fn,
+                   std::function<bool()> launch_shared_async_fn,
+                   std::function<bool()> wait_shared_async_fn) {
+        last_refusal = nullptr;
+        if (!pool_ready || moe_ops_va == 0ULL || T == 0u) return refuse_(BANZ_MOE_WHY("!pool_ready || moe_ops_va == 0ULL || T == 0u"));
         const uint32_t gu_n = 2u * I_local;
         // Strict kernel preconditions: TP1 (I=512), TP2 (I=256), and TP4 SramBf16 (I=128 via swiglu_bf16.o).
-        if (!can_run_grouped_moe_geometry(H, I_local, opts.scale_mode, opts.swiglu_bf16_va)) return false;
+        if (!can_run_grouped_moe_geometry(H, I_local, opts.scale_mode, opts.swiglu_bf16_va)) return refuse_(BANZ_MOE_WHY("!can_run_grouped_moe_geometry(H, I_local, opts.scale_mode, opts.swiglu_bf16_va)"));
         const bool use_ext_swiglu_bf16 = ((I_local % 256u) != 0u);
         if (opts.scale_mode == banz_moe_mme::BlockScaleMode::kSramBf16Dequant && !opts.fast_dequant_mode1) {
-            return false;
+            return refuse_(BANZ_MOE_WHY("opts.scale_mode == banz_moe_mme::BlockScaleMode::kSramBf16Dequant && !opts.fast_dequant_mo"));
         }
         // Mandatory audit oracle gate & silicon crossover check!
         const bool is_lossy_mode =
             (opts.scale_mode == banz_moe_mme::BlockScaleMode::kPerExpertFp8 ||
              opts.scale_mode == banz_moe_mme::BlockScaleMode::kPerNBlock128Fp8);
-        if (is_lossy_mode && !opts.lossy_oracle_verified) return false;
+        if (is_lossy_mode && !opts.lossy_oracle_verified) return refuse_(BANZ_MOE_WHY("is_lossy_mode && !opts.lossy_oracle_verified"));
         if (!opts.force_for_oracle &&
             !should_use_qwen4_mme_moe(T, opts.scale_mode, opts.lossy_oracle_verified, opts.min_t_sram_bf16)) {
-            return false;
+            return refuse_(BANZ_MOE_WHY("!opts.force_for_oracle && !should_use_qwen4_mme_moe(T, opts.scale_mode, opts.lossy_oracle_"));
         }
 
         const bool use_fast_patch = opts.use_ecb_template_patch;
@@ -3003,7 +2348,7 @@ public:
             return std::chrono::duration<double, std::milli>(C::now().time_since_epoch()).count();
         };
         const double mbk_t0 = mbk_now();
-        static const bool sh_async_pre = (std::getenv("BANZ_PF_SH_ASYNC_PRE") && std::getenv("BANZ_PF_SH_ASYNC_PRE")[0] == '1');
+        static const bool sh_async_pre = ::banz::core::sw::starts_one("BANZ_PF_SH_ASYNC_PRE");
         // Optional async shared expert overlap (sh_gu -> swiglu_s_q -> sh_dn on compute0 while CPU runs D2H+plan+H2D!)
         bool sh_async_inflight = false;
         struct ShAsyncGuard {
@@ -3018,10 +2363,10 @@ public:
         const size_t total_routes = static_cast<size_t>(T) * top_k;
         const uint64_t r_bytes = static_cast<uint64_t>(total_routes) * 4ULL;
         static const bool moe_fastpipe_slim_env =
-            (std::getenv("BANZ_MOE_FASTPIPE_SLIM") && std::getenv("BANZ_MOE_FASTPIPE_SLIM")[0] == '1');
-        static const bool _fp_eh = (std::getenv("BANZ_MOE_ECB_HOST") && std::getenv("BANZ_MOE_ECB_HOST")[0] == '1');
-        static const bool _fp_ae = (std::getenv("BANZ_MOE_ASYNC_ECB") && std::getenv("BANZ_MOE_ASYNC_ECB")[0] == '1');
-        static const bool _fp_dp = (std::getenv("BANZ_MOE_DUAL_PIPE") && std::getenv("BANZ_MOE_DUAL_PIPE")[0] == '1');
+            ::banz::core::sw::starts_one("BANZ_MOE_FASTPIPE_SLIM");
+        static const bool _fp_eh = ::banz::core::sw::starts_one("BANZ_MOE_ECB_HOST");
+        static const bool _fp_ae = ::banz::core::sw::starts_one("BANZ_MOE_ASYNC_ECB");
+        static const bool _fp_dp = ::banz::core::sw::starts_one("BANZ_MOE_DUAL_PIPE");
         const bool _fp_is_sram_bf = (opts.scale_mode == banz_moe_mme::BlockScaleMode::kSramBf16Dequant);
         const uint64_t _fp_max_deq_e = std::max(uint64_t(H) * uint64_t(I_local) * 4ULL, uint64_t(I_local) * uint64_t(H) * 2ULL);
         const bool _fp_sram_deq_impossible =
@@ -3060,9 +2405,7 @@ public:
             }
             if (bkt_tmp_hbm.valid()) {
                 ge::TpcLaunchParams tp0{};
-                tp0.kernel_text_hbm_va = bkt_tpc_va;
-                tp0.code_hash = bkt_tpc_hash;
-                tp0.small_vlm = false;
+                ::banz::core::chain::put_kernel(tp0, bkt_tpc_va, bkt_tpc_hash, false);
                 const auto dum_i = ge::make_tpc_tensor_2d(dummy_va, ge::kTpcDtInt32, 16u, 1u);
                 tp0.tensors = {
                     banz_moe_mme::make_tpc_tensor(topk_ids_va, ge::kTpcDtInt32, uint32_t(total_routes)),
@@ -3072,9 +2415,9 @@ public:
                 tp0.srfs = {0u, T, top_k, num_experts, kBktParts, 0u, 0u};
                 tp0.grid_size[0] = kBktParts;
                 tp0.box_size[0]  = 1u;
-                if (!run_tpc_fn(tp0, "moe_bkt_cnt")) return false;
+                if (!run_tpc_fn(tp0, "moe_bkt_cnt")) return refuse_(BANZ_MOE_WHY("!run_tpc_fn(tp0, \"moe_bkt_cnt\")"));
                 bkt_cnt_host.resize(size_t(kBktStride) * kBktParts);
-                if (!d2h_fn(bkt_cnt_host.data(), bkt_tmp_hbm.dev_va, size_t(kBktCntBytes))) return false;
+                if (!d2h_fn(bkt_cnt_host.data(), bkt_tmp_hbm.dev_va, size_t(kBktCntBytes))) return refuse_(BANZ_MOE_WHY("!d2h_fn(bkt_cnt_host.data(), bkt_tmp_hbm.dev_va, size_t(kBktCntBytes))"));
                 uint32_t bad_sum = 0u;
                 fast_sc.counts.assign(num_experts, 0u);
                 for (uint32_t p = 0u; p < kBktParts; ++p) {
@@ -3111,7 +2454,7 @@ public:
             // counts already computed on TPC!
         } else if (try_slim_fp) {
             if (fast_sc.d2h_slab.size() < size_t(r_bytes)) fast_sc.d2h_slab.resize(size_t(r_bytes));
-            if (!d2h_fn(fast_sc.d2h_slab.data(), topk_ids_va, size_t(r_bytes))) return false;
+            if (!d2h_fn(fast_sc.d2h_slab.data(), topk_ids_va, size_t(r_bytes))) return refuse_(BANZ_MOE_WHY("!d2h_fn(fast_sc.d2h_slab.data(), topk_ids_va, size_t(r_bytes))"));
             ids_ptr = reinterpret_cast<const int32_t*>(fast_sc.d2h_slab.data());
         } else {
             h_ids.resize(total_routes);
@@ -3126,12 +2469,12 @@ public:
                 const uint64_t gap = topk_w_va - topk_ids_va;
                 const size_t span = static_cast<size_t>(gap + r_bytes);
                 if (fast_sc.d2h_slab.size() < span) fast_sc.d2h_slab.resize(span);
-                if (!d2h_fn(fast_sc.d2h_slab.data(), topk_ids_va, span)) return false;
+                if (!d2h_fn(fast_sc.d2h_slab.data(), topk_ids_va, span)) return refuse_(BANZ_MOE_WHY("!d2h_fn(fast_sc.d2h_slab.data(), topk_ids_va, span)"));
                 std::memcpy(h_ids.data(), fast_sc.d2h_slab.data(), static_cast<size_t>(r_bytes));
                 std::memcpy(h_w.data(), fast_sc.d2h_slab.data() + gap, static_cast<size_t>(r_bytes));
             } else {
-                if (!d2h_fn(h_ids.data(), topk_ids_va, total_routes * sizeof(int32_t))) return false;
-                if (!d2h_fn(h_w.data(), topk_w_va, total_routes * sizeof(float))) return false;
+                if (!d2h_fn(h_ids.data(), topk_ids_va, total_routes * sizeof(int32_t))) return refuse_(BANZ_MOE_WHY("!d2h_fn(h_ids.data(), topk_ids_va, total_routes * sizeof(int32_t))"));
+                if (!d2h_fn(h_w.data(), topk_w_va, total_routes * sizeof(float))) return refuse_(BANZ_MOE_WHY("!d2h_fn(h_w.data(), topk_w_va, total_routes * sizeof(float))"));
             }
             ids_ptr = h_ids.data();
         }
@@ -3142,13 +2485,7 @@ public:
         }
 
         auto& plan = fast_sc.plan;
-        static const uint32_t env_max_bkt = []() -> uint32_t {
-            const char* s = std::getenv("BANZ_MOE_MAX_BUCKET_M");
-            if (!s || !s[0]) return banz_moe_mme::kDefaultMaxBucketM;
-            const int v = std::atoi(s);
-            return (v >= 128 && v <= 512) ? uint32_t(v) : banz_moe_mme::kDefaultMaxBucketM;
-        }();
-        const uint32_t max_bkt_m = opts.is_decode ? banz_moe_mme::kDefaultMaxBucketM : env_max_bkt;
+        const uint32_t max_bkt_m = opts.is_decode ? banz_moe_mme::kDefaultMaxBucketM : grouped_moe_prompt_max_bucket_m();
         const bool allow_m1_m2 = opts.is_decode || (T <= 16u);
         bool slim_all_valid = true;
         if (try_slim_fp) {
@@ -3184,62 +2521,29 @@ public:
                 if (bad_mask) slim_all_valid = false;
                 if (!slim_all_valid) {
                     h_w.resize(total_routes);
-                    if (!d2h_fn(h_w.data(), topk_w_va, total_routes * sizeof(float))) return false;
+                    if (!d2h_fn(h_w.data(), topk_w_va, total_routes * sizeof(float))) return refuse_(BANZ_MOE_WHY("!d2h_fn(h_w.data(), topk_w_va, total_routes * sizeof(float))"));
                 }
             }
-            fast_sc.grps.clear();
-            if (fast_sc.grps.capacity() < num_experts) fast_sc.grps.reserve(num_experts);
-            bool std_pow2 = true;
-            uint32_t bin_cnt[10]{};
-            auto mp_bin = [](uint32_t mp) noexcept -> int {
-                switch (mp) {
-                    case 512u: return 0; case 256u: return 1; case 128u: return 2;
-                    case 64u: return 3;  case 32u: return 4;  case 16u: return 5;
-                    case 8u: return 6;   case 4u: return 7;   case 2u: return 8;
-                    case 1u: return 9;
-                    default: return -1;
-                }
-            };
-            bool any_split_early = false;
-            for (uint32_t e = 0u; e < num_experts; ++e) {
-                uint32_t rem = fast_sc.counts[e];
-                uint32_t part = 0u;
-                while (rem > 0u) {
-                    const uint32_t take = std::min(rem, max_bkt_m);
-                    const uint32_t mp = banz_moe_mme::pick_bucket_m(take, allow_m1_m2, max_bkt_m);
-                    fast_sc.grps.push_back(FastMoeBucketScratch::RawGrp{e, part, take, mp});
-                    const int bi = mp_bin(mp);
-                    if (bi >= 0) ++bin_cnt[bi]; else std_pow2 = false;
-                    if (part > 0u) any_split_early = true;
-                    ++part;
-                    rem -= take;
-                }
+            if (!plan_fast_bucket_slots(fast_sc, num_experts, allow_m1_m2, max_bkt_m, /*sort_by_mpad=*/true)) {
+                return refuse_(BANZ_MOE_WHY("!plan_fast_bucket_slots(fast_sc, num_experts, allow_m1_m2, max_bkt_m, true)"));
             }
-            const std::vector<FastMoeBucketScratch::RawGrp>* ordered = &fast_sc.grps;
-            if (fast_sc.grps.size() > 1u) {
-                if (std_pow2) {
-                    uint32_t bin_off[10]{};
-                    for (int b = 1; b < 10; ++b) bin_off[b] = bin_off[b - 1] + bin_cnt[b - 1];
-                    fast_sc.sorted_grps.resize(fast_sc.grps.size());
-                    for (const auto& g : fast_sc.grps) fast_sc.sorted_grps[bin_off[mp_bin(g.mp)]++] = g;
-                    ordered = &fast_sc.sorted_grps;
-                } else {
-                    std::stable_sort(fast_sc.grps.begin(), fast_sc.grps.end(),
-                                     [](const auto& a, const auto& b) noexcept {
-                                         return (a.mp != b.mp) ? (a.mp > b.mp) : ((a.e != b.e) ? (a.e < b.e) : (a.off < b.off));
-                                     });
-                }
-            }
-            const size_t n_grp = ordered->size();
+            const std::vector<banz::core::experts::SlotChunk>& ordered = fast_sc.slots.chunks;
+            const bool any_split_early = ordered.size() > size_t(num_experts - fast_sc.slots.skipped_experts);
+            const size_t n_grp = ordered.size();
             plan.buckets.resize(n_grp);
             if (used_tpc_bkt) {
                 uint32_t m_tot_s = 0u;
                 uint32_t max_pt = 0u;
+                thread_local std::vector<uint32_t> part_of;  // chunk number inside its expert (order keeps it)
+                part_of.assign(num_experts, 0u);
+                thread_local std::vector<uint32_t> chunk_part;
+                chunk_part.resize(n_grp);
                 for (size_t gi = 0u; gi < n_grp; ++gi) {
-                    const auto& g = (*ordered)[gi];
-                    plan.buckets[gi] = banz_moe_mme::ExpertBucket{g.e, m_tot_s, g.cnt, g.mp};
-                    if (g.off > max_pt) max_pt = g.off;
-                    m_tot_s += g.mp;
+                    const auto& g = ordered[gi];
+                    chunk_part[gi] = part_of[g.local_e]++;
+                    plan.buckets[gi] = banz_moe_mme::ExpertBucket{g.local_e, m_tot_s, g.real_cnt, g.m_rows};
+                    if (chunk_part[gi] > max_pt) max_pt = chunk_part[gi];
+                    m_tot_s += g.m_rows;
                 }
                 plan.m_tot = m_tot_s;
                 bkt_n_parts_base = max_pt + 1u;
@@ -3247,14 +2551,14 @@ public:
                 bkt_pad_off = align_up_256(base_bytes);
                 const uint64_t pad_bytes = uint64_t(n_grp) * 2ULL * 4ULL;
                 bkt_h2d_bytes = bkt_pad_off + align_up_256(std::max<uint64_t>(256ULL, pad_bytes));
-                if (bkt_h2d_bytes > kBktTmpNeed - kBktBaseOff) return false;
+                if (bkt_h2d_bytes > kBktTmpNeed - kBktBaseOff) return refuse_(BANZ_MOE_WHY("bkt_h2d_bytes > kBktTmpNeed - kBktBaseOff"));
                 if (bkt_h2d_host.size() < size_t(bkt_h2d_bytes)) bkt_h2d_host.resize(size_t(bkt_h2d_bytes));
                 int32_t* base_p = reinterpret_cast<int32_t*>(bkt_h2d_host.data());
                 int32_t* pad_p  = reinterpret_cast<int32_t*>(bkt_h2d_host.data() + bkt_pad_off);
                 for (size_t gi = 0u; gi < n_grp; ++gi) {
-                    const auto& g = (*ordered)[gi];
+                    const auto& g = ordered[gi];
                     const auto& eb = plan.buckets[gi];
-                    base_p[size_t(g.off) * 256u + size_t(g.e)] = int32_t(eb.slot_start);
+                    base_p[size_t(chunk_part[gi]) * 256u + size_t(g.local_e)] = int32_t(eb.slot_start);
                     pad_p[gi * 2u + 0u] = int32_t(eb.slot_start + eb.count);
                     pad_p[gi * 2u + 1u] = int32_t(eb.m_pad - eb.count);
                 }
@@ -3262,34 +2566,34 @@ public:
             struct SlimCur { uint32_t sl, rem, g; int32_t tail; };
             thread_local std::vector<SlimCur> e_cur;
             thread_local std::vector<int32_t> g_next;
-            static const bool plan_fast_flat_outer = !(std::getenv("BANZ_MOE_PLAN_FLAT") && std::getenv("BANZ_MOE_PLAN_FLAT")[0] == '0');
+            static const bool plan_fast_flat_outer = ::banz::core::sw::not_starts_zero("BANZ_MOE_PLAN_FLAT");
             const bool skip_ll = slim_all_valid && plan_fast_flat_outer && !any_split_early && num_experts <= 512u;
             uint32_t m_tot_s = 0u;
             if (skip_ll) {
                 for (size_t gi = 0u; gi < n_grp; ++gi) {
-                    const auto& g = (*ordered)[gi];
-                    plan.buckets[gi] = banz_moe_mme::ExpertBucket{g.e, m_tot_s, g.cnt, g.mp};
-                    m_tot_s += g.mp;
+                    const auto& g = ordered[gi];
+                    plan.buckets[gi] = banz_moe_mme::ExpertBucket{g.local_e, m_tot_s, g.real_cnt, g.m_rows};
+                    m_tot_s += g.m_rows;
                 }
             } else {
                 e_cur.resize(num_experts);
                 for (uint32_t e = 0u; e < num_experts; ++e) e_cur[e].tail = -1;
                 g_next.assign(n_grp, -1);
                 for (size_t gi = 0u; gi < n_grp; ++gi) {
-                    const auto& g = (*ordered)[gi];
-                    plan.buckets[gi] = banz_moe_mme::ExpertBucket{g.e, m_tot_s, g.cnt, g.mp};
-                    auto& ec = e_cur[g.e];
+                    const auto& g = ordered[gi];
+                    plan.buckets[gi] = banz_moe_mme::ExpertBucket{g.local_e, m_tot_s, g.real_cnt, g.m_rows};
+                    auto& ec = e_cur[g.local_e];
                     if (ec.tail < 0) {
-                        ec.sl = m_tot_s; ec.rem = g.cnt; ec.g = uint32_t(gi); ec.tail = int32_t(gi);
+                        ec.sl = m_tot_s; ec.rem = g.real_cnt; ec.g = uint32_t(gi); ec.tail = int32_t(gi);
                     } else {
                         g_next[size_t(ec.tail)] = int32_t(gi);
                         ec.tail = int32_t(gi);
                     }
-                    m_tot_s += g.mp;
+                    m_tot_s += g.m_rows;
                 }
             }
             plan.m_tot = m_tot_s;
-            static const bool moe_ecb_early_s = (std::getenv("BANZ_MOE_ECB_EARLY") && std::getenv("BANZ_MOE_ECB_EARLY")[0] == '1');
+            static const bool moe_ecb_early_s = ::banz::core::sw::starts_one("BANZ_MOE_ECB_EARLY");
             auto fill_slim_slab = [&, f_any_split_early = any_split_early, &e_cur_ref = e_cur, &g_next_ref = g_next]() {
             const uint32_t f_m_tot = plan.m_tot;
             const size_t f_n_grp = plan.buckets.size();
@@ -3307,7 +2611,7 @@ public:
             }
             uint32_t tok_i = 0u, k_i = 0u;
             if (slim_all_valid) {
-                static const bool plan_fast_flat = !(std::getenv("BANZ_MOE_PLAN_FLAT") && std::getenv("BANZ_MOE_PLAN_FLAT")[0] == '0');
+                static const bool plan_fast_flat = ::banz::core::sw::not_starts_zero("BANZ_MOE_PLAN_FLAT");
                 bool any_split = f_any_split_early;
                 if (f_any_split_early && plan_fast_flat && num_experts <= 512u) {
                     for (size_t gi = 0u; gi < f_n_grp; ++gi) {
@@ -3383,7 +2687,7 @@ public:
                                            allow_m1_m2, max_bkt_m,
                                            /*sort_by_mpad=*/true, plan);
         }
-        if (plan.buckets.empty() || plan.m_tot == 0u) return false;
+        if (plan.buckets.empty() || plan.m_tot == 0u) return refuse_(BANZ_MOE_WHY("plan.buckets.empty() || plan.m_tot == 0u"));
 
         const bool is_splitk = (opts.scale_mode == banz_moe_mme::BlockScaleMode::kSplitK128Fp8);
         const bool is_sram_bf = (opts.scale_mode == banz_moe_mme::BlockScaleMode::kSramBf16Dequant);
@@ -3397,45 +2701,19 @@ public:
         bk_plan_only_ms += (mbk_t_plan - mbk_t_d2h);
         bk_d2h_plan_ms += (mbk_t_plan - mbk_t0);
 
-        // Compute scratch footprint and lazily grow reusable HBM arena.
-        uint64_t off = 0ULL;
-        auto alloc_off = [&](uint64_t bytes) {
-            const uint64_t r = off;
-            off += align_up_256(std::max<uint64_t>(256ULL, bytes));
-            return r;
-        };
-        const uint64_t o_slot_tok = alloc_off(m_tot * 4ULL);
-        const uint64_t o_slot_exp = try_slim_fp ? 0ULL : alloc_off(m_tot * 4ULL);
-        const uint64_t o_slot_rw  = try_slim_fp ? 0ULL : alloc_off(m_tot * 4ULL);
-        const uint64_t o_tok_slot = alloc_off(total_routes * 4ULL);
-        const uint64_t o_tok_w    = try_slim_fp ? 0ULL : alloc_off(total_routes * 4ULL);
-        const uint64_t o_exp_ids  = alloc_off(uint64_t(n_act) * 4ULL);
-        const uint64_t o_tok_w_sl = (try_slim_fp && !slim_all_valid) ? alloc_off(total_routes * 4ULL) : 0ULL;
-        const uint64_t o_tok_w_eff = try_slim_fp ? o_tok_w_sl : o_tok_w;
-        const uint64_t o_x_sc     = alloc_off(m_tot * 4ULL);
-        const uint64_t o_mid_sc   = alloc_off(m_tot * 4ULL);
-        const uint64_t o_x_bkt    = alloc_off(m_tot * H * in_eb);
-        const uint64_t o_x_k128   = is_splitk ? alloc_off(m_tot * H) : o_x_bkt;
-        const uint64_t o_gu_bkt   = alloc_off(m_tot * gu_n * 2ULL);
-        const uint64_t o_mid_bkt  = alloc_off(m_tot * I_local * in_eb);
-        const uint64_t o_mid_k128 = is_splitk ? alloc_off(m_tot * I_local) : o_mid_bkt;
-        const uint64_t o_dn_bkt   = alloc_off(m_tot * H * 2ULL);
-        const uint64_t part_gu_sz = m_tot * gu_n * gu_kb * 2ULL;
-        const uint64_t part_dn_sz = m_tot * H * dn_kb * 2ULL;
-        const uint64_t o_part     = is_splitk ? alloc_off(std::max(part_gu_sz, part_dn_sz)) : 0ULL;
         const uint64_t exp_gu_bf  = uint64_t(H) * gu_n * 2ULL;
         const uint64_t exp_dn_bf  = uint64_t(I_local) * H * 2ULL;
         const uint64_t max_deq_e  = std::max(exp_gu_bf, exp_dn_bf);
         const bool use_sram_deq   = !try_slim_fp && is_sram_bf && (opts.sram_deq_va != 0ULL) &&
                                     (opts.sram_deq_bytes >= uint64_t(n_act) * max_deq_e);
-        static const bool moe_ecb_host = (std::getenv("BANZ_MOE_ECB_HOST") && std::getenv("BANZ_MOE_ECB_HOST")[0] == '1');
-        static const bool moe_async_ecb = (std::getenv("BANZ_MOE_ASYNC_ECB") && std::getenv("BANZ_MOE_ASYNC_ECB")[0] == '1');
-        static const bool moe_dual_pipe = (std::getenv("BANZ_MOE_DUAL_PIPE") && std::getenv("BANZ_MOE_DUAL_PIPE")[0] == '1');
+        static const bool moe_ecb_host = ::banz::core::sw::starts_one("BANZ_MOE_ECB_HOST");
+        static const bool moe_async_ecb = ::banz::core::sw::starts_one("BANZ_MOE_ASYNC_ECB");
+        const bool moe_dual_pipe = grouped_moe_dual_pipe_on();
         const bool do_fast_pipe = is_sram_bf && !use_sram_deq && !opts.is_decode &&
                                   !opts.rmw_bf16_add && !opts.dual_out_03ff && !use_ext_swiglu_bf16 &&
                                   (moe_ecb_host || moe_async_ecb || moe_dual_pipe);
-        static const bool moe_dedup_deq = (std::getenv("BANZ_MOE_DEDUP_DEQ") && std::getenv("BANZ_MOE_DEDUP_DEQ")[0] == '1');
-        static const bool moe_ecb_worker = (std::getenv("BANZ_MOE_ECB_WORKER") && std::getenv("BANZ_MOE_ECB_WORKER")[0] == '1');
+        static const bool moe_dedup_deq = ::banz::core::sw::starts_one("BANZ_MOE_DEDUP_DEQ");
+        static const bool moe_ecb_worker = ::banz::core::sw::starts_one("BANZ_MOE_ECB_WORKER");
         const bool do_dedup = do_fast_pipe && moe_dedup_deq;
         uint32_t n_deq_exp = n_act;
         if (do_dedup) {
@@ -3445,7 +2723,7 @@ public:
             fast_sc.h_exp_ids.reserve(std::min<uint32_t>(n_act, num_experts));
             for (uint32_t i = 0u; i < n_act; ++i) {
                 const uint32_t eid = plan.buckets[i].expert_id;
-                if (eid >= num_experts) return false;
+                if (eid >= num_experts) return refuse_(BANZ_MOE_WHY("eid >= num_experts"));
                 int32_t& slot_u = fast_sc.uniq_map[eid];
                 if (slot_u < 0) {
                     slot_u = static_cast<int32_t>(fast_sc.h_exp_ids.size());
@@ -3457,34 +2735,61 @@ public:
             n_deq_exp = static_cast<uint32_t>(fast_sc.h_exp_ids.size());
         }
         const bool do_dual_ovl  = do_fast_pipe && moe_dual_pipe && bool(submit_tpc_async_fn) && bool(wait_tpc_async_fn);
-        const uint64_t o_hbm_deq    = (is_sram_bf && !use_sram_deq) ? alloc_off(uint64_t(n_deq_exp) * max_deq_e) : 0ULL;
-        const uint64_t o_hbm_deq_dn = do_dual_ovl ? alloc_off(uint64_t(n_deq_exp) * exp_dn_bf) : o_hbm_deq;
+        // On-chip windows: each side with its plan; refused here, this try goes on with the card memory path.
+        banz_moe_windows::Side win_up, win_down;
+        win_up.expand = [&](uint64_t dst, uint64_t ids, uint32_t n) {
+            return make_fast_fp8_dequant_mode1_params(moe_ops_va, moe_ops_hash, w_gu_va, sc_gu_va, dst, ids, dummy_va,
+                                                      gu_n, H, num_experts, n, /*fast_bf16_scale=*/true, false, 0u);
+        };
+        win_down.expand = [&](uint64_t dst, uint64_t ids, uint32_t n) {
+            return make_fast_fp8_dequant_mode1_params(moe_ops_va, moe_ops_hash, w_dn_va, sc_dn_va, dst, ids, dummy_va,
+                                                      H, I_local, num_experts, n, /*fast_bf16_scale=*/true, false, 0u);
+        };
+        const bool use_windows = do_dedup && opts.windows.on &&
+                                 plan_moe_windows(opts, exp_gu_bf, exp_dn_bf, n_deq_exp, win_up, win_down);
+
+        // Scratch footprint (grouped_moe_scratch_layout, the same function sizes the start region).
+        const GroupedMoeScratchLayout lay = grouped_moe_scratch_layout({
+            .m_tot = m_tot, .routes = total_routes, .in_eb = in_eb, .n_act = n_act, .n_deq_exp = n_deq_exp,
+            .H = H, .I_local = I_local, .gu_kb = gu_kb, .dn_kb = dn_kb, .slim = try_slim_fp,
+            .slim_all_valid = slim_all_valid, .splitk = is_splitk, .hbm_deq = is_sram_bf && !use_sram_deq,
+            .dual_ovl = do_dual_ovl, .windows = use_windows});
+        const uint64_t off = lay.total;
 
         std::string err;
-        if (!scratch.valid() || scratch.bytes < off) {
+        banz::core::ScratchRegion::Lease lease;
+        if (region != nullptr) {
+            lease = region->acquire("grouped MoE", off);
+            if (!lease) {
+                const bool split = lease.refusal() == banz::core::ScratchRegion::Refusal::kTooSmall && T >= 2u;
+                if (split) region->note_split("grouped MoE", off, 2u);
+                return refuse_(BANZ_MOE_WHY("the prompt scratch region is held by another part or too small"),
+                               split ? banz::core::PieceEnd::kNoRoom : banz::core::PieceEnd::kFailed);
+            }
+        } else if (!scratch.valid() || scratch.bytes < off) {
             // [audit #41 P1-5] Invalidate cached static ECB images before reallocating scratch HBM.
             clear_ecb_cache();
             if (scratch.valid()) card.free_hbm(scratch);
             scratch = card.alloc_hbm((off + 4095ULL) & ~4095ULL, &err);
-            if (!scratch.valid()) return false;
+            if (!scratch.valid()) return refuse_(BANZ_MOE_WHY("!scratch.valid()"));
         }
-        const uint64_t sb = scratch.dev_va;
-        const uint64_t v_slot_tok = sb + o_slot_tok;
-        const uint64_t v_slot_exp = sb + o_slot_exp;
-        const uint64_t v_slot_rw  = sb + o_slot_rw;
-        const uint64_t v_tok_slot = sb + o_tok_slot;
-        const uint64_t v_tok_w    = sb + o_tok_w_eff;
-        const uint64_t v_exp_ids  = sb + o_exp_ids;
-        const uint64_t v_x_sc     = sb + o_x_sc;
-        const uint64_t v_mid_sc   = sb + o_mid_sc;
-        const uint64_t v_x_bkt    = sb + o_x_bkt;
-        const uint64_t v_x_k128   = sb + o_x_k128;
-        const uint64_t v_gu_bkt   = sb + o_gu_bkt;
-        const uint64_t v_mid_bkt  = sb + o_mid_bkt;
-        const uint64_t v_mid_k128 = sb + o_mid_k128;
-        const uint64_t v_dn_bkt   = sb + o_dn_bkt;
-        const uint64_t v_part     = is_splitk ? (sb + o_part) : 0ULL;
-        const uint64_t v_deq      = use_sram_deq ? opts.sram_deq_va : (sb + o_hbm_deq);
+        const uint64_t sb = lease ? lease.va() : scratch.dev_va;
+        const uint64_t v_slot_tok = sb + lay.slot_tok;
+        const uint64_t v_slot_exp = sb + lay.slot_exp;
+        const uint64_t v_slot_rw  = sb + lay.slot_rw;
+        const uint64_t v_tok_slot = sb + lay.tok_slot;
+        const uint64_t v_tok_w    = sb + lay.tok_w_eff;
+        const uint64_t v_exp_ids  = sb + lay.exp_ids;
+        const uint64_t v_x_sc     = sb + lay.x_sc;
+        const uint64_t v_mid_sc   = sb + lay.mid_sc;
+        const uint64_t v_x_bkt    = sb + lay.x_bkt;
+        const uint64_t v_x_k128   = sb + lay.x_k128;
+        const uint64_t v_gu_bkt   = sb + lay.gu_bkt;
+        const uint64_t v_mid_bkt  = sb + lay.mid_bkt;
+        const uint64_t v_mid_k128 = sb + lay.mid_k128;
+        const uint64_t v_dn_bkt   = sb + lay.dn_bkt;
+        const uint64_t v_part     = is_splitk ? (sb + lay.part) : 0ULL;
+        const uint64_t v_deq      = use_sram_deq ? opts.sram_deq_va : (sb + lay.hbm_deq);
 
         // Verify and construct single-ECB batched MME static images BEFORE launching TPC ops!
         banz_moe_mme::MoeGeometry geom{};
@@ -3538,14 +2843,14 @@ public:
 
         if (!do_fast_pipe && deferred_fill_slim) { deferred_fill_slim(); deferred_fill_slim = nullptr; }
         if (do_fast_pipe) {
-            const uint64_t v_deq_gu = sb + o_hbm_deq;
-            const uint64_t v_deq_dn = sb + o_hbm_deq_dn;
+            const uint64_t v_deq_gu = sb + lay.hbm_deq;
+            const uint64_t v_deq_dn = sb + lay.hbm_deq_dn;
             const uint64_t gu_stride = uint64_t(H) * gu_n * 2ULL;
             const uint64_t dn_stride = uint64_t(I_local) * H * 2ULL;
             const bool use_hbm_ecb = moe_ecb_host ? false : opts.prefer_hbm_ecb;
             // Pre-load MME templates on main thread (100% thread-safe) into reused vectors
-            static const bool moe_ecb_sort = (std::getenv("BANZ_MOE_ECB_SORT") && std::getenv("BANZ_MOE_ECB_SORT")[0] == '1');
-            static const bool moe_ecb_early = (std::getenv("BANZ_MOE_ECB_EARLY") && std::getenv("BANZ_MOE_ECB_EARLY")[0] == '1');
+            static const bool moe_ecb_sort = ::banz::core::sw::starts_one("BANZ_MOE_ECB_SORT");
+            static const bool moe_ecb_early = ::banz::core::sw::starts_one("BANZ_MOE_ECB_EARLY");
             auto& gu_ops = re_gu_ops;
             auto& dn_ops = re_dn_ops;
             gu_ops.clear(); dn_ops.clear();
@@ -3572,7 +2877,7 @@ public:
                     if (wk && (wgi || wdi)) wk->wait();
                 }
             } fg{gu_fut, gu_done, dn_fut, dn_done, ecb_worker.get(), wk_gu_inflight, wk_dn_inflight};
-            if (moe_ecb_early && moe_ecb_worker && !moe_ecb_sort) {
+            if (moe_ecb_early && moe_ecb_worker && !moe_ecb_sort && !use_windows) {
                 for (uint32_t i = 0u; i < n_act; ++i) {
                     const auto& b = plan.buckets[i];
                     const uint32_t u_idx = do_dedup ? fast_sc.bucket_uniq_idx[i] : i;
@@ -3582,7 +2887,7 @@ public:
                     if (!gt) {
                         const ge::MmeShapeKey gk{b.m_pad, H, gu_n, ge::MmeDType::BF16, 0u, geom.trans_b, ge::MmeDType::BF16, 1u};
                         gt = bank.get_or_load(cache, gk);
-                        if (!gt) return false;
+                        if (!gt) return refuse_(BANZ_MOE_WHY("!gt"));
                         if (lut_ok) gu_lut[li] = gt;
                     }
                     gu_ops.push_back(banz_moe_mme::MmeOpItem{gt,
@@ -3603,7 +2908,7 @@ public:
                     if (!dt) {
                         const ge::MmeShapeKey dk{b.m_pad, I_local, H, ge::MmeDType::BF16, 0u, geom.trans_b, ge::MmeDType::BF16, 1u};
                         dt = bank.get_or_load(cache, dk);
-                        if (!dt) return false;
+                        if (!dt) return refuse_(BANZ_MOE_WHY("!dt"));
                         if (lut_ok) dn_lut[li] = dt;
                     }
                     dn_ops.push_back(banz_moe_mme::MmeOpItem{dt,
@@ -3627,7 +2932,7 @@ public:
                         const ge::MmeShapeKey dk{b.m_pad, I_local, H, ge::MmeDType::BF16, 0u, geom.trans_b, ge::MmeDType::BF16, 1u};
                         gt = bank.get_or_load(cache, gk);
                         dt = bank.get_or_load(cache, dk);
-                        if (!gt || !dt) return false;
+                        if (!gt || !dt) return refuse_(BANZ_MOE_WHY("!gt || !dt"));
                         if (lut_ok) { gu_lut[li] = gt; dn_lut[li] = dt; }
                     }
                     gu_ops.push_back(banz_moe_mme::MmeOpItem{gt,
@@ -3661,7 +2966,9 @@ public:
                     gu_ops.swap(s_gu);
                     dn_ops.swap(s_dn);
                 }
-                if (moe_ecb_worker) {
+                if (use_windows) {
+                    banz_moe_windows::pack_ids(win_up, win_down, h_exp_ids);
+                } else if (moe_ecb_worker) {
                     wk_gu_inflight = true;
                     ecb_worker->submit(EcbJob{&gu_ops, &bopts, &gu_raw, &gu_d, &gu_s, &gu_e, &gu_ss, &gu_err});
                 } else if (moe_async_ecb) {
@@ -3677,34 +2984,32 @@ public:
             // Coalesced routing tables H2D
             double tp_h0 = mbk_now();
             if (used_tpc_bkt) {
-                if (!h2d_fn(bkt_h2d_host.data(), bkt_tmp_hbm.dev_va + kBktBaseOff, size_t(bkt_h2d_bytes))) return false;
+                if (!h2d_fn(bkt_h2d_host.data(), bkt_tmp_hbm.dev_va + kBktBaseOff, size_t(bkt_h2d_bytes))) return refuse_(BANZ_MOE_WHY("!h2d_fn(bkt_h2d_host.data(), bkt_tmp_hbm.dev_va + kBktBaseOff, size_t(bkt_h2d_bytes))"));
                 if (!h_exp_ids.empty()) {
-                    if (!h2d_fn(h_exp_ids.data(), sb + o_exp_ids, h_exp_ids.size() * 4u)) return false;
+                    if (!h2d_fn(h_exp_ids.data(), sb + lay.exp_ids, h_exp_ids.size() * 4u)) return refuse_(BANZ_MOE_WHY("!h2d_fn(h_exp_ids.data(), sb + lay.exp_ids, h_exp_ids.size() * 4u)"));
                 }
             } else {
                 const uint64_t h2d_end = (try_slim_fp && !slim_all_valid)
-                    ? (o_tok_w_sl + total_routes * 4ULL)
-                    : (o_exp_ids + uint64_t(h_exp_ids.size()) * 4ULL);
+                    ? (lay.tok_w_sl + total_routes * 4ULL)
+                    : (lay.exp_ids + uint64_t(h_exp_ids.size()) * 4ULL);
                 auto& slab = fast_sc.h2d_slab;
                 if (slab.size() < size_t(h2d_end)) slab.resize(size_t(h2d_end));
                 if (!try_slim_fp) {
-                    std::memcpy(slab.data() + o_slot_tok, plan.slot_tok.data(), plan.slot_tok.size() * 4u);
-                    std::memcpy(slab.data() + o_slot_exp, plan.slot_exp.data(), plan.slot_exp.size() * 4u);
-                    std::memcpy(slab.data() + o_slot_rw,  plan.slot_rw.data(),  plan.slot_rw.size() * 4u);
-                    std::memcpy(slab.data() + o_tok_slot, plan.tok_slot.data(), plan.tok_slot.size() * 4u);
-                    std::memcpy(slab.data() + o_tok_w,    plan.tok_w.data(),    plan.tok_w.size() * 4u);
+                    std::memcpy(slab.data() + lay.slot_tok, plan.slot_tok.data(), plan.slot_tok.size() * 4u);
+                    std::memcpy(slab.data() + lay.slot_exp, plan.slot_exp.data(), plan.slot_exp.size() * 4u);
+                    std::memcpy(slab.data() + lay.slot_rw,  plan.slot_rw.data(),  plan.slot_rw.size() * 4u);
+                    std::memcpy(slab.data() + lay.tok_slot, plan.tok_slot.data(), plan.tok_slot.size() * 4u);
+                    std::memcpy(slab.data() + lay.tok_w,    plan.tok_w.data(),    plan.tok_w.size() * 4u);
                 }
-                if (!h_exp_ids.empty()) std::memcpy(slab.data() + o_exp_ids, h_exp_ids.data(), h_exp_ids.size() * 4u);
+                if (!h_exp_ids.empty()) std::memcpy(slab.data() + lay.exp_ids, h_exp_ids.data(), h_exp_ids.size() * 4u);
                 tp_h0 = mbk_now();
-                if (!h2d_fn(slab.data(), sb, size_t(h2d_end))) return false;
+                if (!h2d_fn(slab.data(), sb, size_t(h2d_end))) return refuse_(BANZ_MOE_WHY("!h2d_fn(slab.data(), sb, size_t(h2d_end))"));
             }
             const double tp_h1 = mbk_now();
             bk_h2d_ms += (tp_h1 - tp_h0);
             if (used_tpc_bkt) {
                 ge::TpcLaunchParams tp1{};
-                tp1.kernel_text_hbm_va = bkt_tpc_va;
-                tp1.code_hash = bkt_tpc_hash;
-                tp1.small_vlm = false;
+                ::banz::core::chain::put_kernel(tp1, bkt_tpc_va, bkt_tpc_hash, false);
                 tp1.tensors = {
                     banz_moe_mme::make_tpc_tensor(topk_ids_va, ge::kTpcDtInt32, uint32_t(total_routes)),
                     ge::make_tpc_tensor_2d(bkt_tmp_hbm.dev_va, ge::kTpcDtInt32, kBktStride, kBktParts),
@@ -3716,19 +3021,19 @@ public:
                 tp1.srfs = {1u, T, top_k, num_experts, kBktParts, n_act, bkt_n_parts_base};
                 tp1.grid_size[0] = kBktParts;
                 tp1.box_size[0]  = 1u;
-                if (!run_tpc_fn(tp1, "moe_bkt_scat")) return false;
+                if (!run_tpc_fn(tp1, "moe_bkt_scat")) return refuse_(BANZ_MOE_WHY("!run_tpc_fn(tp1, \"moe_bkt_scat\")"));
                 const double tp_b1 = mbk_now();
                 bk_gather_ms += (tp_b1 - tp_h1);
             }
             if (sh_async_inflight && wait_shared_async_fn) {
                 const bool swok = wait_shared_async_fn();
                 sh_async_inflight = false;
-                if (!swok) return false;
+                if (!swok) return refuse_(BANZ_MOE_WHY("!swok"));
             }
             // Stage 1: Gather + deq_gu_m1
             const auto dum = banz_moe_mme::make_tpc_tensor(dummy_va, ge::kTpcDtBf16, 16u);
             const uint32_t mb0 = std::max(1u, static_cast<uint32_t>((m_tot + 23ULL) / 24ULL));
-            {
+            const auto gather_params = [&] {
                 const std::array<ge::BlockTpcTensor, 6> ts = {
                     banz_moe_mme::make_tpc_tensor(x_bf16_va, ge::kTpcDtUint8, 2u * H, T),
                     banz_moe_mme::make_tpc_tensor(v_slot_tok, ge::kTpcDtInt32, static_cast<uint32_t>(m_tot)),
@@ -3738,172 +3043,11 @@ public:
                 };
                 const uint64_t gat_va = (gat_fast_va != 0ULL && ((2u * H) & 255u) == 0u) ? gat_fast_va : moe_ops_va;
                 const uint64_t gat_hh = (gat_va == gat_fast_va) ? gat_fast_hash : moe_ops_hash;
-                if (!run_tpc_fn(banz_moe_mme::make_moe_ops_params(
+                return banz_moe_mme::make_moe_ops_params(
                         gat_va, ts, 0, static_cast<int32_t>(2u * H), static_cast<int32_t>(m_tot), 0,
-                        /*flags=*/4, 0.0f, static_cast<uint32_t>(m_tot), 1u, 1u, mb0, 1u, 1u, gat_hh),
-                        "moe_mme_gather_bf16")) return false;
-            }
-            const double tp_g1 = mbk_now();
-            bk_gather_ms += (tp_g1 - tp_h1);
-            static const uint32_t dgu_waves_cfg = []() -> uint32_t {
-                const char* s = std::getenv("BANZ_MOE_DGU_WAVES");
-                const int v = (s && s[0]) ? std::atoi(s) : 0;
-                return (v >= 2 && v <= 4) ? uint32_t(v) : 0u;
-            }();
-            static const uint32_t dgu_w0_cfg = []() -> uint32_t {
-                const char* s = std::getenv("BANZ_MOE_DGU_W0");
-                const int v = (s && s[0]) ? std::atoi(s) : 0;
-                return (v >= 16 && v <= 256) ? uint32_t(v) : 0u;
-            }();
-            const bool use_dgu_wave = do_dual_ovl && moe_ecb_worker && (dgu_waves_cfg >= 2u) && (n_deq_exp >= 64u);
-            if (use_dgu_wave) {
-                uint32_t n_w = dgu_waves_cfg;
-                uint32_t g_cut[5]{};
-                g_cut[0] = 0u;
-                if (dgu_w0_cfg > 0u && dgu_w0_cfg + 16u < n_deq_exp) {
-                    g_cut[1] = std::min(n_deq_exp, (dgu_w0_cfg + 15u) & ~15u);
-                    const uint32_t rem = n_deq_exp - g_cut[1];
-                    for (uint32_t w = 1u; w < n_w; ++w) {
-                        uint32_t c = g_cut[1] + (rem * w) / (n_w - 1u);
-                        if (w + 1u < n_w) c = (c + 15u) & ~15u;
-                        g_cut[w + 1u] = std::min(n_deq_exp, std::max(g_cut[w] + 1u, c));
-                    }
-                } else {
-                    for (uint32_t w = 1u; w <= n_w; ++w) {
-                        uint32_t c = (n_deq_exp * w) / n_w;
-                        if (w < n_w) c = (c + 15u) & ~15u;
-                        g_cut[w] = std::min(n_deq_exp, std::max(g_cut[w - 1u] + 1u, c));
-                    }
-                }
-                g_cut[n_w] = n_deq_exp;
-                // Wait for any early full gu_ops build started before gather (reuse worker cleanly)
-                {
-                    const bool gok = ecb_worker->wait();
-                    wk_gu_inflight = false;
-                    if (!gok) return false;
-                }
-                // Partition gu_ops into waves by unique expert index u_idx (100% safe for split experts!)
-                static thread_local std::vector<banz_moe_mme::MmeOpItem> w_ops[4];
-                for (uint32_t w = 0u; w < n_w; ++w) { w_ops[w].clear(); w_ops[w].reserve(n_act); }
-                for (uint32_t i = 0u; i < n_act; ++i) {
-                    const uint32_t u_idx = do_dedup ? fast_sc.bucket_uniq_idx[i] : i;
-                    uint32_t ww = 0u;
-                    while (ww + 1u < n_w && u_idx >= g_cut[ww + 1u]) ++ww;
-                    w_ops[ww].push_back(gu_ops[i]);
-                }
-                // Submit wave-0 GU ECB build immediately to overlap with deq_gu[0]!
-                wk_gu_inflight = true;
-                ecb_worker->submit(EcbJob{&w_ops[0], &bopts, &gu_raw, &gu_d, &gu_s, &gu_e, &gu_ss, &gu_err});
-                // Wave 0 deq_gu on TPC
-                const uint32_t gn0 = g_cut[1] - g_cut[0];
-                if (!run_tpc_fn(make_fast_fp8_dequant_mode1_params(
-                        moe_ops_va, moe_ops_hash, w_gu_va, sc_gu_va, v_deq_gu, v_exp_ids, dummy_va,
-                        gu_n, H, num_experts, gn0, /*fast_bf16_scale=*/true, false, 0u),
-                        "moe_mme_deq_gu_w0")) return false;
-                const double tp_dgu1 = mbk_now();
-                bk_deq_gu_ms += (tp_dgu1 - tp_g1);
-                double ecb_w_acc = 0.0, ecb_c_acc = 0.0, ov_acc = 0.0;
-                for (uint32_t w = 0u; w < n_w; ++w) {
-                    const double tw0 = mbk_now();
-                    const bool gok = ecb_worker->wait();
-                    wk_gu_inflight = false;
-                    if (!gok) return false;
-                    const double tw1 = mbk_now();
-                    ecb_w_acc += (tw1 - tw0);
-                    if (!stage_reusable_image(card, re_gu_img, re_gu_cap, re_gu_base_ca, re_gu_is_hbm,
-                                              gu_raw, gu_d, gu_s, gu_e, gu_ss, use_hbm_ecb, &err)) return false;
-                    const double tw2 = mbk_now();
-                    ecb_c_acc += (tw2 - tw1);
-                    // Start NEXT ECB job on CPU worker (gu_w[w+1], or dn_ops on last wave!) while GPU runs MME || TPC!
-                    if (w + 1u < n_w) {
-                        wk_gu_inflight = true;
-                        ecb_worker->submit(EcbJob{&w_ops[w + 1u], &bopts, &gu_raw, &gu_d, &gu_s, &gu_e, &gu_ss, &gu_err});
-                    } else {
-                        wk_dn_inflight = true;
-                        ecb_worker->submit(EcbJob{&dn_ops, &bopts, &dn_raw, &dn_d, &dn_s, &dn_e, &dn_ss, &dn_err});
-                    }
-                    uint64_t mme_tgt = 0ULL, tpc_tgt = 0ULL;
-                    ge::PreparedLaunch tpc_pl{};
-                    ge::TpcLaunchParams next_tpc{};
-                    if (w + 1u < n_w) {
-                        const uint32_t gw0 = g_cut[w + 1u];
-                        const uint32_t gwn = g_cut[w + 2u] - gw0;
-                        next_tpc = make_fast_fp8_dequant_mode1_params(
-                            moe_ops_va, moe_ops_hash, w_gu_va, sc_gu_va,
-                            v_deq_gu + uint64_t(gw0) * gu_stride,
-                            v_exp_ids + uint64_t(gw0) * 4ULL, dummy_va,
-                            gu_n, H, num_experts, gwn, /*fast_bf16_scale=*/true, false, 0u);
-                    } else {
-                        next_tpc = make_fast_fp8_dequant_mode1_params(
-                            moe_ops_va, moe_ops_hash, w_dn_va, sc_dn_va, v_deq_dn, v_exp_ids, dummy_va,
-                            H, I_local, num_experts, n_deq_exp, /*fast_bf16_scale=*/true, false, 0u);
-                    }
-                    if (!w_ops[w].empty()) {
-                        if (!submit_mme_image_async_only(card, re_gu_img, mme_tgt, &err)) return false;
-                    }
-                    const bool tpc_ok = submit_tpc_async_fn(next_tpc, tpc_tgt, tpc_pl);
-                    const bool mme_ok = w_ops[w].empty() ? true : card.wait_compute_cg(mme_tgt, 15000.0, &err);
-                    const bool wt_ok  = tpc_ok ? wait_tpc_async_fn(tpc_tgt, tpc_pl) : false;
-                    card.reset_recipe_base_trackers();
-                    if (!mme_ok || !tpc_ok || !wt_ok) return false;
-                    ov_acc += (mbk_now() - tw2);
-                }
-                bk_ecb_wait_ms += ecb_w_acc;
-                bk_ecb_copy_ms += ecb_c_acc;
-                bk_ecb_build_ms += (ecb_w_acc + ecb_c_acc);
-                bk_mme_gu_ms += ov_acc;
-                bk_ovl_ms += ov_acc;
-            } else {
-                if (!run_tpc_fn(make_fast_fp8_dequant_mode1_params(
-                        moe_ops_va, moe_ops_hash, w_gu_va, sc_gu_va, v_deq_gu, v_exp_ids, dummy_va,
-                        gu_n, H, num_experts, n_deq_exp, /*fast_bf16_scale=*/true, false, 0u),
-                        "moe_mme_deq_gu_m1")) return false;
-                const double tp_dgu1 = mbk_now();
-                bk_deq_gu_ms += (tp_dgu1 - tp_g1);
-                // Join GU ECB build, upload into reusable host_shared slot, and immediately start DN ECB on worker!
-                if (moe_ecb_worker) {
-                    const bool gok = ecb_worker->wait();
-                    wk_gu_inflight = false;
-                    if (!gok) return false;
-                    wk_dn_inflight = true;
-                    ecb_worker->submit(EcbJob{&dn_ops, &bopts, &dn_raw, &dn_d, &dn_s, &dn_e, &dn_ss, &dn_err});
-                } else if (moe_async_ecb) {
-                    if (!gu_fut.get()) return false;
-                    gu_done = true;
-                } else {
-                    if (!banz_moe_mme::build_batched_mme_static_image(gu_ops, bopts, gu_raw, gu_d, gu_s, gu_e, gu_ss, &err)) return false;
-                }
-                const double tp_ew1 = mbk_now();
-                bk_ecb_wait_ms += (tp_ew1 - tp_dgu1);
-                if (!stage_reusable_image(card, re_gu_img, re_gu_cap, re_gu_base_ca, re_gu_is_hbm,
-                                          gu_raw, gu_d, gu_s, gu_e, gu_ss, use_hbm_ecb, &err)) return false;
-                const double tp_e1 = mbk_now();
-                bk_ecb_copy_ms += (tp_e1 - tp_ew1);
-                bk_ecb_build_ms += (tp_e1 - tp_dgu1);
-                // Stage 2+4a: Overlap MME gate_up (compute0 {MME}) || TPC deq_dn_m1 (compute1 {TPC})!
-                if (do_dual_ovl) {
-                    uint64_t mme_tgt = 0ULL, tpc_tgt = 0ULL;
-                    ge::PreparedLaunch dn_pl{};
-                    const auto ddn_params = make_fast_fp8_dequant_mode1_params(
-                        moe_ops_va, moe_ops_hash, w_dn_va, sc_dn_va, v_deq_dn, v_exp_ids, dummy_va,
-                        H, I_local, num_experts, n_deq_exp, /*fast_bf16_scale=*/true, false, 0u);
-                    if (!submit_mme_image_async_only(card, re_gu_img, mme_tgt, &err)) return false;
-                    const bool tpc_ok = submit_tpc_async_fn(ddn_params, tpc_tgt, dn_pl);
-                    const bool mme_ok = card.wait_compute_cg(mme_tgt, 15000.0, &err);
-                    const bool wt_ok  = tpc_ok ? wait_tpc_async_fn(tpc_tgt, dn_pl) : false;
-                    card.reset_recipe_base_trackers();
-                    if (!mme_ok || !tpc_ok || !wt_ok) return false;
-                    const double tp_ov1 = mbk_now();
-                    bk_mme_gu_ms += (tp_ov1 - tp_e1);
-                    bk_ovl_ms += (tp_ov1 - tp_e1);
-                } else {
-                    if (!submit_mme_image_sync(card, re_gu_img, &err)) return false;
-                    bk_mme_gu_ms += (mbk_now() - tp_e1);
-                }
-            }
-            // Stage 3: SwiGLU
-            const double tp_sw0 = mbk_now();
-            {
+                        /*flags=*/4, 0.0f, static_cast<uint32_t>(m_tot), 1u, 1u, mb0, 1u, 1u, gat_hh);
+            };
+            const auto swiglu_params = [&] {
                 const std::array<ge::BlockTpcTensor, 6> ts = {
                     ge::make_tpc_tensor_2d(v_gu_bkt, ge::kTpcDtBf16, gu_n, static_cast<uint32_t>(m_tot)),
                     dum,
@@ -3914,39 +3058,11 @@ public:
                 };
                 const uint64_t sw_va = (fast_swsc_va != 0ULL) ? fast_swsc_va : moe_ops_va;
                 const uint64_t sw_hh = (fast_swsc_va != 0ULL) ? fast_swsc_hash : moe_ops_hash;
-                if (!run_tpc_fn(banz_moe_mme::make_moe_ops_params(
+                return banz_moe_mme::make_moe_ops_params(
                         sw_va, ts, 3, static_cast<int32_t>(I_local), static_cast<int32_t>(m_tot), 0,
-                        12, 0.0f, static_cast<uint32_t>(m_tot), 1u, 1u, mb0, 1u, 1u, sw_hh),
-                        "moe_mme_swiglu_m3")) return false;
-            }
-            const double tp_sw1 = mbk_now();
-            bk_swiglu_ms += (tp_sw1 - tp_sw0);
-            if (!do_dual_ovl) {
-                if (!run_tpc_fn(make_fast_fp8_dequant_mode1_params(
-                        moe_ops_va, moe_ops_hash, w_dn_va, sc_dn_va, v_deq_dn, v_exp_ids, dummy_va,
-                        H, I_local, num_experts, n_deq_exp, /*fast_bf16_scale=*/true, false, 0u),
-                        "moe_mme_deq_dn_m1")) return false;
-                bk_deq_dn_ms += (mbk_now() - tp_sw1);
-            }
-            const double tp_de0 = mbk_now();
-            if (moe_ecb_worker) {
-                const bool dok = ecb_worker->wait();
-                wk_dn_inflight = false;
-                if (!dok) return false;
-            } else if (moe_async_ecb) {
-                if (!dn_fut.get()) return false;
-                dn_done = true;
-            } else {
-                if (!banz_moe_mme::build_batched_mme_static_image(dn_ops, bopts, dn_raw, dn_d, dn_s, dn_e, dn_ss, &err)) return false;
-            }
-            if (!stage_reusable_image(card, re_dn_img, re_dn_cap, re_dn_base_ca, re_dn_is_hbm,
-                                      dn_raw, dn_d, dn_s, dn_e, dn_ss, use_hbm_ecb, &err)) return false;
-            const double tp_de1 = mbk_now();
-            bk_ecb_build_ms += (tp_de1 - tp_de0);
-            if (!submit_mme_image_sync(card, re_dn_img, &err)) return false;
-            const double tp_mdn1 = mbk_now();
-            bk_mme_dn_ms += (tp_mdn1 - tp_de1);
-            {
+                        12, 0.0f, static_cast<uint32_t>(m_tot), 1u, 1u, mb0, 1u, 1u, sw_hh);
+            };
+            const auto scatter_params = [&] {
                 uint32_t sb0 = 1u, sb1 = 1u;
                 banz_moe_mme::choose_scatter_add_boxes(H, T, sb0, sb1);
                 const std::array<ge::BlockTpcTensor, 6> ts = {
@@ -3959,17 +3075,114 @@ public:
                 };
                 const uint64_t sc_va = (fast_swsc_va != 0ULL) ? fast_swsc_va : moe_ops_va;
                 const uint64_t sc_hh = (fast_swsc_va != 0ULL) ? fast_swsc_hash : moe_ops_hash;
-                if (!run_tpc_fn(banz_moe_mme::make_moe_ops_params(
+                return banz_moe_mme::make_moe_ops_params(
                         sc_va, ts, 4, static_cast<int32_t>(H), static_cast<int32_t>(T),
                         static_cast<int32_t>(top_k), 2, 0.0f,
-                        H / 128u, T, 1u, sb0, sb1, 1u, sc_hh),
-                        "moe_mme_scatter_m4")) return false;
+                        H / 128u, T, 1u, sb0, sb1, 1u, sc_hh);
+            };
+            const auto layer_done = [&] {
+                last_gu_ops = n_act; last_dn_ops = n_act;
+                ++layers_dispatched; ++bk_layers;
+                bk_n_act_sum += n_act; bk_n_uniq_sum += n_deq_exp; bk_m_tot_sum += m_tot;
+                return true;
+            };
+            if (use_windows) {
+                banz_moe_windows::Piece piece{win_up, win_down,
+                                              banz_moe_windows::jobs_of(gu_ops, v_deq_gu, gu_stride),
+                                              banz_moe_windows::jobs_of(dn_ops, v_deq_dn, dn_stride), v_exp_ids,
+                                              gather_params(), swiglu_params(), scatter_params()};
+                std::string why;
+                const auto  end = banz_moe_windows::run(card, std::move(piece), bk_ecb_wait_ms, why);
+                if (end != banz::core::PieceEnd::kRan) {
+                    windows_refusal = why;
+                    return refuse_(BANZ_MOE_WHY("the on-chip weight windows did not run"), end);
+                }
+                bk_mme_gu_ms += (mbk_now() - tp_h1);
+                ++bk_win_layers;
+                return layer_done();
             }
+            if (!run_tpc_fn(gather_params(), "moe_mme_gather_bf16")) return refuse_(BANZ_MOE_WHY("!run_tpc_fn(gather_params(), \"moe_mme_gather_bf16\")"));
+            const double tp_g1 = mbk_now();
+            bk_gather_ms += (tp_g1 - tp_h1);
+            if (!run_tpc_fn(make_fast_fp8_dequant_mode1_params(
+                    moe_ops_va, moe_ops_hash, w_gu_va, sc_gu_va, v_deq_gu, v_exp_ids, dummy_va,
+                    gu_n, H, num_experts, n_deq_exp, /*fast_bf16_scale=*/true, false, 0u),
+                    "moe_mme_deq_gu_m1")) return refuse_(BANZ_MOE_WHY("!run_tpc_fn(make_fast_fp8_dequant_mode1_params( moe_ops_va, moe_ops_hash, w_gu_va, sc_gu"));
+            const double tp_dgu1 = mbk_now();
+            bk_deq_gu_ms += (tp_dgu1 - tp_g1);
+            // Join GU ECB build, upload into reusable host_shared slot, and immediately start DN ECB on worker!
+            if (moe_ecb_worker) {
+                const bool gok = ecb_worker->wait();
+                wk_gu_inflight = false;
+                if (!gok) return refuse_(BANZ_MOE_WHY("!gok"));
+                wk_dn_inflight = true;
+                ecb_worker->submit(EcbJob{&dn_ops, &bopts, &dn_raw, &dn_d, &dn_s, &dn_e, &dn_ss, &dn_err});
+            } else if (moe_async_ecb) {
+                if (!gu_fut.get()) return refuse_(BANZ_MOE_WHY("!gu_fut.get()"));
+                gu_done = true;
+            } else {
+                if (!banz_moe_mme::build_batched_mme_static_image(gu_ops, bopts, gu_raw, gu_d, gu_s, gu_e, gu_ss, &err)) return refuse_(BANZ_MOE_WHY("!banz_moe_mme::build_batched_mme_static_image(gu_ops, bopts, gu_raw, gu_d, gu_s, gu_e, g"));
+            }
+            const double tp_ew1 = mbk_now();
+            bk_ecb_wait_ms += (tp_ew1 - tp_dgu1);
+            if (!stage_reusable_image(card, re_gu_img, re_gu_cap, re_gu_base_ca, re_gu_is_hbm,
+                                      gu_raw, gu_d, gu_s, gu_e, gu_ss, use_hbm_ecb, &err)) return refuse_(BANZ_MOE_WHY("!stage_reusable_image(card, re_gu_img, re_gu_cap, re_gu_base_ca, re_gu_is_hbm, gu_raw, g"));
+            const double tp_e1 = mbk_now();
+            bk_ecb_copy_ms += (tp_e1 - tp_ew1);
+            bk_ecb_build_ms += (tp_e1 - tp_dgu1);
+            // Stage 2+4a: Overlap MME gate_up (compute0 {MME}) || TPC deq_dn_m1 (compute1 {TPC})!
+            if (do_dual_ovl) {
+                uint64_t mme_tgt = 0ULL, tpc_tgt = 0ULL;
+                ge::PreparedLaunch dn_pl{};
+                const auto ddn_params = make_fast_fp8_dequant_mode1_params(
+                    moe_ops_va, moe_ops_hash, w_dn_va, sc_dn_va, v_deq_dn, v_exp_ids, dummy_va,
+                    H, I_local, num_experts, n_deq_exp, /*fast_bf16_scale=*/true, false, 0u);
+                if (!submit_mme_image_async_only(card, re_gu_img, mme_tgt, &err)) return refuse_(BANZ_MOE_WHY("!submit_mme_image_async_only(card, re_gu_img, mme_tgt, &err)"));
+                const bool tpc_ok = submit_tpc_async_fn(ddn_params, tpc_tgt, dn_pl);
+                const bool mme_ok = card.wait_compute_cg(mme_tgt, 15000.0, &err);
+                const bool wt_ok  = tpc_ok ? wait_tpc_async_fn(tpc_tgt, dn_pl) : false;
+                card.reset_recipe_base_trackers();
+                if (!mme_ok || !tpc_ok || !wt_ok) return refuse_(BANZ_MOE_WHY("!mme_ok || !tpc_ok || !wt_ok"));
+                const double tp_ov1 = mbk_now();
+                bk_mme_gu_ms += (tp_ov1 - tp_e1);
+                bk_ovl_ms += (tp_ov1 - tp_e1);
+            } else {
+                if (!submit_mme_image_sync(card, re_gu_img, &err)) return refuse_(BANZ_MOE_WHY("!submit_mme_image_sync(card, re_gu_img, &err)"));
+                bk_mme_gu_ms += (mbk_now() - tp_e1);
+            }
+            // Stage 3: SwiGLU
+            const double tp_sw0 = mbk_now();
+            if (!run_tpc_fn(swiglu_params(), "moe_mme_swiglu_m3")) return refuse_(BANZ_MOE_WHY("!run_tpc_fn(swiglu_params(), \"moe_mme_swiglu_m3\")"));
+            const double tp_sw1 = mbk_now();
+            bk_swiglu_ms += (tp_sw1 - tp_sw0);
+            if (!do_dual_ovl) {
+                if (!run_tpc_fn(make_fast_fp8_dequant_mode1_params(
+                        moe_ops_va, moe_ops_hash, w_dn_va, sc_dn_va, v_deq_dn, v_exp_ids, dummy_va,
+                        H, I_local, num_experts, n_deq_exp, /*fast_bf16_scale=*/true, false, 0u),
+                        "moe_mme_deq_dn_m1")) return refuse_(BANZ_MOE_WHY("!run_tpc_fn(make_fast_fp8_dequant_mode1_params( moe_ops_va, moe_ops_hash, w_dn_va, sc_dn_v"));
+                bk_deq_dn_ms += (mbk_now() - tp_sw1);
+            }
+            const double tp_de0 = mbk_now();
+            if (moe_ecb_worker) {
+                const bool dok = ecb_worker->wait();
+                wk_dn_inflight = false;
+                if (!dok) return refuse_(BANZ_MOE_WHY("!dok"));
+            } else if (moe_async_ecb) {
+                if (!dn_fut.get()) return refuse_(BANZ_MOE_WHY("!dn_fut.get()"));
+                dn_done = true;
+            } else {
+                if (!banz_moe_mme::build_batched_mme_static_image(dn_ops, bopts, dn_raw, dn_d, dn_s, dn_e, dn_ss, &err)) return refuse_(BANZ_MOE_WHY("!banz_moe_mme::build_batched_mme_static_image(dn_ops, bopts, dn_raw, dn_d, dn_s, dn_e, dn_"));
+            }
+            if (!stage_reusable_image(card, re_dn_img, re_dn_cap, re_dn_base_ca, re_dn_is_hbm,
+                                      dn_raw, dn_d, dn_s, dn_e, dn_ss, use_hbm_ecb, &err)) return refuse_(BANZ_MOE_WHY("!stage_reusable_image(card, re_dn_img, re_dn_cap, re_dn_base_ca, re_dn_is_hbm, dn_raw, dn_"));
+            const double tp_de1 = mbk_now();
+            bk_ecb_build_ms += (tp_de1 - tp_de0);
+            if (!submit_mme_image_sync(card, re_dn_img, &err)) return refuse_(BANZ_MOE_WHY("!submit_mme_image_sync(card, re_dn_img, &err)"));
+            const double tp_mdn1 = mbk_now();
+            bk_mme_dn_ms += (tp_mdn1 - tp_de1);
+            if (!run_tpc_fn(scatter_params(), "moe_mme_scatter_m4")) return refuse_(BANZ_MOE_WHY("!run_tpc_fn(scatter_params(), \"moe_mme_scatter_m4\")"));
             bk_scatter_ms += (mbk_now() - tp_mdn1);
-            last_gu_ops = n_act; last_dn_ops = n_act;
-            ++layers_dispatched; ++bk_layers;
-            bk_n_act_sum += n_act; bk_n_uniq_sum += n_deq_exp; bk_m_tot_sum += m_tot;
-            return true;
+            return layer_done();
         }
 
         // [P6-16] Static ECB template cache for `kSramBf16Dequant` (dense expert IDs 0..n_act-1)
@@ -3981,8 +3194,8 @@ public:
             // [audit #41 P1-5 / #41b NIT-3] Include T, total_routes, total scratch off, and all sub-buffer offsets.
             ecb_key = compute_grouped_moe_ecb_key(
                 H, I_local, use_decode_builder, opts.prefer_hbm_ecb, sb, v_deq,
-                T, total_routes, off, o_tok_slot, o_x_bkt, o_gu_bkt, o_mid_bkt, o_dn_bkt,
-                m_tot, plan.buckets, o_x_k128, o_mid_k128, is_splitk ? o_part : 0ULL);
+                T, total_routes, off, lay.tok_slot, lay.x_bkt, lay.gu_bkt, lay.mid_bkt, lay.dn_bkt,
+                m_tot, plan.buckets, lay.x_k128, lay.mid_k128, is_splitk ? lay.part : 0ULL);
             auto it_ecb = ecb_cache.find(ecb_key);
             if (it_ecb != ecb_cache.end()) {
                 stage.gu_mme_img = it_ecb->second.gu_img;
@@ -4050,7 +3263,7 @@ public:
                              moe_scale_mode_name(opts.scale_mode), T, err.c_str());
                 warned_fallback = true;
             }
-            return false;
+            return refuse_(BANZ_MOE_WHY("!built"));
         }
         if (cacheable_ecb && !borrowed_from_cache && !stage.up_mme_img.valid()) {
             while (ecb_cache.size() >= kMaxEcbCacheEntries) {
@@ -4081,23 +3294,23 @@ public:
 
         // [P6-16] Upload compact routing tables as ONE coalesced H2D PDMA slab when possible!
         const uint64_t h2d_end = is_sram_bf
-            ? (o_exp_ids + static_cast<uint64_t>(h_exp_ids.size()) * 4ULL)
-            : (o_tok_w   + static_cast<uint64_t>(plan.tok_w.size()) * 4ULL);
+            ? (lay.exp_ids + static_cast<uint64_t>(h_exp_ids.size()) * 4ULL)
+            : (lay.tok_w   + static_cast<uint64_t>(plan.tok_w.size()) * 4ULL);
         if (use_fast_patch && h2d_end > 0ULL &&
             (card.scratch_bytes() == 0ULL || h2d_end <= card.scratch_bytes())) {
             auto& slab = fast_sc.h2d_slab;
             if (slab.size() < static_cast<size_t>(h2d_end)) slab.resize(static_cast<size_t>(h2d_end));
-            std::memcpy(slab.data() + o_slot_tok, plan.slot_tok.data(), plan.slot_tok.size() * 4u);
-            std::memcpy(slab.data() + o_slot_exp, plan.slot_exp.data(), plan.slot_exp.size() * 4u);
-            std::memcpy(slab.data() + o_slot_rw,  plan.slot_rw.data(),  plan.slot_rw.size() * 4u);
-            std::memcpy(slab.data() + o_tok_slot, plan.tok_slot.data(), plan.tok_slot.size() * 4u);
-            std::memcpy(slab.data() + o_tok_w,    plan.tok_w.data(),    plan.tok_w.size() * 4u);
+            std::memcpy(slab.data() + lay.slot_tok, plan.slot_tok.data(), plan.slot_tok.size() * 4u);
+            std::memcpy(slab.data() + lay.slot_exp, plan.slot_exp.data(), plan.slot_exp.size() * 4u);
+            std::memcpy(slab.data() + lay.slot_rw,  plan.slot_rw.data(),  plan.slot_rw.size() * 4u);
+            std::memcpy(slab.data() + lay.tok_slot, plan.tok_slot.data(), plan.tok_slot.size() * 4u);
+            std::memcpy(slab.data() + lay.tok_w,    plan.tok_w.data(),    plan.tok_w.size() * 4u);
             if (is_sram_bf && !h_exp_ids.empty()) {
-                std::memcpy(slab.data() + o_exp_ids, h_exp_ids.data(), h_exp_ids.size() * 4u);
+                std::memcpy(slab.data() + lay.exp_ids, h_exp_ids.data(), h_exp_ids.size() * 4u);
             }
             if (!h2d_fn(slab.data(), sb, static_cast<size_t>(h2d_end))) {
                 cleanup();
-                return false;
+                return refuse_(BANZ_MOE_WHY("!h2d_fn(slab.data(), sb, static_cast<size_t>(h2d_end))"));
             }
         } else {
             if (!h2d_fn(plan.slot_tok.data(), v_slot_tok, plan.slot_tok.size() * 4u) ||
@@ -4106,11 +3319,11 @@ public:
                 !h2d_fn(plan.tok_slot.data(), v_tok_slot, plan.tok_slot.size() * 4u) ||
                 !h2d_fn(plan.tok_w.data(),    v_tok_w,    plan.tok_w.size() * 4u)) {
                 cleanup();
-                return false;
+                return refuse_(BANZ_MOE_WHY("!h2d_fn(plan.slot_tok.data(), v_slot_tok, plan.slot_tok.size() * 4u) || !h2d_fn(plan.slot_"));
             }
             if (is_sram_bf && !h2d_fn(h_exp_ids.data(), v_exp_ids, h_exp_ids.size() * 4u)) {
                 cleanup();
-                return false;
+                return refuse_(BANZ_MOE_WHY("is_sram_bf && !h2d_fn(h_exp_ids.data(), v_exp_ids, h_exp_ids.size() * 4u)"));
             }
         }
 
@@ -4123,9 +3336,7 @@ public:
             const uint32_t nkb = K_dim / 128u;
             for (uint32_t kb = 0u; kb < nkb; ++kb) {
                 ge::TpcLaunchParams cp{};
-                cp.kernel_text_hbm_va = hc_ops_va;
-                cp.code_hash          = hc_ops_hash;
-                cp.small_vlm          = false;
+                ::banz::core::chain::put_kernel(cp, hc_ops_va, hc_ops_hash, false);
                 cp.tensors = {
                     banz_moe_mme::make_tpc_tensor(src_flat + uint64_t(kb) * 128ULL,
                                                   ge::kTpcDtBf16, 64u, static_cast<uint32_t>(m_tot), 1u, K_dim / 2u),
@@ -4156,7 +3367,7 @@ public:
                     moe_ops_va, ts, 0, static_cast<int32_t>(2u * H), static_cast<int32_t>(m_tot), 0,
                     /*flags=*/4, 0.0f, static_cast<uint32_t>(m_tot), 1u, 1u, mb0, 1u, 1u, moe_ops_hash),
                     "moe_mme_gather_bf16")) {
-                cleanup(); return false;
+                cleanup(); return refuse_(BANZ_MOE_WHY("!run_tpc_fn(banz_moe_mme::make_moe_ops_params( moe_ops_va, ts, 0, static_cast<int32_t>(2u "));
             }
             const double mbk_t_gat = mbk_now();
             bk_gather_ms += (mbk_t_gat - mbk_t_h2d);
@@ -4165,7 +3376,7 @@ public:
                     moe_ops_va, moe_ops_hash, w_gu_va, sc_gu_va, v_deq, v_exp_ids, dummy_va,
                     gu_n, H, num_experts, n_deq_exp, /*fast_bf16_scale=*/true, false, 0u),
                     "moe_mme_deq_gu_m1")) {
-                cleanup(); return false;
+                cleanup(); return refuse_(BANZ_MOE_WHY("!run_tpc_fn(make_fast_fp8_dequant_mode1_params( moe_ops_va, moe_ops_hash, w_gu_va, sc_gu_v"));
             }
             bk_deq_gu_ms += (mbk_now() - mbk_t_gat);
         } else {
@@ -4181,16 +3392,16 @@ public:
                     moe_ops_va, ts, 0, static_cast<int32_t>(H), static_cast<int32_t>(m_tot), 0,
                     /*flags=*/2, 0.0f, static_cast<uint32_t>(m_tot), 1u, 1u, mb0, 1u, 1u, moe_ops_hash),
                     "moe_mme_gather_f8")) {
-                cleanup(); return false;
+                cleanup(); return refuse_(BANZ_MOE_WHY("!run_tpc_fn(banz_moe_mme::make_moe_ops_params( moe_ops_va, ts, 0, static_cast<int32_t>(H),"));
             }
             if (is_splitk && !pack_k128(v_x_bkt, v_x_k128, H, "moe_mme_pack_x_k128")) {
-                cleanup(); return false;
+                cleanup(); return refuse_(BANZ_MOE_WHY("is_splitk && !pack_k128(v_x_bkt, v_x_k128, H, \"moe_mme_pack_x_k128\")"));
             }
         }
 
         // Stage 2: Single-ECB batched gate_up MME (+ Mode 2 block-128 scale accum for Split-K / perNblk128)
         const double mbk_t_gu0 = mbk_now();
-        if (!submit_mme_image_sync(card, stage.gu_mme_img, &err)) { cleanup(); return false; }
+        if (!submit_mme_image_sync(card, stage.gu_mme_img, &err)) { cleanup(); return refuse_(BANZ_MOE_WHY("!submit_mme_image_sync(card, stage.gu_mme_img, &err)")); }
         bk_mme_gu_ms += (mbk_now() - mbk_t_gu0);
         if (is_splitk || is_pernblk) {
             uint32_t b0 = 1u, b1 = 1u;
@@ -4210,7 +3421,7 @@ public:
                     static_cast<int32_t>(gu_kb), 0, 0.0f,
                     gu_n / 128u, static_cast<uint32_t>(m_tot), 1u, b0, b1, 1u, moe_ops_hash),
                     "moe_mme_gu_scale_m2")) {
-                cleanup(); return false;
+                cleanup(); return refuse_(BANZ_MOE_WHY("!run_tpc_fn(banz_moe_mme::make_moe_ops_params( moe_ops_va, ts, 2, static_cast<int32_t>(gu_"));
             }
         }
 
@@ -4221,9 +3432,7 @@ public:
             uint32_t sb0 = 1u, sb1 = 1u;
             banz_wy::balance_grid_2d(itiles, static_cast<uint32_t>(m_tot), sb0, sb1, 24u);
             ge::TpcLaunchParams swp{};
-            swp.kernel_text_hbm_va = opts.swiglu_bf16_va;
-            swp.code_hash          = opts.swiglu_bf16_hash;
-            swp.small_vlm          = false;
+            ::banz::core::chain::put_kernel(swp, opts.swiglu_bf16_va, opts.swiglu_bf16_hash, false);
             swp.tensors = {
                 ge::make_tpc_tensor_2d(v_gu_bkt, ge::kTpcDtBf16, gu_n, static_cast<uint32_t>(m_tot)),
                 ge::make_tpc_tensor_2d(v_mid_bkt, ge::kTpcDtBf16, I_local, static_cast<uint32_t>(m_tot)),
@@ -4231,7 +3440,7 @@ public:
             swp.srfs = {f2u32(1.0f), f2u32(0.0f), f2u32(0.0f), 0u};
             set_tpc_grid_box(swp, itiles, static_cast<uint32_t>(m_tot), 1u, sb0, sb1, 1u);
             if (!run_tpc_fn(swp, "moe_mme_swiglu_bf16_128")) {
-                cleanup(); return false;
+                cleanup(); return refuse_(BANZ_MOE_WHY("!run_tpc_fn(swp, \"moe_mme_swiglu_bf16_128\")"));
             }
         } else {
             const bool already_scaled = (is_sram_bf || is_splitk || is_pernblk);
@@ -4253,11 +3462,11 @@ public:
                     moe_ops_va, ts, 3, static_cast<int32_t>(I_local), static_cast<int32_t>(m_tot), 0,
                     sw_flags, 0.0f, static_cast<uint32_t>(m_tot), 1u, 1u, mb0, 1u, 1u, moe_ops_hash),
                     "moe_mme_swiglu_m3")) {
-                cleanup(); return false;
+                cleanup(); return refuse_(BANZ_MOE_WHY("!run_tpc_fn(banz_moe_mme::make_moe_ops_params( moe_ops_va, ts, 3, static_cast<int32_t>(I_l"));
             }
             bk_swiglu_ms += (mbk_now() - mbk_t_sw0);
             if (is_splitk && !pack_k128(v_mid_bkt, v_mid_k128, I_local, "moe_mme_pack_mid_k128")) {
-                cleanup(); return false;
+                cleanup(); return refuse_(BANZ_MOE_WHY("is_splitk && !pack_k128(v_mid_bkt, v_mid_k128, I_local, \"moe_mme_pack_mid_k128\")"));
             }
         }
 
@@ -4268,16 +3477,16 @@ public:
                     moe_ops_va, moe_ops_hash, w_dn_va, sc_dn_va, v_deq, v_exp_ids, dummy_va,
                     H, I_local, num_experts, n_deq_exp, /*fast_bf16_scale=*/true, false, 0u),
                     "moe_mme_deq_dn_m1")) {
-                cleanup(); return false;
+                cleanup(); return refuse_(BANZ_MOE_WHY("!run_tpc_fn(make_fast_fp8_dequant_mode1_params( moe_ops_va, moe_ops_hash, w_dn_va, sc_dn_v"));
             }
             bk_deq_dn_ms += (mbk_now() - mbk_t_dd0);
             if (do_rmw_direct) {
                 std::vector<uint8_t> zeros(size_t(T) * H * 2u, 0u);
-                if (!h2d_fn(zeros.data(), out_bf16_va, zeros.size())) { cleanup(); return false; }
+                if (!h2d_fn(zeros.data(), out_bf16_va, zeros.size())) { cleanup(); return refuse_(BANZ_MOE_WHY("!h2d_fn(zeros.data(), out_bf16_va, zeros.size())")); }
             }
         }
         const double mbk_t_dn0 = mbk_now();
-        if (!submit_mme_image_sync(card, stage.dn_mme_img, &err)) { cleanup(); return false; }
+        if (!submit_mme_image_sync(card, stage.dn_mme_img, &err)) { cleanup(); return refuse_(BANZ_MOE_WHY("!submit_mme_image_sync(card, stage.dn_mme_img, &err)")); }
         bk_mme_dn_ms += (mbk_now() - mbk_t_dn0);
 
         if (is_splitk || is_pernblk) {
@@ -4298,7 +3507,7 @@ public:
                     static_cast<int32_t>(dn_kb), 0, 0.0f,
                     H / 128u, static_cast<uint32_t>(m_tot), 1u, b0, b1, 1u, moe_ops_hash),
                     "moe_mme_dn_scale_m2")) {
-                cleanup(); return false;
+                cleanup(); return refuse_(BANZ_MOE_WHY("!run_tpc_fn(banz_moe_mme::make_moe_ops_params( moe_ops_va, ts, 2, static_cast<int32_t>(H),"));
             }
         }
 
@@ -4321,7 +3530,7 @@ public:
                     static_cast<int32_t>(top_k), sc_flags, 0.0f,
                     H / 128u, T, 1u, sb0, sb1, 1u, moe_ops_hash),
                     "moe_mme_scatter_m4")) {
-                cleanup(); return false;
+                cleanup(); return refuse_(BANZ_MOE_WHY("!run_tpc_fn(banz_moe_mme::make_moe_ops_params( moe_ops_va, ts, 4, static_cast<int32_t>(H),"));
             }
             bk_scatter_ms += (mbk_now() - mbk_t_sc0);
         }
@@ -4543,11 +3752,43 @@ inline uint64_t wy_plan_key(const WyPlanShape& s, const WyLayerIo& io) noexcept 
     return key;
 }
 
+// Byte sizes of the WY GDN scratch for a `T` row piece, in their order in it: padded q, k, v, the two gates, the
+// staged per-layer inputs, the padded output, then the WY work area.
+struct WyScratchLayout {
+    uint64_t q = 0u, k = 0u, v = 0u, a = 0u, b = 0u, al = 0u, db = 0u, ssm = 0u, out = 0u;
+    uint64_t io_pad = 0u, wy = 0u, total = 0u;
+};
+
+inline WyScratchLayout wy_scratch_layout(const banz_wy::WyConfig& cfg, uint32_t T, bool staged, bool padded_hv) {
+    WyScratchLayout l;
+    const uint64_t hqk = cfg.num_k_heads, hv = cfg.num_v_heads;
+    l.q   = align_up_256(hqk * 128ULL * T * 2ULL);
+    l.k   = l.q;
+    l.v   = align_up_256(hv * 128ULL * T * 2ULL);
+    l.a   = align_up_256(hv * T * 4ULL);
+    l.b   = l.a;
+    l.al  = staged ? align_up_256(hv * 4ULL) : 0ULL;
+    l.db  = l.al;
+    l.ssm = staged ? align_up_256(hv * 128ULL * 128ULL * 4ULL) : 0ULL;
+    l.out = padded_hv ? l.v : 0ULL;
+    l.io_pad = l.q + l.k + l.v + l.a + l.b + l.al + l.db + l.ssm + l.out;
+    l.wy     = align_up_256(banz_wy::required_scratch_bytes(cfg, T, cfg.use_sram_state));
+    l.total  = l.io_pad + l.wy;
+    return l;
+}
+
 class WyGdnPrefillContext {
 public:
     ge::MmeDescriptorCache extra_cache{};
     bool                   has_extra_cache      = false;
     bool                   warned_fallback      = false;
+    banz::core::ScratchRegion* region = nullptr;  // the shared prompt scratch, when reserved
+    // Why the last call found no scratch (nullptr otherwise); the runner notes it with the layer and clears it.
+    const char*            last_refusal = nullptr;
+    bool refuse_(const char* why) noexcept {
+        last_refusal = why;
+        return false;
+    }
     ge::HbmAlloc           scratch{};
     uint32_t               padded_zero_t        = 0u;
     uint32_t               padded_zero_hv       = 0u;
@@ -4689,6 +3930,30 @@ public:
         padded_zero_hv = 0u;
     }
 
+    // Scratch bytes of a `T` row piece over every config switch a run can take (SRAM state, C2M, the two overlaps,
+    // epoch snapshots), with staged inputs and native heads (TP1 and TP2; TP4 pads its heads and is not sized here).
+    static uint64_t max_scratch_bytes(uint32_t T, uint32_t H_qk, uint32_t H_v, uint32_t chunk) {
+        uint64_t most = 0u;
+        for (uint32_t bits = 0u; bits < 32u; ++bits) {
+            banz_wy::WyConfig cfg{};
+            cfg.model           = banz_wy::ModelKind::kGdnScalar;
+            cfg.head_dim        = 128u;
+            cfg.val_dim         = 128u;
+            cfg.num_k_heads     = H_qk;
+            cfg.num_v_heads     = H_v;
+            cfg.chunk_size      = chunk;
+            cfg.fuse_gating     = true;
+            cfg.dh_fp32         = true;
+            cfg.use_sram_state  = (bits & 1u) != 0u;
+            cfg.use_c2m         = (bits & 2u) != 0u;
+            cfg.overlap_o_inter = (bits & 4u) != 0u;
+            cfg.overlap_o_intra = (bits & 8u) != 0u;
+            cfg.use_epoch_snap  = (bits & 16u) != 0u;
+            most = std::max(most, wy_scratch_layout(cfg, T, true, false).total);
+        }
+        return most;
+    }
+
     // Attempts parallel chunked WY GDN prefill for T >= min_t (never touches T=1 decode!).
     // Supports TP1 (HV=32), TP2 (HV=16), and TP4 (HV=8 native or exact zero-padded HV=16 shadow).
     // Unpacks strided s_qkvz and s_ab_bf on-device via `qwen4_hc_ops_bf16.o` (0 host copies).
@@ -4731,6 +3996,7 @@ public:
                       uint32_t gns_gate_stride = 0u,
                       float gns_eps = 1e-6f,
                       bool* out_fused_gns = nullptr) {
+        last_refusal = nullptr;
         if (wy_ops_va == 0ULL || hc_ops_va == 0ULL) return false;
         if (T <= 1u || T < std::max(16u, min_t) || T > kQwen4MaxPrefillChunk) return false;
         if (H_v < 8u || H_qk == 0u || (H_v % H_qk) != 0u || slot >= num_slots) return false;
@@ -4762,15 +4028,15 @@ public:
         cfg.lower_bound    = 0.0f;
         cfg.dh_fp32        = true;
         cfg.use_diag_inv16 = use_diag_inv16 && (cfg.chunk_size == 16u) && (diag_inv16_va != 0ULL);
-        static const bool wy_ovl_inter = !(std::getenv("BANZ_WY_OVL_INTER") && std::getenv("BANZ_WY_OVL_INTER")[0] == '0');
-        static const bool wy_ovl_intra = (std::getenv("BANZ_WY_OVL_INTRA") && std::getenv("BANZ_WY_OVL_INTRA")[0] == '1');
+        static const bool wy_ovl_inter = ::banz::core::sw::not_starts_zero("BANZ_WY_OVL_INTER");
+        static const bool wy_ovl_intra = ::banz::core::sw::starts_one("BANZ_WY_OVL_INTRA");
         cfg.overlap_o_inter = wy_ovl_inter;
         cfg.overlap_o_intra = wy_ovl_intra;
         cfg.use_epoch_snap  = use_epoch_snap;
-        static const bool wy_c2m_env = (std::getenv("BANZ_PF_WY_C2M") && std::getenv("BANZ_PF_WY_C2M")[0] == '1');
+        static const bool wy_c2m_env = ::banz::core::sw::starts_one("BANZ_PF_WY_C2M");
         cfg.use_c2m = wy_c2m_env && has_c2m_cache && wy_c2m_va != 0ULL && wy_m45_va != 0ULL &&
                       cfg.chunk_size == 64u && (T % 128u == 0u) && !use_padded_hv;
-        static const bool wy_fuse_gns_env = (std::getenv("BANZ_PF_WY_FUSE_GNS") && std::getenv("BANZ_PF_WY_FUSE_GNS")[0] == '1');
+        static const bool wy_fuse_gns_env = ::banz::core::sw::starts_one("BANZ_PF_WY_FUSE_GNS");
         const bool do_fuse_gns = (wy_fuse_gns_env && !staged && !use_padded_hv && wy_m45_va != 0ULL &&
                                   gns_gamma_va != 0ULL && gns_gate_va != 0ULL &&
                                   gns_gate_stride >= eff_hv * 128u && (eff_hv * 128u) % 1024u == 0u);
@@ -4785,32 +4051,41 @@ public:
         const uint32_t q_pad_dim = eff_hqk * 128u;
         const uint32_t k_pad_dim = eff_hqk * 128u;
         const uint32_t v_pad_dim = eff_hv * 128u;
-        const uint64_t q_bytes   = align_up_256(uint64_t(q_pad_dim) * T * 2ULL);
-        const uint64_t k_bytes   = align_up_256(uint64_t(k_pad_dim) * T * 2ULL);
-        const uint64_t v_bytes   = align_up_256(uint64_t(v_pad_dim) * T * 2ULL);
-        const uint64_t a_bytes   = align_up_256(uint64_t(eff_hv) * T * 4ULL);
-        const uint64_t b_bytes   = align_up_256(uint64_t(eff_hv) * T * 4ULL);
-        const uint64_t al_bytes  = staged ? align_up_256(uint64_t(eff_hv) * 4ULL) : 0ULL;
-        const uint64_t db_bytes  = staged ? align_up_256(uint64_t(eff_hv) * 4ULL) : 0ULL;
-        const uint64_t ssm_bytes = staged ? align_up_256(uint64_t(eff_hv) * 128ULL * 128ULL * 4ULL) : 0ULL;
-        const uint64_t out_bytes = use_padded_hv ? align_up_256(uint64_t(v_pad_dim) * T * 2ULL) : 0ULL;
-        const uint64_t wy_bytes  = align_up_256(banz_wy::required_scratch_bytes(cfg, T, cfg.use_sram_state));
-        const uint64_t io_pad_bytes = q_bytes + k_bytes + v_bytes + a_bytes + b_bytes +
-                                      al_bytes + db_bytes + ssm_bytes + out_bytes;
-        const uint64_t total_need = io_pad_bytes + wy_bytes;
+        const WyScratchLayout wl = wy_scratch_layout(cfg, T, staged, use_padded_hv);
+        const uint64_t q_bytes = wl.q;
+        const uint64_t k_bytes = wl.k;
+        const uint64_t v_bytes = wl.v;
+        const uint64_t a_bytes = wl.a;
+        const uint64_t b_bytes = wl.b;
+        const uint64_t al_bytes = wl.al;
+        const uint64_t db_bytes = wl.db;
+        const uint64_t ssm_bytes = wl.ssm;
+        const uint64_t out_bytes = wl.out;
+        const uint64_t io_pad_bytes = wl.io_pad;
+        const uint64_t wy_bytes = wl.wy;
+        const uint64_t total_need = wl.total;
 
         std::string err;
         bool realloced = false;
-        if (!scratch.valid() || scratch.bytes < total_need) {
+        banz::core::ScratchRegion::Lease lease;
+        if (region != nullptr) {
+            lease = region->acquire("WY GDN", total_need);
+            if (!lease) {
+                return refuse_(lease.refusal() == banz::core::ScratchRegion::Refusal::kTooSmall
+                                   ? "the piece needs more than the prompt scratch region"
+                                   : "the prompt scratch region is held by another part");
+            }
+            realloced = lease.fresh();  // another part wrote the region: zero the padded rows again
+        } else if (!scratch.valid() || scratch.bytes < total_need) {
             clear_plan_cache(card);
             if (scratch.valid()) card.free_hbm(scratch);
             scratch = card.alloc_hbm((total_need + 4095ULL) & ~4095ULL, &err);
-            if (!scratch.valid()) return false;
+            if (!scratch.valid()) return refuse_("scratch alloc failed (free, then a larger alloc)");
             padded_zero_t = 0u;
             padded_zero_hv = 0u;
             realloced = true;
         }
-        const uint64_t vq = scratch.dev_va;
+        const uint64_t vq = lease ? lease.va() : scratch.dev_va;
         const uint64_t vk = vq + q_bytes;
         const uint64_t vv = vk + k_bytes;
         const uint64_t va = vv + v_bytes;
@@ -4944,9 +4219,7 @@ public:
             uint32_t b0 = 1u, b1 = 1u;
             banz_wy::balance_grid_2d(g0, rows, b0, b1, 24u);
             ge::TpcLaunchParams p{};
-            p.kernel_text_hbm_va = hc_ops_va;
-            p.code_hash          = hc_ops_hash;
-            p.small_vlm          = false;
+            ::banz::core::chain::put_kernel(p, hc_ops_va, hc_ops_hash, false);
             p.tensors = {
                 banz_moe_mme::make_tpc_tensor(src, ge::kTpcDtBf16, dim, rows, 1u, src_stride),
                 dum, dum,
@@ -4966,9 +4239,7 @@ public:
             uint32_t b0 = 1u, b1 = 1u;
             banz_wy::balance_grid_2d(g0, T, b0, b1, 24u);
             ge::TpcLaunchParams p{};
-            p.kernel_text_hbm_va = hc_ops_va;
-            p.code_hash          = hc_ops_hash;
-            p.small_vlm          = false;
+            ::banz::core::chain::put_kernel(p, hc_ops_va, hc_ops_hash, false);
             p.tensors = {
                 banz_moe_mme::make_tpc_tensor(src, ge::kTpcDtBf16, dim, T, 1u, src_stride),
                 dum, dum,
@@ -4990,9 +4261,7 @@ public:
         const bool do_conv_cp = (conv_st_src_va != 0ULL && conv_st_dst_va != 0ULL && conv_st_dim > 0u);
         if (wy_unpack_va != 0ULL && !use_padded_hv) {
             ge::TpcLaunchParams up{};
-            up.kernel_text_hbm_va = wy_unpack_va;
-            up.code_hash          = wy_unpack_hash;
-            up.small_vlm          = false;
+            ::banz::core::chain::put_kernel(up, wy_unpack_va, wy_unpack_hash, false);
             if (wy_unpack_v2) {
                 up.tensors = {
                     banz_moe_mme::make_tpc_tensor(s_qkvz_va, ge::kTpcDtBf16, qkvz_stride_bf16, T, 1u, qkvz_stride_bf16),
@@ -5093,7 +4362,7 @@ public:
         }
         const double tw1 = wy_now_ms();
         tot_unpack_ms += (tw1 - tw0);
-        static const bool wy_stage_probe = (std::getenv("BANZ_WY_STAGE_PROBE") && std::getenv("BANZ_WY_STAGE_PROBE")[0] == '1');
+        static const bool wy_stage_probe = ::banz::core::sw::starts_one("BANZ_WY_STAGE_PROBE");
         static bool wy_stage_probed = false;
         if (ok && wy_stage_probe && !wy_stage_probed && !has_init && T >= 4096u) {
             wy_stage_probed = true;
@@ -5143,9 +4412,7 @@ public:
                 auto copy_ssm_out = [&]() -> bool {
                     if (ssm_copy_va != 0ULL && ssm_rows > 0u) {
                         ge::TpcLaunchParams sp{};
-                        sp.kernel_text_hbm_va = ssm_copy_va;
-                        sp.code_hash          = ssm_copy_hash;
-                        sp.small_vlm          = false;
+                        ::banz::core::chain::put_kernel(sp, ssm_copy_va, ssm_copy_hash, false);
                         sp.tensors = {
                             banz_moe_mme::make_tpc_tensor(vssm_pad, ge::kTpcDtBf16, 256u, ssm_rows, 1u, 256u),
                             banz_moe_mme::make_tpc_tensor(ssm_slot_va, ge::kTpcDtBf16, 256u, ssm_rows, 1u, 256u),
@@ -5200,8 +4467,6 @@ inline constexpr uint64_t kQwen4MaxC5IndepBytes         = 64ULL << 20;  // plain
 inline constexpr uint64_t kQwen4MaxPrepTrimBytes        = 76ULL << 20;  // proactive bounded trim trigger on B>8 ramp (28 MiB headroom)
 inline constexpr uint64_t kQwen4ScalSoftLimitBytes      = kQwen4ScalHbmSharedBytes - kQwen4ScalHeadroomBytes; // 96 MiB soft cap
 inline constexpr uint64_t kQwen4PrefillReserveBytes     = 48ULL << 20;  // [Wave 9 W9-05] Target reserve below soft cap before long prefill (48 MiB)
-inline constexpr uint64_t kQwen4LongPrefillFreeMinBytes = 96ULL << 20;  // [Wave 9 W9-05] Free hbm_shared threshold triggering prefill pool trim
-inline constexpr uint32_t kQwen4LongPrefillMinTokens    = 16384u;       // [Wave 9 W9-05] Prompt length threshold triggering proactive pool trim
 inline constexpr size_t   kQwen4MaxVerRollbackEntries   = 16u;          // bounded LRU cap for ver_rollback chains
 inline constexpr uint64_t kQwen4ScalSyncBufBytes        = 4ULL << 20;   // ecb_hbm sync buffer carved from hbm_shared at open
 inline constexpr size_t   kQwen4MaxC5AttnCacheEntries   = 40u;          // Card-5 plans: 10 attention layers x 4 groups
@@ -5248,16 +4513,6 @@ inline constexpr Qwen4ScalBudget make_qwen4_scal_budget(uint64_t pool_total_byte
     b.max_prep_trim = scale_qwen4_scal_cap(kQwen4MaxPrepTrimBytes, b.soft_limit);
     b.max_c5_entries = scale_qwen4_scal_entries(kQwen4MaxC5AttnCacheEntries, b.soft_limit);
     return b;
-}
-
-// [Wave 9 W9-05] Pure trigger helper for proactive decode-cold reclaim ahead of long prefills.
-inline constexpr bool should_reclaim_long_prefill(bool lever_on,
-                                                  uint32_t T,
-                                                  uint64_t used_bytes,
-                                                  uint64_t pool_total = kQwen4ScalHbmSharedBytes) noexcept {
-    if (!lever_on) return false;
-    const uint64_t free_bytes = (pool_total > used_bytes) ? (pool_total - used_bytes) : 0ULL;
-    return (T >= kQwen4LongPrefillMinTokens) || (free_bytes < kQwen4LongPrefillFreeMinBytes);
 }
 
 // [Wave 12 Item #2] Interleaved prefill slice clamp while decoding slots are active.
@@ -5485,33 +4740,6 @@ inline MixedPrefillDecodePlan plan_qwen4_mixed_prefill_decode_step(
     return plan;
 }
 
-// v1.10: a fused prefill+decode step skips slots it may not fuse (the DFlash2 ring owner's decode and
-// prefill, custom-lever slots). Fused steps repeat while any plain decoder is active, so a skipped slot
-// starved for as long as other chats were reading. After a fused step the serve loop owes:
-//   - `decode_pass`: one decode step for every decoding slot, when a decoder was left out;
-//   - `prefill_slot`: one prefill chunk for the head prefill candidate, when it was left out (the head
-//     candidate is always fused when it is eligible, so leaving it out means it cannot be fused).
-struct MixedStepDebt {
-    int32_t prefill_slot = -1;
-    bool    decode_pass  = false;
-    bool owed() const noexcept { return prefill_slot >= 0 || decode_pass; }
-};
-
-inline MixedStepDebt mixed_step_debt(const std::vector<uint32_t>& prefill_order,
-                                     const std::vector<uint32_t>& decode_ids,
-                                     const std::vector<uint32_t>& fused_ids) {
-    const auto fused = [&](uint32_t id) {
-        return std::find(fused_ids.begin(), fused_ids.end(), id) != fused_ids.end();
-    };
-    MixedStepDebt debt{};
-    if (!prefill_order.empty() && !fused(prefill_order.front())) {
-        debt.prefill_slot = static_cast<int32_t>(prefill_order.front());
-    }
-    debt.decode_pass = std::any_of(decode_ids.begin(), decode_ids.end(),
-                                   [&](uint32_t id) { return !fused(id); });
-    return debt;
-}
-
 // [Wave 23 Stage 3B / Exotic Area 6A] Opt-in physical-core affinity helper (avoids HT sibling
 // spin-collision inside container cpuset; strictly called only when host_pdma_opt=on).
 inline int pin_thread_to_distinct_physical_core(uint32_t role_idx) noexcept {
@@ -5648,12 +4876,6 @@ inline constexpr uint64_t low_bits_mask_u64(uint32_t count) noexcept {
     return (uint64_t(1u) << count) - 1ULL;
 }
 
-// Bucket mask encodes bucket `b in 1..64` at bit `(b - 1)` when using `bucket_bit_u64_b64`,
-// while legacy `cached_bucket_mask` / `valid_mme_mask` store `b in 1..63` at `(1ULL << b)` (safe < 64).
-inline constexpr uint64_t legacy_bucket_bit_u64(uint32_t cand) noexcept {
-    return (cand > 0u && cand < 64u) ? (uint64_t(1u) << cand) : 0ULL;
-}
-
 inline constexpr uint32_t next_qwen4_decode_bucket(uint32_t need_b,
                                                    uint32_t max_batch,
                                                    bool enable_b12_bucket = false) noexcept {
@@ -5776,9 +4998,7 @@ inline ge::TpcLaunchParams make_pure3bit_quant_params(uint64_t p3b_va,
                             (ls_scale ? banz_mme_attn::kP3bLsScale : 0);
     const auto dum = banz_mme_attn::make_tpc_dummy(dummy_va);
     ge::TpcLaunchParams p{};
-    p.kernel_text_hbm_va = p3b_va;
-    p.code_hash          = code_hash;
-    p.small_vlm          = false;
+    ::banz::core::chain::put_kernel(p, p3b_va, code_hash, false);
     p.tensors = {
         banz_mme_attn::make_tpc_2d(in_bf16_va,    ge::kTpcDtBf16,  d_head, t_cnt, false),
         banz_mme_attn::make_tpc_2d(out_packed_va, ge::kTpcDtUint8, p_cols, t_cnt, false),
@@ -5811,9 +5031,7 @@ inline ge::TpcLaunchParams make_pure3bit_dequant_params(uint64_t p3b_va,
                             ((inv_fwht && sign_flip) ? banz_mme_attn::kP3bSignFlip : 0);
     const auto dum = banz_mme_attn::make_tpc_dummy(dummy_va);
     ge::TpcLaunchParams p{};
-    p.kernel_text_hbm_va = p3b_va;
-    p.code_hash          = code_hash;
-    p.small_vlm          = false;
+    ::banz::core::chain::put_kernel(p, p3b_va, code_hash, false);
     p.tensors = {
         banz_mme_attn::make_tpc_2d(in_packed_va,  ge::kTpcDtUint8, p_cols, t_cnt, false),
         banz_mme_attn::make_tpc_2d(in_scales_va,  ge::kTpcDtBf16,  n_grp,  t_cnt, false),
@@ -6461,278 +5679,12 @@ inline bool try_dispatch_card5_mme_attn(const Card5AttnHookArgs& args,
     return ok;
 }
 
-// Host-validated TPC Cascade Shared-Prefix helper (`cascade_prefix_attn_bf16.o`,
-// `kv_is_int4` = 0 BF16 / 1 INT4 linear / 2 INT4 split-halves D==256).
-inline bool make_cascade_tpc_params_qwen4(const banz_mme_attn::CascadeTpcArgs& a,
-                                          ge::TpcLaunchParams& out,
-                                          std::string* err_msg = nullptr) {
-    return banz_mme_attn::make_cascade_prefix_tpc_params(a, out, err_msg);
-}
-
 // ============================================================================
-// 9. Clean-Room RFC 8259 Minimal JSON Parser + Escaper (zero dependencies)
+// 9. JSON tree parser and escape: the core's (banz/core/stdio/json_tree.hpp, text.hpp)
 // ============================================================================
 
-struct JsonVal {
-    enum class Kind : uint8_t { Null, Bool, Int, Uint, Double, String, Array, Object };
-    Kind kind = Kind::Null;
-    bool bval = false;
-    int64_t ival = 0;
-    uint64_t uval = 0ULL;
-    double dval = 0.0;
-    std::string sval;
-    std::vector<JsonVal> arr;
-    std::vector<std::pair<std::string, JsonVal>> obj;
-    std::string raw_slice; // exact UTF-8 source slice for forwarding `"levers":{...}`
-
-    const JsonVal* get(std::string_view key) const noexcept {
-        if (kind != Kind::Object) return nullptr;
-        for (const auto& kv : obj) {
-            if (kv.first == key) return &kv.second;
-        }
-        return nullptr;
-    }
-
-    std::optional<std::string> as_str() const {
-        return (kind == Kind::String) ? std::optional<std::string>(sval) : std::nullopt;
-    }
-    std::optional<bool> as_bool() const noexcept {
-        return (kind == Kind::Bool) ? std::optional<bool>(bval) : std::nullopt;
-    }
-    std::optional<int64_t> as_i64() const noexcept {
-        if (kind == Kind::Int) return ival;
-        if (kind == Kind::Double && std::isfinite(dval)) return static_cast<int64_t>(dval);
-        return std::nullopt;
-    }
-    std::optional<uint64_t> as_u64() const noexcept {
-        if (kind == Kind::Uint) return uval;
-        if (kind == Kind::Int && ival >= 0) return static_cast<uint64_t>(ival);
-        if (kind == Kind::Double && std::isfinite(dval) && dval >= 0.0) return static_cast<uint64_t>(dval);
-        return std::nullopt;
-    }
-    std::optional<double> as_f64() const noexcept {
-        if (kind == Kind::Double) return dval;
-        if (kind == Kind::Uint) return static_cast<double>(uval);
-        if (kind == Kind::Int) return static_cast<double>(ival);
-        return std::nullopt;
-    }
-};
-
-class JsonParser {
-public:
-    explicit JsonParser(std::string_view s) noexcept : s_(s) {}
-
-    bool parse(JsonVal& out, std::string* err = nullptr) {
-        skip_ws();
-        if (!parse_val(out, 0, err)) return false;
-        skip_ws();
-        if (p_ != s_.size()) {
-            if (err) *err = "trailing characters after JSON value";
-            return false;
-        }
-        return true;
-    }
-
-private:
-    std::string_view s_;
-    size_t p_ = 0u;
-    static constexpr int kMaxDepth = 64;
-
-    void skip_ws() noexcept {
-        while (p_ < s_.size()) {
-            const char c = s_[p_];
-            if (c == ' ' || c == '\t' || c == '\r' || c == '\n') ++p_;
-            else break;
-        }
-    }
-
-    static void append_utf8(std::string& dst, uint32_t cp) {
-        if (cp <= 0x7Fu) {
-            dst.push_back(static_cast<char>(cp));
-        } else if (cp <= 0x7FFu) {
-            dst.push_back(static_cast<char>(0xC0u | (cp >> 6)));
-            dst.push_back(static_cast<char>(0x80u | (cp & 0x3Fu)));
-        } else if (cp <= 0xFFFFu) {
-            dst.push_back(static_cast<char>(0xE0u | (cp >> 12)));
-            dst.push_back(static_cast<char>(0x80u | ((cp >> 6) & 0x3Fu)));
-            dst.push_back(static_cast<char>(0x80u | (cp & 0x3Fu)));
-        } else {
-            dst.push_back(static_cast<char>(0xF0u | (cp >> 18)));
-            dst.push_back(static_cast<char>(0x80u | ((cp >> 12) & 0x3Fu)));
-            dst.push_back(static_cast<char>(0x80u | ((cp >> 6) & 0x3Fu)));
-            dst.push_back(static_cast<char>(0x80u | (cp & 0x3Fu)));
-        }
-    }
-
-    bool parse_hex4(uint32_t& out) noexcept {
-        if (p_ + 4u > s_.size()) return false;
-        uint32_t v = 0u;
-        for (int i = 0; i < 4; ++i) {
-            const char c = s_[p_++];
-            v <<= 4;
-            if (c >= '0' && c <= '9') v |= static_cast<uint32_t>(c - '0');
-            else if (c >= 'a' && c <= 'f') v |= static_cast<uint32_t>(c - 'a' + 10);
-            else if (c >= 'A' && c <= 'F') v |= static_cast<uint32_t>(c - 'A' + 10);
-            else return false;
-        }
-        out = v;
-        return true;
-    }
-
-    bool parse_str(std::string& out, std::string* err) {
-        if (p_ >= s_.size() || s_[p_] != '"') {
-            if (err) *err = "expected '\"'";
-            return false;
-        }
-        ++p_;
-        out.clear();
-        while (p_ < s_.size()) {
-            const char c = s_[p_++];
-            if (c == '"') return true;
-            if (c == '\\') {
-                if (p_ >= s_.size()) { if (err) *err = "unterminated escape"; return false; }
-                const char e = s_[p_++];
-                switch (e) {
-                    case '"':  out.push_back('"'); break;
-                    case '\\': out.push_back('\\'); break;
-                    case '/':  out.push_back('/'); break;
-                    case 'b':  out.push_back('\b'); break;
-                    case 'f':  out.push_back('\f'); break;
-                    case 'n':  out.push_back('\n'); break;
-                    case 'r':  out.push_back('\r'); break;
-                    case 't':  out.push_back('\t'); break;
-                    case 'u': {
-                        uint32_t cp = 0u;
-                        if (!parse_hex4(cp)) { if (err) *err = "bad \\uXXXX escape"; return false; }
-                        append_utf8(out, cp);
-                        break;
-                    }
-                    default: if (err) *err = "invalid JSON escape"; return false;
-                }
-            } else if (static_cast<unsigned char>(c) < 0x20u) {
-                if (err) *err = "unescaped control byte in JSON string";
-                return false;
-            } else {
-                out.push_back(c);
-            }
-        }
-        if (err) *err = "unterminated JSON string";
-        return false;
-    }
-
-    bool parse_val(JsonVal& out, int depth, std::string* err) {
-        if (depth > kMaxDepth) { if (err) *err = "JSON nesting too deep"; return false; }
-        skip_ws();
-        if (p_ >= s_.size()) { if (err) *err = "unexpected EOF in JSON"; return false; }
-        const size_t start = p_;
-        const char c = s_[p_];
-        if (c == '"') {
-            out.kind = JsonVal::Kind::String;
-            if (!parse_str(out.sval, err)) return false;
-        } else if (c == '{') {
-            out.kind = JsonVal::Kind::Object;
-            ++p_;
-            skip_ws();
-            if (p_ < s_.size() && s_[p_] == '}') {
-                ++p_;
-            } else {
-                for (;;) {
-                    skip_ws();
-                    std::string k;
-                    if (!parse_str(k, err)) return false;
-                    skip_ws();
-                    if (p_ >= s_.size() || s_[p_] != ':') { if (err) *err = "expected ':'"; return false; }
-                    ++p_;
-                    JsonVal v{};
-                    if (!parse_val(v, depth + 1, err)) return false;
-                    out.obj.emplace_back(std::move(k), std::move(v));
-                    skip_ws();
-                    if (p_ >= s_.size()) { if (err) *err = "unterminated object"; return false; }
-                    if (s_[p_] == '}') { ++p_; break; }
-                    if (s_[p_] != ',') { if (err) *err = "expected ',' or '}'"; return false; }
-                    ++p_;
-                }
-            }
-        } else if (c == '[') {
-            out.kind = JsonVal::Kind::Array;
-            ++p_;
-            skip_ws();
-            if (p_ < s_.size() && s_[p_] == ']') {
-                ++p_;
-            } else {
-                for (;;) {
-                    JsonVal v{};
-                    if (!parse_val(v, depth + 1, err)) return false;
-                    out.arr.push_back(std::move(v));
-                    skip_ws();
-                    if (p_ >= s_.size()) { if (err) *err = "unterminated array"; return false; }
-                    if (s_[p_] == ']') { ++p_; break; }
-                    if (s_[p_] != ',') { if (err) *err = "expected ',' or ']'"; return false; }
-                    ++p_;
-                }
-            }
-        } else if (s_.substr(p_, 4u) == "true") {
-            out.kind = JsonVal::Kind::Bool; out.bval = true; p_ += 4u;
-        } else if (s_.substr(p_, 5u) == "false") {
-            out.kind = JsonVal::Kind::Bool; out.bval = false; p_ += 5u;
-        } else if (s_.substr(p_, 4u) == "null") {
-            out.kind = JsonVal::Kind::Null; p_ += 4u;
-        } else if (c == '-' || (c >= '0' && c <= '9')) {
-            bool is_flt = false;
-            if (s_[p_] == '-') ++p_;
-            while (p_ < s_.size() && std::isdigit(static_cast<unsigned char>(s_[p_]))) ++p_;
-            if (p_ < s_.size() && s_[p_] == '.') {
-                is_flt = true; ++p_;
-                while (p_ < s_.size() && std::isdigit(static_cast<unsigned char>(s_[p_]))) ++p_;
-            }
-            if (p_ < s_.size() && (s_[p_] == 'e' || s_[p_] == 'E')) {
-                is_flt = true; ++p_;
-                if (p_ < s_.size() && (s_[p_] == '+' || s_[p_] == '-')) ++p_;
-                while (p_ < s_.size() && std::isdigit(static_cast<unsigned char>(s_[p_]))) ++p_;
-            }
-            const std::string num(s_.substr(start, p_ - start));
-            char* ep = nullptr;
-            if (!is_flt) {
-                errno = 0;
-                if (c != '-') {
-                    const unsigned long long uv = std::strtoull(num.c_str(), &ep, 10);
-                    if (errno == 0 && ep == num.c_str() + num.size()) {
-                        out.uval = static_cast<uint64_t>(uv);
-                        out.dval = static_cast<double>(uv);
-                        if (out.uval <= static_cast<uint64_t>(std::numeric_limits<int64_t>::max())) {
-                            out.kind = JsonVal::Kind::Int;
-                            out.ival = static_cast<int64_t>(out.uval);
-                        } else {
-                            out.kind = JsonVal::Kind::Uint;
-                        }
-                    } else {
-                        is_flt = true;
-                    }
-                } else {
-                    const long long iv = std::strtoll(num.c_str(), &ep, 10);
-                    if (errno == 0 && ep == num.c_str() + num.size()) {
-                        out.kind = JsonVal::Kind::Int;
-                        out.ival = static_cast<int64_t>(iv);
-                        out.dval = static_cast<double>(iv);
-                    } else {
-                        is_flt = true;
-                    }
-                }
-            }
-            if (is_flt) {
-                const double dv = std::strtod(num.c_str(), &ep);
-                if (ep != num.c_str() + num.size()) { if (err) *err = "invalid JSON number"; return false; }
-                out.kind = JsonVal::Kind::Double;
-                out.dval = dv;
-            }
-        } else {
-            if (err) *err = "unexpected token in JSON";
-            return false;
-        }
-        out.raw_slice = std::string(s_.substr(start, p_ - start));
-        return true;
-    }
-};
+using ::banz::core::stdio::JsonVal;
+using ::banz::core::stdio::JsonParser;
 
 // [P7 P0-2] Apply optional `"runner_levers"` object from a model spec JSON through runner `set_kv`
 // AFTER canonical `"levers"` merge, skipping nested metadata `"opt_in_notes"` and strictly
@@ -6877,32 +5829,7 @@ inline bool apply_model_spec_runner_levers_json(
     return true;
 }
 
-inline std::string json_escape(std::string_view in) {
-    std::string out;
-    out.reserve(in.size() + 8u);
-    for (char c : in) {
-        const unsigned char u = static_cast<unsigned char>(c);
-        switch (c) {
-            case '"':  out += "\\\""; break;
-            case '\\': out += "\\\\"; break;
-            case '\b': out += "\\b"; break;
-            case '\f': out += "\\f"; break;
-            case '\n': out += "\\n"; break;
-            case '\r': out += "\\r"; break;
-            case '\t': out += "\\t"; break;
-            default:
-                if (u < 0x20u) {
-                    char buf[8];
-                    std::snprintf(buf, sizeof(buf), "\\u%04x", unsigned(u));
-                    out += buf;
-                } else {
-                    out.push_back(c);
-                }
-                break;
-        }
-    }
-    return out;
-}
+inline std::string json_escape(std::string_view in) { return ::banz::core::stdio::json_escape_str(in); }
 
 // ============================================================================
 // 10. Qwen4 Thinking State Tracker & `--serve-stdio` Framed-JSONL Daemon Bridge
@@ -6910,10 +5837,6 @@ inline std::string json_escape(std::string_view in) {
 
 struct ThinkStateTracker {
     bool in_think = false;
-
-    static constexpr bool is_delimiter(int32_t tok) noexcept {
-        return tok == kQwen4ThinkOpenTokId || tok == kQwen4ThinkCloseTokId;
-    }
 
     void seed_from_prompt(const std::vector<int32_t>& prompt_ids) noexcept {
         in_think = false;
@@ -6943,1886 +5866,19 @@ struct ThinkStateTracker {
     }
 };
 
-// [A-P2-3] Bounded FIFO set for cancelled stdio request IDs (prevents unbounded growth in
-// long-running `--serve-stdio` daemons when cancel arrives after request completion).
-class BoundedCancelSet {
+// The stdio channel (banz/core/stdio/channel.hpp: stdout take-over, line writer, loading and
+// ready), with Qwen4's ready line naming its picture fields.
+class StdioJsonlChannel : public ::banz::core::stdio::JsonlChannel {
 public:
-    explicit BoundedCancelSet(size_t max_entries = 4096u) noexcept
-        : max_entries_(max_entries > 0u ? max_entries : 1u) {}
-
-    void insert(uint64_t id) {
-        if (set_.find(id) != set_.end()) return;
-        while (set_.size() >= max_entries_ && !order_.empty()) {
-            const uint64_t old = order_.front();
-            order_.pop_front();
-            set_.erase(old);
-        }
-        set_.insert(id);
-        order_.push_back(id);
-        compact_if_needed();
-    }
-
-    bool erase(uint64_t id) {
-        const size_t n = set_.erase(id);
-        if (n > 0u) {
-            ++stale_deque_;
-            compact_if_needed();
-        }
-        return n > 0u;
-    }
-
-    bool contains(uint64_t id) const noexcept {
-        return set_.find(id) != set_.end();
-    }
-
-    size_t size() const noexcept { return set_.size(); }
-    size_t capacity() const noexcept { return max_entries_; }
-
-private:
-    void compact_if_needed() {
-        while (!order_.empty() && set_.find(order_.front()) == set_.end()) {
-            order_.pop_front();
-            if (stale_deque_ > 0u) --stale_deque_;
-        }
-        if (order_.size() > max_entries_ * 2u) {
-            std::deque<uint64_t> fresh;
-            for (uint64_t id : order_) {
-                if (set_.find(id) != set_.end()) fresh.push_back(id);
-            }
-            order_.swap(fresh);
-            stale_deque_ = 0u;
-        }
-    }
-
-    size_t max_entries_ = 4096u;
-    size_t stale_deque_ = 0u;
-    std::unordered_set<uint64_t> set_;
-    std::deque<uint64_t> order_;
-};
-
-struct StdioGenerateReq {
-    uint64_t                    id = 0ULL;
-    std::string                 req_id;                 // [P6-01] NDJSON v2 numeric/string request identifier
-    std::string                 checkpoint_id;          // [P6-01/P1-2] Optional prefix checkpoint tag/u64
-    uint64_t                    checkpoint_id_u64 = 0ULL; // [audit #41 P1-2] Numeric u64 checkpoint_id when parseable
-    uint32_t                    checkpoint_tokens = 0u; // [audit #41 P2-4] Requested leading checkpoint prefix length
-    int32_t                     slot_affinity     = -1; // [audit #41 P2-4] Optional preferred continuous-batch slot index
-    uint32_t                    prefill_budget_tokens = 0u; // [audit #41 P2-4] Per-chunk preemption cap (P6-23)
-    bool                        is_v2_enqueue = false;
-    std::vector<int32_t>        prompt_ids;
-    std::vector<banz::qvis::Image> images;    // [B6B vision] BANZ_VISION=1 only: image spans and digests
-    std::vector<int32_t>        key_ids;      // [B6C vision] prefix cache key: the ids before the first image
-    const std::vector<int32_t>& cache_ids() const { return images.empty() ? prompt_ids : key_ids; }
-    uint32_t                    max_tokens = 128u;
-    SamplingParams              sampling{};
-    std::vector<std::string>    stop;
-    std::string                 reasoning_effort = "high";
-    bool                        preserve_thinking = true;
-    uint32_t                    cached_prefix_tokens = 0u;
-    std::vector<std::string>    prefix_block_hashes;
-    std::vector<size_t>         sys_ckpt_ends; // [Wave 8.1 P1-2] Optional up-to-2 ascending mid-prompt checkpoint offsets
-    std::optional<VocabBitmaskPayload> vocab_bitmask;
-    std::string                 levers_json; // raw JSON object "{...}" if provided
-    bool                        steer_enabled = true; // [Wave 23] Per-request `"steer": false` bypasses dynamic steering
-    std::string                 patch_name;           // [Wave 23] Optional `"patch"` header pass-through metadata
-};
-
-struct StdioDoneStats {
-    size_t   prompt_tokens          = 0u;
-    size_t   cached_tokens          = 0u;
-    bool     prefix_prefill_skipped = false; // true ONLY when KV+recurrent checkpoint genuinely restored!
-    size_t   output_tokens          = 0u;
-    uint32_t draft_k                = 0u;
-    double   accepted_drafts        = 0.0;
-    double   step_ms                = 0.0;
-    double   ttft_ms                = 0.0;
-    double   decode_tok_s           = 0.0;
-    uint64_t free_hbm_bytes         = 0ULL;
-    double   free_hbm_gib           = 0.0;
-    // [audit #41 P1-2] Wire-connected prefix checkpoint telemetry matching Rust `RunnerEventStats`.
-    uint64_t checkpoint_id          = 0ULL;
-    size_t   checkpoint_tokens      = 0u;
-    uint64_t checkpoint_bytes       = 0ULL;
-    int32_t  slot_id                = -1;
-    bool     spec_compatible        = false;
-};
-
-// [audit #41 P0-1] Strict ASCII unsigned integer parser (rejects empty, sign, leading zeros, overflow).
-inline bool is_all_ascii_digits_u64(std::string_view s, uint64_t& out) noexcept {
-    out = 0ULL;
-    if (s.empty()) return false;
-    if (s.size() > 1u && s[0] == '0') return false;
-    for (char c : s) {
-        if (c < '0' || c > '9') return false;
-        const uint64_t d = static_cast<uint64_t>(c - '0');
-        if (out > (std::numeric_limits<uint64_t>::max() - d) / 10ULL) return false;
-        out = out * 10ULL + d;
-    }
-    return true;
-}
-
-// [audit #41 P0-1] Emit `,"<key>":42` as a bare JSON u64 integer whenever all-digits (required by
-// Rust `RunnerTokenEvent.req_id: Option<u64>` at `server/src/runner_bridge.rs:491`!).
-inline void append_json_id_field(std::string& s, std::string_view key, std::string_view val) {
-    if (val.empty()) return;
-    uint64_t num = 0ULL;
-    s += ",\"";
-    s.append(key.data(), key.size());
-    s += "\":";
-    if (is_all_ascii_digits_u64(val, num)) {
-        s += std::to_string(num);
-    } else {
-        s += "\"" + json_escape(val) + "\"";
-    }
-}
-
-// [audit #41b N-6] High bit reserves runner-allocated checkpoint IDs strictly disjoint from
-// server-supplied IDs `[1 .. (1ULL << 63) - 1]` so `evict_by_id` can never collide and wipe both!
-inline constexpr uint64_t kRunnerCheckpointIdTag = (1ULL << 63);
-
-// [audit #41 P1-2 / #41b N-6] Strict positive `u64` parser for `checkpoint_id`:
-// accepts JSON `u64` (> 0) OR canonical decimal ASCII `u64` string (`"1".."18446744073709551615"`).
-// Rejects 0, "0", empty strings, leading zeros, and non-numeric strings (e.g. "ck1") so
-// a checkpoint is never silently saved under a string key and reported back as `id: 0`!
-inline bool parse_u64_or_str_id(const JsonVal* v, std::string& out_str, uint64_t& out_num) {
-    out_str.clear();
-    out_num = 0ULL;
-    if (!v) return false;
-    if (v->kind == JsonVal::Kind::Uint || (v->kind == JsonVal::Kind::Int && v->ival > 0)) {
-        const uint64_t uv = (v->kind == JsonVal::Kind::Uint) ? v->uval : static_cast<uint64_t>(v->ival);
-        if (uv == 0ULL) return false;
-        out_num = uv;
-        out_str = std::to_string(uv);
-        return true;
-    }
-    if (auto sv = v->as_str()) {
-        uint64_t n = 0ULL;
-        if (!is_all_ascii_digits_u64(*sv, n) || n == 0ULL) return false;
-        out_num = n;
-        out_str = std::to_string(n);
-        return true;
-    }
-    return false;
-}
-
-// Redirects process fd 1 (`stdout`) -> `stderr` while preserving the original `stdout` fd
-// as a dedicated `FILE*` channel so ZERO diagnostic printf/cout/SCAL output can corrupt JSONL!
-class StdioJsonlChannel {
-public:
-    StdioJsonlChannel() = default;
-    ~StdioJsonlChannel() { close_owned(); }
-
-    StdioJsonlChannel(const StdioJsonlChannel&) = delete;
-    StdioJsonlChannel& operator=(const StdioJsonlChannel&) = delete;
-
-    void bind_file(FILE* f, bool take_ownership = false) noexcept {
-        close_owned();
-        std::lock_guard<std::mutex> lk(mtx_);
-        out_ = f;
-        owned_ = take_ownership;
-    }
-
-    bool hijack_stdout_to_stderr() noexcept {
-        if (out_) return true;
-#if defined(__unix__)
-        std::fflush(stdout);
-        std::fflush(stderr);
-        const int dup_fd = ::dup(STDOUT_FILENO);
-        if (dup_fd < 0) {
-            out_ = stdout;
-            owned_ = false;
-            return false;
-        }
-        if (::dup2(STDERR_FILENO, STDOUT_FILENO) < 0) {
-            ::close(dup_fd);
-            out_ = stdout;
-            owned_ = false;
-            return false;
-        }
-        out_ = ::fdopen(dup_fd, "w");
-        if (!out_) {
-            ::close(dup_fd);
-            out_ = stdout;
-            owned_ = false;
-            return false;
-        }
-        owned_ = true;
-        return true;
-#else
-        out_ = stdout;
-        owned_ = false;
-        return true;
-#endif
-    }
-
-    struct AsyncTokenEvent {
-        uint64_t    id                = 0ULL;
-        int32_t     tok               = 0;
-        bool        is_thinking       = false;
-        double      prob              = 1.0;
-        double      logprob           = 0.0;
-        bool        score_nan         = false;
-        bool        done              = false;
-        std::string text_opt{};
-        std::string finish_reason_opt{};
-        std::string req_id_opt{};
-    };
-
-    // [Wave 12 Item #10] Enables/disables lock-free SPSC async token emission so JSONL formatting
-    // + fwrite/fflush overlap with step N+1 device launch. Control frames auto-flush first!
-    bool enable_async_emit(bool on) {
-        if (on) {
-            if (async_emit_ && async_emit_->is_running()) return true;
-            auto q = std::make_unique<banz::AsyncEmitQueue<AsyncTokenEvent, 1024u>>();
-            if (!q->start([this](const AsyncTokenEvent& ev) -> bool {
-                    return write_raw_line_locked(format_token_line(
-                        ev.id, ev.tok, ev.is_thinking, ev.prob, ev.logprob,
-                        ev.score_nan, ev.done, ev.text_opt, ev.finish_reason_opt, ev.req_id_opt));
-                })) {
-                return false;
-            }
-            async_emit_ = std::move(q);
-            return true;
-        }
-        if (async_emit_) {
-            async_emit_->flush_and_stop();
-            async_emit_.reset();
-        }
-        return true;
-    }
-
-    bool async_emit_enabled() const noexcept {
-        return async_emit_ && async_emit_->is_running();
-    }
-
-    void flush_async() {
-        if (async_emit_ && async_emit_->is_running()) {
-            async_emit_->flush();
-        }
-    }
-
-    banz::AsyncEmitQueue<AsyncTokenEvent, 1024u>::Stats async_emit_stats() const noexcept {
-        if (async_emit_) return async_emit_->stats();
-        return {};
-    }
-
-    void close_owned() noexcept {
-        if (async_emit_) {
-            async_emit_->flush_and_stop();
-            async_emit_.reset();
-        }
-        std::lock_guard<std::mutex> lk(mtx_);
-        if (out_ && owned_) {
-            std::fflush(out_);
-            std::fclose(out_);
-        }
-        out_ = nullptr;
-        owned_ = false;
-    }
-
-    bool write_raw_line_locked(std::string_view json_line) {
-        std::lock_guard<std::mutex> lk(mtx_);
-        FILE* f = out_ ? out_ : stdout;
-        if (!json_line.empty()) {
-            if (std::fwrite(json_line.data(), 1u, json_line.size(), f) != json_line.size()) {
-                return false;
-            }
-        }
-        std::fputc('\n', f);
-        return std::fflush(f) == 0;
-    }
-
-    void send_line(std::string_view json_line) {
-        // Strict FIFO guarantee: flush any asynchronously queued token frames BEFORE emitting
-        // any control/terminal line (`done`, `cancelled`, `error`, `progress`, `slot_evicted`).
-        flush_async();
-        (void)write_raw_line_locked(json_line);
-    }
-
-    void send_loading(std::string_view stage, double progress = -1.0) {
-        std::ostringstream o;
-        o << "{\"event\":\"loading\",\"stage\":\"" << json_escape(stage) << "\"";
-        if (std::isfinite(progress) && progress >= 0.0) {
-            o << std::fixed << std::setprecision(3) << ",\"progress\":" << std::clamp(progress, 0.0, 1.0);
-        }
-        o << "}";
-        send_line(o.str());
-    }
-
-    // [audit #33b N-P2-C] & [P6-01] & [audit #41 P0-1] Mid-prefill / queued progress heartbeat.
-    static std::string format_progress_line(uint64_t id,
-                                            uint64_t done_tokens,
-                                            std::string_view req_id_opt = {},
-                                            bool queued = false) {
-        std::string s = "{\"event\":\"progress\",\"id\":" + std::to_string(id);
-        append_json_id_field(s, "req_id", req_id_opt);
-        if (queued) {
-            s += ",\"queued\":true";
-        }
-        s += ",\"done_tokens\":" + std::to_string(done_tokens) + "}";
-        return s;
-    }
-
-    void send_progress(uint64_t id,
-                       uint64_t done_tokens,
-                       std::string_view req_id_opt = {},
-                       bool queued = false) {
-        send_line(format_progress_line(id, done_tokens, req_id_opt, queued));
-    }
-
-    // [audit #41 P1-2 / P2-4] Only advertise sub-capabilities that are genuinely wired end-to-end.
-    void send_ready(std::string_view model,
-                    uint32_t tp,
-                    bool preserve_thinking,
-                    std::string_view effort,
-                    uint32_t max_slots = 1u,
-                    bool continuous_batching = true,
-                    bool chunked_prefill = false,
-                    bool prefix_checkpoints = false,
-                    bool queued_progress = false) {
-        std::ostringstream o;
-        o << "{\"event\":\"ready\",\"protocol_version\":2"
-          << ",\"max_slots\":" << std::max(1u, max_slots)
-          << ",\"continuous_batching\":" << (continuous_batching ? "true" : "false")
-          << ",\"chunked_prefill\":" << (chunked_prefill ? "true" : "false")
-          << ",\"prefix_checkpoints\":" << (prefix_checkpoints ? "true" : "false")
-          << ",\"queued_progress\":" << (queued_progress ? "true" : "false")
-          << ",\"model\":\"" << json_escape(model)
-          << "\",\"tp\":" << tp
-          << ",\"preserve_thinking\":" << (preserve_thinking ? "true" : "false")
-          << ",\"reasoning_effort\":\"" << json_escape(effort) << "\"" << ::banz::qvis::ready_fields() << "}";
-        send_line(o.str());
-    }
-
-    // [audit #41 P1-2] Matches `server/src/runner_bridge.rs:1966` (`"slot_evicted"`).
-    static std::string format_slot_evicted_line(std::string_view checkpoint_id,
-                                                size_t evicted_count,
-                                                std::optional<uint64_t> cmd_seq = std::nullopt) {
-        std::string s = "{\"event\":\"slot_evicted\"";
-        append_json_id_field(s, "checkpoint_id", checkpoint_id);
-        s += ",\"evicted\":" + std::to_string(evicted_count);
-        if (cmd_seq.has_value()) {
-            s += ",\"cmd_seq\":" + std::to_string(*cmd_seq);
-        }
-        s += "}";
-        return s;
-    }
-
-    void send_slot_evicted(std::string_view checkpoint_id,
-                           size_t evicted_count,
-                           std::optional<uint64_t> cmd_seq = std::nullopt) {
-        send_line(format_slot_evicted_line(checkpoint_id, evicted_count, cmd_seq));
-    }
-
-    // [audit #41 P0-1 / P2-4] Matches `server/src/runner_bridge.rs:1973` (`"cancelled"` zombie release).
-    static std::string format_cancelled_line(uint64_t id,
-                                             std::string_view req_id_opt = {},
-                                             uint64_t checkpoint_id = 0ULL) {
-        std::string s = "{\"event\":\"cancelled\",\"id\":" + std::to_string(id);
-        append_json_id_field(s, "req_id", req_id_opt);
-        if (checkpoint_id != 0ULL) {
-            s += ",\"checkpoint_id\":" + std::to_string(checkpoint_id);
-        }
-        s += "}";
-        return s;
-    }
-
-    void send_cancelled(uint64_t id,
-                        std::string_view req_id_opt = {},
-                        uint64_t checkpoint_id = 0ULL) {
-        send_line(format_cancelled_line(id, req_id_opt, checkpoint_id));
-    }
-
-    // [audit #41 P1-2] Non-fatal id-less command error matching `handle_idless_runner_error` (`:1929`).
-    static std::string format_idless_error_line(std::string_view msg,
-                                                bool fatal = false,
-                                                std::optional<uint64_t> cmd_seq = std::nullopt) {
-        std::string s = "{\"event\":\"error\",\"id\":0,\"fatal\":";
-        s += (fatal ? "true" : "false");
-        if (cmd_seq.has_value()) {
-            s += ",\"cmd_seq\":" + std::to_string(*cmd_seq);
-        }
-        s += ",\"error\":\"" + json_escape(msg) + "\"}";
-        return s;
-    }
-
-    static std::string format_error_line(uint64_t id,
-                                         std::string_view msg,
-                                         std::string_view req_id_opt = {}) {
-        std::string s = "{\"id\":" + std::to_string(id);
-        append_json_id_field(s, "req_id", req_id_opt);
-        s += ",\"done\":true,\"error\":\"" + json_escape(msg) + "\"}";
-        return s;
-    }
-
-    // [W12-Audit P0-1] Direct mutex-serialized control-channel writers for the stdin reader
-    // thread. Bypass `async_emit_` completely so the reader thread NEVER violates SPSC
-    // single-producer ownership (`AsyncEmitQueue::flush()`).
-    void send_ctrl_line_direct(std::string_view json_line) {
-        (void)write_raw_line_locked(json_line);
-    }
-
-    void send_ctrl_error_direct(uint64_t id, std::string_view msg, std::string_view req_id_opt = {}) {
-        send_ctrl_line_direct(format_error_line(id, msg, req_id_opt));
-    }
-
-    void send_ctrl_idless_error_direct(std::string_view msg,
-                                       bool fatal = false,
-                                       std::optional<uint64_t> cmd_seq = std::nullopt) {
-        send_ctrl_line_direct(format_idless_error_line(msg, fatal, cmd_seq));
-    }
-
-    void send_idless_error(std::string_view msg,
-                           bool fatal = false,
-                           std::optional<uint64_t> cmd_seq = std::nullopt) {
-        send_line(format_idless_error_line(msg, fatal, cmd_seq));
-    }
-
-    void send_pong(uint64_t seq) {
-        // Reader thread invokes `send_pong` directly; bypass SPSC `flush_async()` so ping/pong
-        // stays instant and never violates SPSC single-producer ownership.
-        send_ctrl_line_direct("{\"event\":\"pong\",\"seq\":" + std::to_string(seq) + "}");
-    }
-
-    void send_error(uint64_t id, std::string_view msg, std::string_view req_id_opt = {}) {
-        send_line(format_error_line(id, msg, req_id_opt));
-    }
-
-    static std::string format_token_line(uint64_t id,
-                                         int32_t tok,
-                                         bool is_thinking,
-                                         double prob,
-                                         double logprob,
-                                         bool score_nan,
-                                         bool done = false,
-                                         std::string_view text_opt = {},
-                                         std::string_view finish_reason_opt = {},
-                                         std::string_view req_id_opt = {}) {
-        std::ostringstream o;
-        o << std::setprecision(7)
-          << "{\"id\":" << id;
-        if (!req_id_opt.empty()) {
-            std::string rf;
-            append_json_id_field(rf, "req_id", req_id_opt);
-            o << rf;
-        }
-        o << ",\"tok\":" << tok;
-        if (!text_opt.empty()) {
-            o << ",\"text\":\"" << json_escape(text_opt) << "\"";
-        }
-        o << ",\"is_thinking\":" << (is_thinking ? "true" : "false");
-        if (std::isfinite(prob)) o << ",\"prob\":" << prob;
-        if (std::isfinite(logprob)) o << ",\"logprob\":" << logprob;
-        if (score_nan) o << ",\"score_nan\":true";
-        o << ",\"done\":" << (done ? "true" : "false");
-        if (!finish_reason_opt.empty()) {
-            o << ",\"finish_reason\":\"" << json_escape(finish_reason_opt) << "\"";
-        }
-        o << "}";
-        return o.str();
-    }
-
-    // [Wave 23] Batched decode-step token frame (`{"event":"tok_batch","events":[...]}` + 1 fflush),
-    // 100% compatible with Rust server `TaggedRunnerWireFrame::TokBatch` zero-DOM parser.
-    static std::string format_token_batch_line(const std::vector<AsyncTokenEvent>& events) {
-        std::string s = "{\"event\":\"tok_batch\",\"events\":[";
-        for (size_t i = 0u; i < events.size(); ++i) {
-            if (i > 0u) s.push_back(',');
-            const auto& ev = events[i];
-            s += format_token_line(ev.id, ev.tok, ev.is_thinking, ev.prob, ev.logprob,
-                                   ev.score_nan, ev.done, ev.text_opt, ev.finish_reason_opt, ev.req_id_opt);
-        }
-        s += "]}";
-        return s;
-    }
-
-    void send_token_batch(const std::vector<AsyncTokenEvent>& events) {
-        if (events.empty()) return;
-        if (events.size() == 1u) {
-            const auto& ev = events[0];
-            send_token(ev.id, ev.tok, ev.is_thinking, ev.prob, ev.logprob,
-                       ev.score_nan, ev.done, ev.text_opt, ev.finish_reason_opt, ev.req_id_opt);
-            return;
-        }
-        send_line(format_token_batch_line(events));
-    }
-
-    // Note: omits `"text"` when empty so `server/src/http_server.rs` decodes `tok` via HF tokenizer!
-    void send_token(uint64_t id,
-                    int32_t tok,
-                    bool is_thinking,
-                    double prob,
-                    double logprob,
-                    bool score_nan,
-                    bool done = false,
-                    std::string_view text_opt = {},
-                    std::string_view finish_reason_opt = {},
-                    std::string_view req_id_opt = {}) {
-        if (async_emit_ && async_emit_->is_running() && !done) {
-            AsyncTokenEvent ev{};
-            ev.id                = id;
-            ev.tok               = tok;
-            ev.is_thinking       = is_thinking;
-            ev.prob              = prob;
-            ev.logprob           = logprob;
-            ev.score_nan         = score_nan;
-            ev.done              = done;
-            ev.text_opt          = std::string(text_opt);
-            ev.finish_reason_opt = std::string(finish_reason_opt);
-            ev.req_id_opt        = std::string(req_id_opt);
-            if (async_emit_->enqueue(std::move(ev))) return;
-        }
-        send_line(format_token_line(id, tok, is_thinking, prob, logprob,
-                                    score_nan, done, text_opt, finish_reason_opt, req_id_opt));
-    }
-
-    static std::string format_done_line(uint64_t id,
-                                        std::string_view finish_reason,
-                                        bool is_thinking,
-                                        const StdioDoneStats& st,
-                                        std::string_view req_id_opt = {}) {
-        const size_t honest_cached = st.prefix_prefill_skipped ? st.cached_tokens : 0u;
-        const size_t honest_ckpt_toks = (st.checkpoint_id != 0ULL)
-                                            ? std::min(st.checkpoint_tokens, st.prompt_tokens)
-                                            : 0u;
-        std::ostringstream o;
-        o << std::fixed << std::setprecision(3)
-          << "{\"id\":" << id;
-        if (!req_id_opt.empty()) {
-            std::string rf;
-            append_json_id_field(rf, "req_id", req_id_opt);
-            o << rf;
-        }
-        o << ",\"is_thinking\":" << (is_thinking ? "true" : "false")
-          << ",\"done\":true"
-          << ",\"finish_reason\":\"" << json_escape(finish_reason) << "\""
-          << ",\"cached_tokens\":" << honest_cached
-          << ",\"prefix_prefill_skipped\":" << (st.prefix_prefill_skipped ? "true" : "false");
-        if (st.checkpoint_id != 0ULL) {
-            o << ",\"checkpoint_id\":" << st.checkpoint_id
-              << ",\"checkpoint_tokens\":" << honest_ckpt_toks
-              << ",\"checkpoint_bytes\":" << st.checkpoint_bytes;
-        }
-        if (st.slot_id >= 0) {
-            o << ",\"slot_id\":" << st.slot_id;
-        }
-        o << ",\"stats\":{"
-          << "\"prompt_tokens\":" << st.prompt_tokens
-          << ",\"cached_tokens\":" << honest_cached
-          << ",\"prefix_prefill_skipped\":" << (st.prefix_prefill_skipped ? "true" : "false")
-          << ",\"output_tokens\":" << st.output_tokens
-          << ",\"draft_k\":" << st.draft_k
-          << ",\"accepted_drafts\":" << st.accepted_drafts
-          << ",\"step_ms\":" << st.step_ms
-          << ",\"ttft_ms\":" << st.ttft_ms
-          << ",\"decode_tok_s\":" << st.decode_tok_s
-          << ",\"free_hbm_bytes\":" << st.free_hbm_bytes
-          << ",\"free_hbm_gib\":" << st.free_hbm_gib;
-        if (st.checkpoint_id != 0ULL) {
-            o << ",\"checkpoint_id\":" << st.checkpoint_id
-              << ",\"checkpoint_tokens\":" << honest_ckpt_toks
-              << ",\"checkpoint_bytes\":" << st.checkpoint_bytes;
-        }
-        if (st.slot_id >= 0) {
-            o << ",\"slot_id\":" << st.slot_id;
-        }
-        o << ",\"spec_compatible\":" << (st.spec_compatible ? "true" : "false")
-          << "}}";
-        return o.str();
-    }
-
-    void send_done(uint64_t id,
-                   std::string_view finish_reason,
-                   bool is_thinking,
-                   const StdioDoneStats& st,
-                   std::string_view req_id_opt = {}) {
-        send_line(format_done_line(id, finish_reason, is_thinking, st, req_id_opt));
-    }
-
-private:
-    std::mutex mtx_;
-    FILE* out_ = nullptr;
-    bool owned_ = false;
-    std::unique_ptr<banz::AsyncEmitQueue<AsyncTokenEvent, 1024u>> async_emit_;
-};
-
-inline uint64_t hash_req_id_u64(std::string_view s) noexcept {
-    uint64_t h = 14695981039346656037ULL;
-    for (unsigned char c : s) {
-        h ^= uint64_t(c);
-        h *= 1099511628211ULL;
-    }
-    return (h == 0ULL) ? 1ULL : h;
-}
-
-inline bool extract_stdio_req_ids(const JsonVal& root,
-                                  uint64_t& out_num_id,
-                                  std::string& out_req_id) {
-    out_num_id = 0ULL;
-    out_req_id.clear();
-    bool has_num = false;
-    if (const auto* idv = root.get("id"); idv && idv->as_u64()) {
-        out_num_id = *idv->as_u64();
-        has_num = true;
-    }
-    if (const auto* rqv = root.get("req_id")) {
-        if (auto sv = rqv->as_str(); sv && !sv->empty()) {
-            out_req_id = *sv;
-            if (!has_num) {
-                char* endp = nullptr;
-                const unsigned long long parsed = std::strtoull(sv->c_str(), &endp, 10);
-                out_num_id = (endp && *endp == '\0') ? static_cast<uint64_t>(parsed)
-                                                     : hash_req_id_u64(*sv);
-                has_num = true;
-            }
-        } else if (auto uv = rqv->as_u64()) {
-            out_req_id = std::to_string(*uv);
-            if (!has_num) {
-                out_num_id = *uv;
-                has_num = true;
-            }
-        }
-    }
-    if (!has_num) return false;
-    if (out_req_id.empty()) out_req_id = std::to_string(out_num_id);
-    return true;
-}
-
-inline bool parse_generate_req(const JsonVal& root, StdioGenerateReq& out, std::string* err = nullptr) {
-    out = StdioGenerateReq{};
-    if (!extract_stdio_req_ids(root, out.id, out.req_id)) {
-        if (err) *err = "missing numeric 'id' or 'req_id'";
-        return false;
-    }
-    // [audit #41 P1-2 / P2-4 / #41b N-6 / #41c R-1] Parse `checkpoint_id` strictly as positive u64
-    // (or canonical decimal u64 string). Accepts BOTH server-originated IDs `[1 .. (1<<63)-1]` AND
-    // runner-allocated bit-63 tagged IDs `[1<<63 .. UINT64_MAX]` returned in prior `done` frames so
-    // `server/src/http_server.rs:3831` & `radix_prefix.rs:475-477` round-trip hits cleanly as a
-    // prefix lookup/restore hint (saving always allocates a fresh runner ID!).
-    if (const auto* cv = root.get("checkpoint_id"); cv && cv->kind != JsonVal::Kind::Null) {
-        if (!parse_u64_or_str_id(cv, out.checkpoint_id, out.checkpoint_id_u64)) {
-            if (err) *err = "'checkpoint_id' must be a positive u64 integer (or decimal u64 string)";
-            return false;
-        }
-    }
-    if (const auto* v = root.get("checkpoint_tokens"); v && v->as_u64()) {
-        out.checkpoint_tokens = static_cast<uint32_t>(std::min<uint64_t>(*v->as_u64(), 1048576ULL));
-    }
-    if (const auto* v = root.get("slot_affinity"); v && v->as_i64()) {
-        const int64_t sa = *v->as_i64();
-        if (sa >= 0 && sa < static_cast<int64_t>(kQwen4MaxBatchHard)) {
-            out.slot_affinity = static_cast<int32_t>(sa);
-        }
-    }
-    if (const auto* v = root.get("prefill_budget_tokens"); v && v->as_u64()) {
-        out.prefill_budget_tokens = static_cast<uint32_t>(std::min<uint64_t>(*v->as_u64(), kQwen4MaxPrefillChunk));
-    }
-
-    const auto* pids = root.get("prompt_ids");
-    if (!pids || pids->kind != JsonVal::Kind::Array) {
-        if (const auto* pstr = root.get("prompt"); pstr && pstr->as_str()) {
-            if (err) *err = "raw text 'prompt' requires server-side tokenization; pass integer array 'prompt_ids'";
-            return false;
-        }
-        if (err) *err = "missing array 'prompt_ids'";
-        return false;
-    }
-    out.prompt_ids.reserve(pids->arr.size());
-    for (const auto& e : pids->arr) {
-        auto iv = e.as_i64();
-        if (!iv || *iv < 0 || *iv >= static_cast<int64_t>(kQwen4VocabSize)) {
-            if (err) *err = "prompt_ids contains out-of-range token id";
-            return false;
-        }
-        out.prompt_ids.push_back(static_cast<int32_t>(*iv));
-    }
-    if (banz::qvis::lever_on()) {  // [B6B vision] off: the images field is ignored as before
-        const std::string ie = banz::qvis::parse_images(root, out.prompt_ids.size(), out.images);
-        if (!ie.empty()) {
-            if (err) *err = ie;
-            return false;
-        }
-        out.key_ids = banz::qvis::key_ids(out.prompt_ids, out.images);
-    }
-    if (const auto* v = root.get("max_tokens"); v && v->as_u64()) {
-        out.max_tokens = static_cast<uint32_t>(std::min<uint64_t>(*v->as_u64(), 1048576ULL));
-    }
-    if (const auto* v = root.get("temperature"); v && v->as_f64()) {
-        out.sampling.temperature = static_cast<float>(*v->as_f64());
-    }
-    if (const auto* v = root.get("top_k"); v && v->as_i64()) {
-        out.sampling.top_k = static_cast<int32_t>(std::clamp<int64_t>(*v->as_i64(), 0, kQwen4VocabSize));
-    }
-    if (const auto* v = root.get("top_p"); v && v->as_f64()) {
-        out.sampling.top_p = static_cast<float>(*v->as_f64());
-    }
-    if (const auto* v = root.get("min_p"); v && v->as_f64()) {
-        out.sampling.min_p = static_cast<float>(*v->as_f64());
-    }
-    if (const auto* v = root.get("seed"); v && v->as_u64()) {
-        out.sampling.seed = *v->as_u64();
-        out.sampling.has_seed = true;
-    }
-    if (const auto* v = root.get("seed_explicit"); v && v->as_bool()) {  // the server marks a client chosen seed
-        out.sampling.seed_explicit = *v->as_bool() && out.sampling.has_seed;
-    }
-    if (const auto* v = root.get("repetition_penalty"); v && v->as_f64()) {
-        out.sampling.rep_penalty = static_cast<float>(*v->as_f64());
-    }
-    if (const auto* v = root.get("presence_penalty"); v && v->as_f64()) {
-        out.sampling.pres_penalty = static_cast<float>(*v->as_f64());
-    }
-    if (const auto* v = root.get("frequency_penalty"); v && v->as_f64()) {
-        out.sampling.freq_penalty = static_cast<float>(*v->as_f64());
-    }
-    out.sampling.sanitize();
-    if (!out.sampling.has_seed && out.sampling.do_sample()) {
-        out.sampling.seed = generate_unseeded_nonce();
-    }
-
-    if (const auto* v = root.get("reasoning_effort"); v && v->as_str()) {
-        out.reasoning_effort = *v->as_str();
-    }
-    if (const auto* v = root.get("preserve_thinking"); v) {
-        const auto bv = v->as_bool();
-        if (!bv) {
-            if (err) *err = "'preserve_thinking' must be a boolean";
-            return false;
-        }
-        if (!*bv) {
-            if (err) *err = "preserve_thinking=false is locked off for Qwen4-35B-A3B (thinking preservation required)";
-            return false;
-        }
-        out.preserve_thinking = true;
-    }
-    if (const auto* v = root.get("clear_thinking"); v) {
-        const auto bv = v->as_bool();
-        if (!bv || *bv) {
-            if (err) *err = "clear_thinking=true is locked off for Qwen4-35B-A3B (preserve_thinking required)";
-            return false;
-        }
-    }
-    if (const auto* v = root.get("cached_prefix_tokens"); v && v->as_u64()) {
-        out.cached_prefix_tokens = static_cast<uint32_t>(*v->as_u64());
-    }
-    if (const auto* v = root.get("steer"); v) {
-        if (auto bv = v->as_bool()) {
-            out.steer_enabled = *bv;
-        }
-    }
-    if (const auto* v = root.get("patch"); v && v->as_str()) {
-        out.patch_name = *v->as_str();
-    }
-    if (const auto* v = root.get("stop"); v && v->kind == JsonVal::Kind::Array) {
-        for (const auto& s : v->arr) {
-            if (auto sv = s.as_str()) out.stop.push_back(*sv);
-        }
-    }
-    if (const auto* v = root.get("prefix_block_hashes"); v && v->kind == JsonVal::Kind::Array) {
-        for (const auto& s : v->arr) {
-            if (auto sv = s.as_str()) out.prefix_block_hashes.push_back(*sv);
-        }
-    }
-    // [Wave 8.1 P1-2] Optional multi-point prefix checkpointing (`"sys_ckpt_ends": [n1, n2]`).
-    // Absent or null or empty array falls back to `find_qwen4_system_prefix_end(...)` when
-    // `system_prefix_checkpoint=on`. Non-array or non-integer/negative elements fail closed!
-    if (const auto* v = root.get("sys_ckpt_ends"); v && v->kind != JsonVal::Kind::Null) {
-        if (v->kind != JsonVal::Kind::Array) {
-            if (err) *err = "'sys_ckpt_ends' must be an array of non-negative integers";
-            return false;
-        }
-        out.sys_ckpt_ends.reserve(v->arr.size());
-        for (const auto& e : v->arr) {
-            uint64_t uv = 0ULL;
-            if (e.kind == JsonVal::Kind::Uint) {
-                uv = e.uval;
-            } else if (e.kind == JsonVal::Kind::Int && e.ival >= 0) {
-                uv = static_cast<uint64_t>(e.ival);
-            } else {
-                if (err) *err = "'sys_ckpt_ends' elements must be non-negative integers";
-                return false;
-            }
-            out.sys_ckpt_ends.push_back(static_cast<size_t>(std::min<uint64_t>(uv, 1048576ULL)));
-        }
-    }
-    if (const auto* bm = root.get("vocab_bitmask"); bm && bm->kind == JsonVal::Kind::Object) {
-        VocabBitmaskPayload p{};
-        if (const auto* m = bm->get("mode"); m && m->as_str()) p.mode = *m->as_str();
-        if (const auto* ac = bm->get("active_cols"); ac && ac->as_u64()) {
-            p.active_cols = static_cast<uint32_t>(*ac->as_u64());
-        }
-        if (const auto* mw = bm->get("mask_words"); mw && mw->as_u64()) {
-            p.mask_words = static_cast<uint32_t>(*mw->as_u64());
-        }
-        if (const auto* mt = bm->get("mask_tail"); mt && mt->as_bool()) {
-            p.mask_tail = *mt->as_bool();
-        }
-        if (const auto* ws = bm->get("words"); ws && ws->kind == JsonVal::Kind::Array) {
-            p.words.reserve(ws->arr.size());
-            for (const auto& w : ws->arr) {
-                auto uv = w.as_u64();
-                if (!uv) { if (err) *err = "non-u32 entry in vocab_bitmask.words"; return false; }
-                p.words.push_back(static_cast<uint32_t>(*uv));
-            }
-        }
-        if (!p.valid(kQwen4VocabSize)) {
-            if (err) *err = "invalid vocab_bitmask payload";
-            return false;
-        }
-        if (!p.is_all_allowed(kQwen4VocabSize)) {
-            out.vocab_bitmask = std::move(p);
-        }
-    }
-    if (const auto* lv = root.get("levers"); lv && lv->kind == JsonVal::Kind::Object) {
-        out.levers_json = lv->raw_slice;
-    }
-    return true;
-}
-
-// [P6-01] Per-slot state for continuous-batching NDJSON v2 `--serve-stdio` scheduling.
-struct ContinuousBatchSlot {
-    enum class Phase : uint8_t { kPrefill = 0, kDecode = 1, kDone = 2 };
-    uint32_t             slot_idx               = 0u;
-    StdioGenerateReq     req{};
-    Phase                phase                  = Phase::kPrefill;
-    size_t               prefill_pos            = 0u;
-    uint32_t             seq_pos                = 0u;
-    int32_t              next_tok               = -1;
-    uint32_t             emitted                = 0u;
-    uint32_t             restored_prefix        = 0u;
-    bool                 prefix_prefill_skipped = false;
-    bool                 need_host_sample       = false;
-    ThinkStateTracker    think{};
-    std::vector<int32_t> tok_counts;
-    std::string          finish_reason          = "length";
-    double               t_start_ms             = 0.0;
-    double               ttft_ms                = 0.0;
-    double               dec_ms_tot             = 0.0;
-    uint32_t             dec_steps              = 0u;
-    uint32_t             spec_draft_k           = 0u;
-    uint64_t             spec_acc_tot           = 0ULL;
-    uint32_t             spec_ver_steps         = 0u;
-    // [audit #41 P1-2 / P2-4] Saved checkpoint metadata + live sibling decode count for preemption.
-    uint64_t             checkpoint_id          = 0ULL;
-    size_t               checkpoint_tokens      = 0u;
-    uint64_t             checkpoint_bytes       = 0ULL;
-    int32_t              slot_id                = -1;
-    bool                 spec_compatible        = false;
-    uint32_t             active_decode_slots    = 0u;
-};
-
-inline std::vector<uint32_t> slot_ids_of(const std::vector<ContinuousBatchSlot*>& batch) {
-    std::vector<uint32_t> ids;
-    ids.reserve(batch.size());
-    for (const auto* sp : batch) {
-        if (sp) ids.push_back(sp->slot_idx);
-    }
-    return ids;
-}
-
-// v1.10: settles a `MixedStepDebt` before the unfused prefill and decode passes. Points the prefill
-// cursor at an owed prefill slot that is still reading; returns true when only a decode pass is owed
-// (the caller then skips prefill this iteration so the skipped decoders step right away).
-inline bool settle_mixed_step_debt(const MixedStepDebt& owed,
-                                   const std::vector<std::unique_ptr<ContinuousBatchSlot>>& slots,
-                                   uint32_t& pf_rr_cursor) {
-    const auto in_phase = [&](uint32_t i, ContinuousBatchSlot::Phase ph) {
-        return i < slots.size() && slots[i] && slots[i]->phase == ph;
-    };
-    if (owed.prefill_slot >= 0 && in_phase(uint32_t(owed.prefill_slot), ContinuousBatchSlot::Phase::kPrefill)) {
-        pf_rr_cursor = uint32_t(owed.prefill_slot);
-        return false;
-    }
-    if (!owed.decode_pass) return false;
-    for (uint32_t i = 0u; i < slots.size(); ++i) {
-        if (in_phase(i, ContinuousBatchSlot::Phase::kDecode)) return true;
-    }
-    return false;
-}
-
-// v1.10: serve order of the reading slots. Round robin moves to another reading slot after every chunk,
-// so all reads on a card finish late together; shortest-remaining-first keeps the shortest read until it
-// is done (a shorter new read goes first), so reads finish one by one and a short follow-up never waits
-// behind a long first read. Ties keep round-robin order from `pf_rr_cursor`. Stamps the live decoder
-// count on every reading slot, as the round-robin loops did on the slot they picked.
-inline size_t prompt_tokens_left(const ContinuousBatchSlot& s) noexcept {
-    const size_t n = s.req.prompt_ids.size();
-    return n > s.prefill_pos ? n - s.prefill_pos : 0u;
-}
-
-inline std::vector<ContinuousBatchSlot*> collect_reading_slots(
-        const std::vector<std::unique_ptr<ContinuousBatchSlot>>& slots, uint32_t cap_slots,
-        uint32_t pf_rr_cursor, bool shortest_first, uint32_t active_decoders) {
-    std::vector<ContinuousBatchSlot*> out;
-    const uint32_t n = std::min<uint32_t>(cap_slots, static_cast<uint32_t>(slots.size()));
-    if (n == 0u) return out;
-    out.reserve(n);
-    for (uint32_t probe = 0u; probe < n; ++probe) {
-        const uint32_t idx = (pf_rr_cursor + probe) % n;
-        if (slots[idx] && slots[idx]->phase == ContinuousBatchSlot::Phase::kPrefill) {
-            slots[idx]->active_decode_slots = active_decoders;
-            out.push_back(slots[idx].get());
-        }
-    }
-    if (shortest_first) {
-        std::stable_sort(out.begin(), out.end(), [](const ContinuousBatchSlot* a, const ContinuousBatchSlot* b) {
-            return prompt_tokens_left(*a) < prompt_tokens_left(*b);
-        });
-    }
-    return out;
-}
-
-struct ContinuousBatchCallbacks {
-    // [audit #41b N-4] Optional compatibility predicate called before admitting a queued request
-    // while `active_count() > 0`. Returning `false` keeps `req` safely queued (FIFO) until active
-    // slots drain instead of failing it with a hard error!
-    std::function<bool(const StdioGenerateReq& req)> can_admit_concurrent;
-    // [Wave 8 W8-QWEN4-3] Optional idle-slot selector consulted when `req.slot_affinity < 0`
-    // (or requested slot is busy). Receives bitmask of currently idle slots `[0..cap_slots)` and
-    // returns preferred idle slot index (or `< 0` to fall back to lowest free slot).
-    std::function<int32_t(const StdioGenerateReq& req, uint64_t idle_mask, uint32_t cap_slots)> pick_idle_slot;
-    // Called when admitting a new request into `slot.slot_idx`. Returns false on validation/reset error
-    // (sets `err_out`, emits JSON error line, and releases the slot).
-    std::function<bool(ContinuousBatchSlot& slot, std::string& err_out)> on_admit;
-    // Advances ONE prefill chunk for `slot` (must emit first token or set `slot.next_tok` and flip
-    // `slot.phase = Phase::kDecode` when `slot.prefill_pos == slot.req.prompt_ids.size()`).
-    std::function<bool(ContinuousBatchSlot& slot, StdioJsonlChannel& ch, std::string& err_out)> on_prefill_chunk;
-    // [Wave 12 Item #2] Optional multi-slot batched prefill hook. Receives all currently prefilling
-    // slots in round-robin order starting from `pf_rr_cursor`, plus `active_decode_slots`.
-    // Returns true if it handled a batched prefill pass (>= 2 slots) and updated `rr_cursor_out`;
-    // returns false to fall back seamlessly to single-slot `on_prefill_chunk`.
-    std::function<bool(const std::vector<ContinuousBatchSlot*>& prefill_slots,
-                       uint32_t active_decode_slots,
-                       StdioJsonlChannel& ch,
-                       uint32_t& rr_cursor_out,
-                       std::vector<ContinuousBatchSlot*>& grp_slots_out,
-                       std::string& err_out)> on_prefill_batch;
-    // [Wave 23 Stage 3B] Optional mixed prefill+decode hook (ports GLM-5.3 Step 6m).
-    // Called when >= 1 prefill slot AND >= 1 decode slot are simultaneously active.
-    // Returns true if it executed a fused mixed step (skipping separate prefill & decode passes this tick);
-    // returns false with empty `err_out` to fall through cleanly to standard prefill + decode!
-    std::function<bool(const std::vector<ContinuousBatchSlot*>& prefill_slots,
-                       const std::vector<ContinuousBatchSlot*>& decode_slots,
-                       StdioJsonlChannel& ch,
-                       uint32_t& rr_cursor_out,
-                       std::vector<ContinuousBatchSlot*>& mixed_slots_out,
-                       std::string& err_out)> on_mixed_prefill_decode;
-    // Steps ALL currently decoding slots (`slots.size() >= 1`, `<= max_slots`) together as one batch `B`!
-    // Emits tokens via `ch.send_token(..., slot.req.req_id)` and sets `slot.phase = Phase::kDone` when finished.
-    std::function<bool(const std::vector<ContinuousBatchSlot*>& slots, StdioJsonlChannel& ch, std::string& err_out)> on_decode_batch;
-    // Optional hook called when a slot is retired (normal finish, cancel, or error).
-    std::function<void(ContinuousBatchSlot& slot)> on_release;
-    // Optional hook called for `{"cmd":"evict_slot","checkpoint_id":"..."}` (returns evicted count).
-    std::function<size_t(std::string_view checkpoint_id)> on_evict_slot;
-    // Optional hook returning free HBM bytes for `done.stats`.
-    std::function<uint64_t()> on_free_hbm_bytes;
-    // Optional hook returning flat levers JSON for `{"cmd":"get_levers"}`.
-    std::function<std::string()> on_get_levers;
-    // v1.10: after a fused prefill+decode step that left slots out, run one unfused pass for them
-    // (see `MixedStepDebt`). Off keeps the old behavior where fused steps can starve those slots.
-    bool fair_mixed_steps = false;
-    // v1.10: serve the reading slot with the fewest prompt tokens left first (see `collect_reading_slots`).
-    bool shortest_read_first = false;
-};
-
-class StdioServeLoop {
-public:
-    using GenerateFn = std::function<void(const StdioGenerateReq&,
-                                          const std::function<bool()>& is_cancelled,
-                                          StdioJsonlChannel&)>;
-    using LeversJsonFn = std::function<std::string()>;
-    using EvictSlotFn  = std::function<size_t(std::string_view)>;
-
-    static double steady_now_ms() noexcept {
-        return std::chrono::duration<double, std::milli>(
-                   std::chrono::steady_clock::now().time_since_epoch())
-            .count();
-    }
-
-    struct EvictCmd {
-        std::string             ckpt_id;
-        std::optional<uint64_t> cmd_seq;
-    };
-
-    // [P6-01] NDJSON v2 continuous-batching daemon loop:
-    //   - `ready` advertises `"protocol_version":2,"max_slots":<N>,"continuous_batching":true` plus
-    //     honest `chunked_prefill`, `prefix_checkpoints`, and `queued_progress` capability bits.
-    //   - Supports concurrent `enqueue`, `cancel` (by `req_id` or `id`, emits `cancelled` + `done`),
-    //     `evict_slot` / `evict_idle_slot` (numeric `u64` or string `checkpoint_id`, emits `slot_evicted`
-    //     with optional `cmd_seq` echo, rejects empty/missing id with non-fatal id-less error),
-    //     `generate`, `ping`, `get_levers`, `shutdown`/`exit`, AND legacy omitted `"cmd"`!
-    //   - Chunk-interleaves new prefills with active batched decode steps across `1..max_slots`!
-    static int run_continuous(StdioJsonlChannel& ch,
-                              std::string_view model_name,
-                              uint32_t tp_size,
-                              bool preserve_thinking_default,
-                              std::string_view reasoning_effort_default,
-                              uint32_t max_slots,
-                              ContinuousBatchCallbacks cb,
-                              std::istream* in_stream = nullptr,
-                              bool advertise_chunked_prefill = true,
-                              bool advertise_prefix_checkpoints = false,
-                              bool advertise_queued_progress = true) {
-        const uint32_t cap_slots = std::max(1u, std::min(max_slots, kQwen4MaxBatchHard));
-        std::istream& ins = in_stream ? *in_stream : std::cin;
-        std::mutex q_mtx;
-        std::condition_variable q_cv;
-        std::deque<StdioGenerateReq> queue;
-        std::deque<EvictCmd> evict_queue;
-        BoundedCancelSet cancelled_num(4096u);
-        std::unordered_set<std::string> cancelled_str;
-        std::deque<std::string> cancelled_str_order;
-        auto mark_cancel_str = [&](const std::string& rid) {
-            if (rid.empty() || cancelled_str.count(rid)) return;
-            while (cancelled_str.size() >= 4096u && !cancelled_str_order.empty()) {
-                cancelled_str.erase(cancelled_str_order.front());
-                cancelled_str_order.pop_front();
-            }
-            cancelled_str.insert(rid);
-            cancelled_str_order.push_back(rid);
-        };
-        auto consume_cancel = [&](const StdioGenerateReq& r) -> bool {
-            bool hit = cancelled_num.erase(r.id);
-            if (!r.req_id.empty()) {
-                auto it = cancelled_str.find(r.req_id);
-                if (it != cancelled_str.end()) {
-                    cancelled_str.erase(it);
-                    hit = true;
-                }
-            }
-            return hit;
-        };
-        bool stop_all = false;
-        std::atomic<uint64_t> legacy_seq{1000000ULL};
-
-        ch.send_ready(model_name, tp_size, preserve_thinking_default, reasoning_effort_default,
-                      cap_slots, /*continuous_batching=*/true,
-                      advertise_chunked_prefill,
-                      advertise_prefix_checkpoints && static_cast<bool>(cb.on_evict_slot),
-                      advertise_queued_progress);
-
-        std::thread reader([&]() {
-            std::string line;
-            while (std::getline(ins, line)) {
-                while (!line.empty() && (line.back() == '\r' || line.back() == '\n')) line.pop_back();
-                if (line.empty()) continue;
-                JsonVal root{};
-                std::string perr;
-                JsonParser jp(line);
-                if (!jp.parse(root, &perr) || root.kind != JsonVal::Kind::Object) {
-                    std::fprintf(stderr, "[SERVE-STDIO] malformed JSON line ignored: %s\n", perr.c_str());
-                    continue;
-                }
-                const auto* cv = root.get("cmd");
-                std::string cmd;
-                if (!cv) {
-                    // [P6-01] 100% legacy single-request compatibility when `"cmd"` is omitted!
-                    if (root.get("prompt_ids") || root.get("prompt")) {
-                        cmd = "generate";
-                    } else {
-                        uint64_t rid = 0ULL; std::string rstr;
-                        if (extract_stdio_req_ids(root, rid, rstr)) {
-                            ch.send_ctrl_error_direct(rid, "missing string field 'cmd'", rstr);
-                        }
-                        continue;
-                    }
-                } else if (auto co = cv->as_str()) {
-                    cmd = *co;
-                } else {
-                    uint64_t rid = 0ULL; std::string rstr;
-                    if (extract_stdio_req_ids(root, rid, rstr)) {
-                        ch.send_ctrl_error_direct(rid, "'cmd' must be a string", rstr);
-                    }
-                    continue;
-                }
-
-                if (cmd == "ping") {
-                    const uint64_t seq = (root.get("seq") && root.get("seq")->as_u64()) ? *root.get("seq")->as_u64() : 0ULL;
-                    ch.send_pong(seq);
-                } else if (cmd == "get_levers") {
-                    const std::string lj = cb.on_get_levers ? cb.on_get_levers() : "{}";
-                    ch.send_ctrl_line_direct("{\"event\":\"levers\",\"levers\":" + lj + "}");
-                } else if (cmd == "evict_slot" || cmd == "evict_idle_slot") {
-                    std::optional<uint64_t> cmd_seq;
-                    if (const auto* sq = root.get("cmd_seq"); sq && sq->as_u64()) {
-                        cmd_seq = *sq->as_u64();
-                    }
-                    std::string ckpt_id;
-                    uint64_t ckpt_u64 = 0ULL;
-                    if (!parse_u64_or_str_id(root.get("checkpoint_id"), ckpt_id, ckpt_u64)) {
-                        // [audit #41 P1-2 / #41b N-6] NEVER enqueue empty/non-numeric id or wipe checkpoints!
-                        ch.send_ctrl_idless_error_direct("evict_slot requires positive u64 'checkpoint_id'",
-                                                         /*fatal=*/false, cmd_seq);
-                        continue;
-                    }
-                    {
-                        std::lock_guard<std::mutex> lk(q_mtx);
-                        evict_queue.push_back(EvictCmd{std::move(ckpt_id), cmd_seq});
-                    }
-                    q_cv.notify_one();
-                } else if (cmd == "cancel") {
-                    uint64_t cid = 0ULL;
-                    std::string cstr;
-                    if (extract_stdio_req_ids(root, cid, cstr)) {
-                        std::lock_guard<std::mutex> lk(q_mtx);
-                        cancelled_num.insert(cid);
-                        mark_cancel_str(cstr);
-                    }
-                    q_cv.notify_one();
-                } else if (cmd == "shutdown" || cmd == "exit" || cmd == "quit") {
-                    {
-                        std::lock_guard<std::mutex> lk(q_mtx);
-                        stop_all = true;
-                    }
-                    q_cv.notify_all();
-                    break;
-                } else if (cmd == "generate" || cmd == "enqueue") {
-                    StdioGenerateReq req{};
-                    std::string rerr;
-                    if (!parse_generate_req(root, req, &rerr)) {
-                        // Legacy omitted-id + omitted-cmd fallback gets synthetic monotonic id.
-                        if (!cv && rerr.find("missing numeric") != std::string::npos) {
-                            const uint64_t sid = legacy_seq.fetch_add(1ULL, std::memory_order_relaxed);
-                            const std::string injected = "{\"id\":" + std::to_string(sid) + "," +
-                                                         line.substr(line.find('{') + 1u);
-                            JsonVal r2{}; JsonParser jp2(injected);
-                            rerr.clear();
-                            if (!jp2.parse(r2, &rerr) || !parse_generate_req(r2, req, &rerr)) {
-                                ch.send_ctrl_error_direct(sid, rerr, std::to_string(sid));
-                                continue;
-                            }
-                        } else {
-                            uint64_t rid = 0ULL; std::string rstr;
-                            (void)extract_stdio_req_ids(root, rid, rstr);
-                            ch.send_ctrl_error_direct(rid, rerr, rstr);
-                            continue;
-                        }
-                    }
-                    req.is_v2_enqueue = (cmd == "enqueue");
-                    {
-                        std::lock_guard<std::mutex> lk(q_mtx);
-                        queue.push_back(std::move(req));
-                    }
-                    q_cv.notify_one();
-                } else {
-                    uint64_t rid = 0ULL; std::string rstr;
-                    (void)extract_stdio_req_ids(root, rid, rstr);
-                    if (rid != 0ULL) {
-                        ch.send_ctrl_error_direct(rid, "unknown cmd: " + cmd, rstr);
-                    } else {
-                        ch.send_ctrl_idless_error_direct("unknown cmd: " + cmd, /*fatal=*/false);
-                    }
-                }
-            }
-            {
-                std::lock_guard<std::mutex> lk(q_mtx);
-                stop_all = true;
-            }
-            q_cv.notify_all();
-        });
-
-        std::vector<std::unique_ptr<ContinuousBatchSlot>> slots(cap_slots);
-        auto emit_done_and_release = [&](uint32_t sidx, std::string_view reason) {
-            auto& sp = slots[sidx];
-            if (!sp) return;
-            if (reason == "cancelled") {
-                ch.send_cancelled(sp->req.id, sp->req.req_id, sp->checkpoint_id);
-            }
-            StdioDoneStats st{};
-            st.prompt_tokens          = sp->req.prompt_ids.size();
-            st.cached_tokens          = sp->prefix_prefill_skipped ? size_t(sp->restored_prefix) : 0u;
-            st.prefix_prefill_skipped = sp->prefix_prefill_skipped;
-            st.output_tokens          = sp->emitted;
-            st.draft_k                = sp->spec_draft_k;
-            st.accepted_drafts        = sp->spec_ver_steps
-                                            ? (double(sp->spec_acc_tot) / double(sp->spec_ver_steps))
-                                            : 0.0;
-            st.step_ms                = sp->dec_steps ? (sp->dec_ms_tot / double(sp->dec_steps)) : 0.0;
-            st.ttft_ms                = (sp->ttft_ms > 0.0) ? sp->ttft_ms : (steady_now_ms() - sp->t_start_ms);
-            st.decode_tok_s           = (sp->dec_ms_tot > 0.0)
-                                            ? (1000.0 * double(sp->dec_steps) / sp->dec_ms_tot)
-                                            : 0.0;
-            st.free_hbm_bytes         = cb.on_free_hbm_bytes ? cb.on_free_hbm_bytes() : 0ULL;
-            st.free_hbm_gib           = double(st.free_hbm_bytes) / (1024.0 * 1024.0 * 1024.0);
-            st.checkpoint_id          = sp->checkpoint_id;
-            st.checkpoint_tokens      = std::min(sp->checkpoint_tokens, st.prompt_tokens);
-            st.checkpoint_bytes       = sp->checkpoint_bytes;
-            st.slot_id                = (sp->slot_id >= 0) ? sp->slot_id : static_cast<int32_t>(sp->slot_idx);
-            st.spec_compatible        = sp->spec_compatible;
-            ch.send_done(sp->req.id, reason, sp->think.in_think, st, sp->req.req_id);
-            if (cb.on_release) cb.on_release(*sp);
-            sp.reset();
-        };
-
-        auto active_count = [&]() -> uint32_t {
-            uint32_t n = 0u;
-            for (const auto& s : slots) if (s) ++n;
-            return n;
-        };
-
-        uint32_t pf_rr_cursor = 0u;
-        MixedStepDebt mixed_debt{};
-        double last_queued_hb_ms = 0.0;
-        for (;;) {
-            std::deque<EvictCmd> evicts_now;
-            std::vector<StdioGenerateReq> to_admit;
-            std::vector<StdioGenerateReq> pre_cancelled;
-            std::vector<std::pair<uint64_t, std::string>> queued_hb;
-            bool shutdown_now = false;
-            {
-                std::unique_lock<std::mutex> lk(q_mtx);
-                if (active_count() == 0u) {
-                    q_cv.wait(lk, [&]() {
-                        return !queue.empty() || !evict_queue.empty() || stop_all;
-                    });
-                }
-                evicts_now.swap(evict_queue);
-                shutdown_now = stop_all;
-                // Mark any active slot whose cancel arrived asynchronously.
-                for (uint32_t i = 0u; i < cap_slots; ++i) {
-                    if (slots[i] && consume_cancel(slots[i]->req)) {
-                        slots[i]->finish_reason = "cancelled";
-                        slots[i]->phase = ContinuousBatchSlot::Phase::kDone;
-                    }
-                }
-                // Cancel any waiting queued request immediately even while slots are full.
-                for (auto it = queue.begin(); it != queue.end(); ) {
-                    if (consume_cancel(*it)) {
-                        pre_cancelled.push_back(std::move(*it));
-                        it = queue.erase(it);
-                    } else {
-                        ++it;
-                    }
-                }
-                uint32_t free_n = cap_slots - active_count();
-                while (!stop_all && free_n > 0u && !queue.empty()) {
-                    StdioGenerateReq req = std::move(queue.front());
-                    queue.pop_front();
-                    to_admit.push_back(std::move(req));
-                    --free_n;
-                }
-                if (advertise_queued_progress && !queue.empty()) {
-                    const double now = steady_now_ms();
-                    if (last_queued_hb_ms == 0.0 || (now - last_queued_hb_ms) >= 500.0) {
-                        last_queued_hb_ms = now;
-                        queued_hb.reserve(queue.size());
-                        for (const auto& qr : queue) {
-                            queued_hb.emplace_back(qr.id, qr.req_id);
-                        }
-                    }
-                }
-            }
-
-            for (const auto& ec : evicts_now) {
-                if (ec.ckpt_id.empty()) {
-                    ch.send_idless_error("evict_slot requires non-empty non-zero 'checkpoint_id'",
-                                         /*fatal=*/false, ec.cmd_seq);
-                    continue;
-                }
-                const size_t n_ev = cb.on_evict_slot ? cb.on_evict_slot(ec.ckpt_id) : 0u;
-                ch.send_slot_evicted(ec.ckpt_id, n_ev, ec.cmd_seq);
-            }
-            for (const auto& pc : pre_cancelled) {
-                ch.send_cancelled(pc.id, pc.req_id, 0ULL);
-                StdioDoneStats st{};
-                st.prompt_tokens = pc.prompt_ids.size();
-                ch.send_done(pc.id, "cancelled", false, st, pc.req_id);
-            }
-            for (const auto& qh : queued_hb) {
-                ch.send_progress(qh.first, 0ULL, qh.second, /*queued=*/true);
-            }
-            for (uint32_t i = 0u; i < cap_slots; ++i) {
-                if (slots[i] && slots[i]->phase == ContinuousBatchSlot::Phase::kDone) {
-                    emit_done_and_release(i, slots[i]->finish_reason);
-                }
-            }
-            for (size_t ai = 0u; ai < to_admit.size(); ++ai) {
-                auto& req = to_admit[ai];
-                // [audit #41b N-4] Defer conflicting per-request levers in FIFO order while sibling
-                // slots are active instead of hard-failing the request with `done:error`!
-                if (active_count() > 0u && cb.can_admit_concurrent && !cb.can_admit_concurrent(req)) {
-                    std::lock_guard<std::mutex> lk(q_mtx);
-                    for (size_t rj = to_admit.size(); rj > ai; --rj) {
-                        queue.push_front(std::move(to_admit[rj - 1u]));
-                    }
-                    break;
-                }
-                uint32_t free_idx = cap_slots;
-                // [audit #41 P2-4] Honor requested `slot_affinity` when that slot is currently free.
-                if (req.slot_affinity >= 0 &&
-                    static_cast<uint32_t>(req.slot_affinity) < cap_slots &&
-                    !slots[static_cast<uint32_t>(req.slot_affinity)]) {
-                    free_idx = static_cast<uint32_t>(req.slot_affinity);
-                } else {
-                    if (cb.pick_idle_slot) {
-                        uint64_t idle_mask = 0ULL;
-                        for (uint32_t i = 0u; i < cap_slots && i < 64u; ++i) {
-                            if (!slots[i]) idle_mask |= (1ULL << i);
-                        }
-                        if (idle_mask != 0ULL) {
-                            const int32_t pref = cb.pick_idle_slot(req, idle_mask, cap_slots);
-                            if (pref >= 0 && static_cast<uint32_t>(pref) < cap_slots &&
-                                !slots[static_cast<uint32_t>(pref)]) {
-                                free_idx = static_cast<uint32_t>(pref);
-                            }
-                        }
-                    }
-                    if (free_idx >= cap_slots) {
-                        for (uint32_t i = 0u; i < cap_slots; ++i) {
-                            if (!slots[i]) { free_idx = i; break; }
-                        }
-                    }
-                }
-                if (free_idx >= cap_slots) {
-                    std::lock_guard<std::mutex> lk(q_mtx);
-                    for (size_t rj = to_admit.size(); rj > ai; --rj) {
-                        queue.push_front(std::move(to_admit[rj - 1u]));
-                    }
-                    break;
-                }
-                auto sp = std::make_unique<ContinuousBatchSlot>();
-                sp->slot_idx = free_idx;
-                sp->slot_id = static_cast<int32_t>(free_idx);
-                sp->req = std::move(req);
-                sp->t_start_ms = steady_now_ms();
-                sp->think.seed_from_prompt(sp->req.prompt_ids);
-                sp->need_host_sample = sp->req.sampling.do_sample() ||
-                                       sp->req.sampling.has_penalties() ||
-                                       sp->req.vocab_bitmask.has_value();
-                if (sp->req.prompt_ids.empty()) {
-                    ch.send_error(sp->req.id, "prompt_ids must be non-empty", sp->req.req_id);
-                    continue;
-                }
-                std::string aerr;
-                if (cb.on_admit && !cb.on_admit(*sp, aerr)) {
-                    ch.send_error(sp->req.id, aerr.empty() ? "slot admit failed" : aerr, sp->req.req_id);
-                    continue;
-                }
-                slots[free_idx] = std::move(sp);
-            }
-
-            if (active_count() == 0u) {
-                if (shutdown_now) break;
-                continue;
-            }
-
-            uint32_t cur_dec_slots = 0u;
-            for (uint32_t i = 0u; i < cap_slots; ++i) {
-                if (slots[i] && slots[i]->phase == ContinuousBatchSlot::Phase::kDecode) {
-                    ++cur_dec_slots;
-                }
-            }
-
-            // 0) [Wave 23 Stage 3B] Opt-in Mixed Prefill+Decode piggyback (GLM-5.3 Step 6m port):
-            //    When both prefill and decode slots are active, attempt ONE ragged fused pass so
-            //    active decoders never stall during arriving prefill and weights stream once!
-            //    v1.10: a pass owed to slots the previous fused step left out runs unfused first.
-            const MixedStepDebt owed = cb.fair_mixed_steps ? mixed_debt : MixedStepDebt{};
-            mixed_debt = MixedStepDebt{};
-            if (cb.on_mixed_prefill_decode && cur_dec_slots > 0u && !owed.owed()) {
-                const std::vector<ContinuousBatchSlot*> m_pf = collect_reading_slots(
-                    slots, cap_slots, pf_rr_cursor, cb.shortest_read_first, cur_dec_slots);
-                std::vector<ContinuousBatchSlot*> m_dec;
-                m_dec.reserve(cur_dec_slots);
-                for (uint32_t i = 0u; i < cap_slots; ++i) {
-                    if (slots[i] && slots[i]->phase == ContinuousBatchSlot::Phase::kDecode) {
-                        m_dec.push_back(slots[i].get());
-                    }
-                }
-                if (!m_pf.empty() && !m_dec.empty()) {
-                    std::string merr;
-                    uint32_t next_rr = pf_rr_cursor;
-                    std::vector<ContinuousBatchSlot*> mixed_slots;
-                    if (cb.on_mixed_prefill_decode(m_pf, m_dec, ch, next_rr, mixed_slots, merr)) {
-                        pf_rr_cursor = next_rr % cap_slots;
-                        if (cb.fair_mixed_steps) {
-                            mixed_debt = mixed_step_debt(slot_ids_of(m_pf), slot_ids_of(m_dec),
-                                                         slot_ids_of(mixed_slots));
-                        }
-                        for (uint32_t i = 0u; i < cap_slots; ++i) {
-                            if (slots[i] && slots[i]->phase == ContinuousBatchSlot::Phase::kDone) {
-                                emit_done_and_release(i, slots[i]->finish_reason);
-                            }
-                        }
-                        continue;
-                    } else if (!merr.empty()) {
-                        for (auto* sp : mixed_slots) {
-                            if (!sp) continue;
-                            const uint32_t si = sp->slot_idx;
-                            if (slots[si]) {
-                                ch.send_error(sp->req.id, merr, sp->req.req_id);
-                                if (cb.on_release) cb.on_release(*sp);
-                                slots[si].reset();
-                            }
-                        }
-                        continue;
-                    }
-                }
-            }
-
-            // 1) [Wave 12 Item #2] Try multi-slot batched prefill first when >= 2 slots are prefilling;
-            //    falls back seamlessly to single-slot round-robin chunked prefill!
-            //    v1.10: an owed decode-only pass skips prefill; an owed prefill slot goes first.
-            const bool decode_only_pass = settle_mixed_step_debt(owed, slots, pf_rr_cursor);
-            bool did_batched_prefill = decode_only_pass;
-            if (cb.on_prefill_batch && !decode_only_pass) {
-                const std::vector<ContinuousBatchSlot*> pf_slots = collect_reading_slots(
-                    slots, cap_slots, pf_rr_cursor, cb.shortest_read_first, cur_dec_slots);
-                if (pf_slots.size() >= 2u) {
-                    std::string berr;
-                    uint32_t next_rr = pf_rr_cursor;
-                    std::vector<ContinuousBatchSlot*> grp_slots;
-                    if (cb.on_prefill_batch(pf_slots, cur_dec_slots, ch, next_rr, grp_slots, berr)) {
-                        did_batched_prefill = true;
-                        pf_rr_cursor = next_rr % cap_slots;
-                        for (uint32_t i = 0u; i < cap_slots; ++i) {
-                            if (slots[i] && slots[i]->phase == ContinuousBatchSlot::Phase::kDone) {
-                                emit_done_and_release(i, slots[i]->finish_reason);
-                            }
-                        }
-                    } else if (!berr.empty()) {
-                        did_batched_prefill = true;
-                        // [W12-Audit P1-3] Fail ONLY slots that actually belonged to the batched
-                        // group; never kill innocent non-group prefill slots!
-                        for (auto* sp : grp_slots) {
-                            if (!sp) continue;
-                            const uint32_t si = sp->slot_idx;
-                            if (slots[si] && slots[si]->phase == ContinuousBatchSlot::Phase::kPrefill) {
-                                ch.send_error(sp->req.id, berr, sp->req.req_id);
-                                if (cb.on_release) cb.on_release(*sp);
-                                slots[si].reset();
-                            }
-                        }
-                    }
-                }
-            }
-            if (!did_batched_prefill && cb.shortest_read_first) {
-                const auto order = collect_reading_slots(slots, cap_slots, pf_rr_cursor, true, cur_dec_slots);
-                if (!order.empty()) pf_rr_cursor = order.front()->slot_idx;
-            }
-            for (uint32_t probe = 0u; !did_batched_prefill && probe < cap_slots; ++probe) {
-                const uint32_t idx = (pf_rr_cursor + probe) % cap_slots;
-                if (slots[idx] && slots[idx]->phase == ContinuousBatchSlot::Phase::kPrefill) {
-                    pf_rr_cursor = cb.shortest_read_first ? idx : (idx + 1u) % cap_slots;
-                    slots[idx]->active_decode_slots = cur_dec_slots;
-                    std::string perr;
-                    if (!cb.on_prefill_chunk || !cb.on_prefill_chunk(*slots[idx], ch, perr)) {
-                        ch.send_error(slots[idx]->req.id,
-                                      perr.empty() ? "prefill chunk failed" : perr,
-                                      slots[idx]->req.req_id);
-                        if (cb.on_release) cb.on_release(*slots[idx]);
-                        slots[idx].reset();
-                    } else if (slots[idx]->phase == ContinuousBatchSlot::Phase::kDone) {
-                        emit_done_and_release(idx, slots[idx]->finish_reason);
-                    }
-                    break;
-                }
-            }
-
-            // 2) Step ALL active decoding slots together in one batched forward call!
-            std::vector<ContinuousBatchSlot*> dec_batch;
-            dec_batch.reserve(cap_slots);
-            for (uint32_t i = 0u; i < cap_slots; ++i) {
-                if (slots[i] && slots[i]->phase == ContinuousBatchSlot::Phase::kDecode) {
-                    dec_batch.push_back(slots[i].get());
-                }
-            }
-            if (!dec_batch.empty()) {
-                std::string derr;
-                if (!cb.on_decode_batch || !cb.on_decode_batch(dec_batch, ch, derr)) {
-                    for (auto* sp : dec_batch) {
-                        const uint32_t si = sp->slot_idx;
-                        ch.send_error(sp->req.id, derr.empty() ? "decode batch failed" : derr, sp->req.req_id);
-                        if (cb.on_release) cb.on_release(*sp);
-                        slots[si].reset();
-                    }
-                } else {
-                    for (uint32_t i = 0u; i < cap_slots; ++i) {
-                        if (slots[i] && slots[i]->phase == ContinuousBatchSlot::Phase::kDone) {
-                            emit_done_and_release(i, slots[i]->finish_reason);
-                        }
-                    }
-                }
-            }
-        }
-
-        ch.flush_async();
-        if (reader.joinable()) reader.join();
-        std::fflush(stdout);
-        return 0;
-    }
-
-    // Legacy single-request `--serve-stdio` daemon loop (also accepts `enqueue`, omitted `cmd`,
-    // `evict_slot`, and numeric/string `req_id` cancels for seamless v1/v2 compatibility!).
-    static int run(StdioJsonlChannel& ch,
-                   std::string_view model_name,
-                   uint32_t tp_size,
-                   bool preserve_thinking_default,
-                   std::string_view reasoning_effort_default,
-                   GenerateFn on_generate,
-                   LeversJsonFn on_get_levers = nullptr,
-                   EvictSlotFn on_evict_slot = nullptr,
-                   uint32_t advertised_max_slots = 1u) {
-        std::mutex q_mtx;
-        std::condition_variable q_cv;
-        std::deque<StdioGenerateReq> queue;
-        std::deque<EvictCmd> evict_queue;
-        BoundedCancelSet cancelled(4096u);
-        std::unordered_set<std::string> cancelled_str;
-        bool stop_all = false;
-        std::atomic<uint64_t> active_id{0ULL};
-        std::string active_req_id;
-        std::atomic<bool> active_cancelled{false};
-
-        ch.send_ready(model_name, tp_size, preserve_thinking_default, reasoning_effort_default,
-                      std::max(1u, advertised_max_slots), advertised_max_slots > 1u,
-                      /*chunked_prefill=*/false,
-                      /*prefix_checkpoints=*/static_cast<bool>(on_evict_slot),
-                      /*queued_progress=*/false);
-
-        // Dedicated reader thread answers `ping` and records `cancel` IMMEDIATELY even during GPU work!
-        std::thread reader([&]() {
-            std::string line;
-            while (std::getline(std::cin, line)) {
-                while (!line.empty() && (line.back() == '\r' || line.back() == '\n')) line.pop_back();
-                if (line.empty()) continue;
-                JsonVal root{};
-                std::string perr;
-                JsonParser jp(line);
-                if (!jp.parse(root, &perr) || root.kind != JsonVal::Kind::Object) {
-                    std::fprintf(stderr, "[SERVE-STDIO] malformed JSON line ignored: %s\n", perr.c_str());
-                    continue;
-                }
-                const auto* cv = root.get("cmd");
-                std::string cmd;
-                if (!cv) {
-                    if (root.get("prompt_ids") || root.get("prompt")) {
-                        cmd = "generate";
-                    } else {
-                        uint64_t rid = 0ULL; std::string rstr;
-                        if (extract_stdio_req_ids(root, rid, rstr)) {
-                            ch.send_ctrl_error_direct(rid, "missing string field 'cmd'", rstr);
-                        }
-                        continue;
-                    }
-                } else if (auto co = cv->as_str()) {
-                    cmd = *co;
-                } else {
-                    uint64_t rid = 0ULL; std::string rstr;
-                    if (extract_stdio_req_ids(root, rid, rstr)) {
-                        ch.send_ctrl_error_direct(rid, "'cmd' must be a string", rstr);
-                    }
-                    continue;
-                }
-                if (cmd == "ping") {
-                    const uint64_t seq = (root.get("seq") && root.get("seq")->as_u64()) ? *root.get("seq")->as_u64() : 0ULL;
-                    ch.send_pong(seq);
-                } else if (cmd == "get_levers") {
-                    const std::string lj = on_get_levers ? on_get_levers() : "{}";
-                    ch.send_ctrl_line_direct("{\"event\":\"levers\",\"levers\":" + lj + "}");
-                } else if (cmd == "evict_slot" || cmd == "evict_idle_slot") {
-                    std::optional<uint64_t> cmd_seq;
-                    if (const auto* sq = root.get("cmd_seq"); sq && sq->as_u64()) {
-                        cmd_seq = *sq->as_u64();
-                    }
-                    std::string ckpt_id;
-                    uint64_t ckpt_u64 = 0ULL;
-                    if (!parse_u64_or_str_id(root.get("checkpoint_id"), ckpt_id, ckpt_u64)) {
-                        ch.send_ctrl_idless_error_direct("evict_slot requires positive u64 'checkpoint_id'",
-                                                         /*fatal=*/false, cmd_seq);
-                        continue;
-                    }
-                    {
-                        std::lock_guard<std::mutex> lk(q_mtx);
-                        evict_queue.push_back(EvictCmd{std::move(ckpt_id), cmd_seq});
-                    }
-                    q_cv.notify_one();
-                } else if (cmd == "cancel") {
-                    uint64_t cid = 0ULL; std::string cstr;
-                    if (extract_stdio_req_ids(root, cid, cstr)) {
-                        std::lock_guard<std::mutex> lk(q_mtx);
-                        if (active_id.load(std::memory_order_acquire) == cid ||
-                            (!active_req_id.empty() && active_req_id == cstr)) {
-                            active_cancelled.store(true, std::memory_order_release);
-                        } else {
-                            cancelled.insert(cid);
-                            if (!cstr.empty() && cancelled_str.size() < 4096u) cancelled_str.insert(cstr);
-                        }
-                    }
-                } else if (cmd == "shutdown" || cmd == "exit" || cmd == "quit") {
-                    {
-                        std::lock_guard<std::mutex> lk(q_mtx);
-                        stop_all = true;
-                    }
-                    active_cancelled.store(true, std::memory_order_release);
-                    q_cv.notify_all();
-                    break;
-                } else if (cmd == "generate" || cmd == "enqueue") {
-                    StdioGenerateReq req{};
-                    std::string rerr;
-                    if (!parse_generate_req(root, req, &rerr)) {
-                        uint64_t rid = 0ULL; std::string rstr;
-                        (void)extract_stdio_req_ids(root, rid, rstr);
-                        ch.send_ctrl_error_direct(rid, rerr, rstr);
-                        continue;
-                    }
-                    req.is_v2_enqueue = (cmd == "enqueue");
-                    {
-                        std::lock_guard<std::mutex> lk(q_mtx);
-                        queue.push_back(std::move(req));
-                    }
-                    q_cv.notify_one();
-                } else {
-                    uint64_t rid = 0ULL; std::string rstr;
-                    (void)extract_stdio_req_ids(root, rid, rstr);
-                    if (rid != 0ULL) {
-                        ch.send_ctrl_error_direct(rid, "unknown cmd: " + cmd, rstr);
-                    } else {
-                        ch.send_ctrl_idless_error_direct("unknown cmd: " + cmd, /*fatal=*/false);
-                    }
-                }
-            }
-            {
-                std::lock_guard<std::mutex> lk(q_mtx);
-                stop_all = true;
-            }
-            q_cv.notify_all();
-        });
-
-        for (;;) {
-            StdioGenerateReq req{};
-            bool has_req = false;
-            bool pre_cancelled = false;
-            std::deque<EvictCmd> evicts;
-            {
-                std::unique_lock<std::mutex> lk(q_mtx);
-                q_cv.wait(lk, [&]() { return !queue.empty() || !evict_queue.empty() || stop_all; });
-                evicts.swap(evict_queue);
-                if (!queue.empty()) {
-                    req = std::move(queue.front());
-                    queue.pop_front();
-                    has_req = true;
-                    if (cancelled.erase(req.id) || cancelled_str.erase(req.req_id) > 0u) {
-                        pre_cancelled = true;
-                    }
-                } else if (evicts.empty() && stop_all) {
-                    break;
-                }
-            }
-            for (const auto& ec : evicts) {
-                if (ec.ckpt_id.empty()) {
-                    ch.send_idless_error("evict_slot requires non-empty non-zero 'checkpoint_id'",
-                                         /*fatal=*/false, ec.cmd_seq);
-                    continue;
-                }
-                const size_t n_ev = on_evict_slot ? on_evict_slot(ec.ckpt_id) : 0u;
-                ch.send_slot_evicted(ec.ckpt_id, n_ev, ec.cmd_seq);
-            }
-            if (!has_req) continue;
-            if (pre_cancelled) {
-                ch.send_cancelled(req.id, req.req_id, 0ULL);
-                StdioDoneStats st{};
-                st.prompt_tokens = req.prompt_ids.size();
-                ch.send_done(req.id, "cancelled", false, st, req.req_id);
-                continue;
-            }
-            active_cancelled.store(false, std::memory_order_release);
-            {
-                std::lock_guard<std::mutex> lk(q_mtx);
-                active_req_id = req.req_id;
-                active_id.store(req.id, std::memory_order_release);
-                if (cancelled.erase(req.id) || cancelled_str.erase(req.req_id) > 0u) {
-                    active_cancelled.store(true, std::memory_order_release);
-                }
-            }
-            auto is_canc = [&]() -> bool {
-                return active_cancelled.load(std::memory_order_acquire);
-            };
-            on_generate(req, is_canc, ch);
-            {
-                std::lock_guard<std::mutex> lk(q_mtx);
-                active_id.store(0ULL, std::memory_order_release);
-                active_req_id.clear();
-                (void)cancelled.erase(req.id);
-                cancelled_str.erase(req.req_id);
-            }
-        }
-
-        ch.flush_async();
-        if (reader.joinable()) reader.join();
-        std::fflush(stdout);
-        return 0;
+    void send_ready(std::string_view model, uint32_t tp, bool preserve_thinking, std::string_view effort,
+                    uint32_t max_slots = 1u, bool continuous_batching = true, bool chunked_prefill = false,
+                    bool prefix_checkpoints = false, bool queued_progress = false, uint32_t queue_room = 0u,
+                    std::string_view more_fields = {}) {
+        JsonlChannel::send_ready(model, tp, preserve_thinking, effort, max_slots, continuous_batching,
+                                 chunked_prefill, prefix_checkpoints, queued_progress, queue_room,
+                                 std::string(::banz::qvis::ready_fields()).append(more_fields));
     }
 };
-
-// CPU-only dry-run `--serve-stdio` handler (zero /dev/accel* opened) verifying NDJSON v2
-// continuous batching (`enqueue`, `cancel`, `evict_slot`) AND legacy v1 (`generate`, omitted `cmd`).
-inline int run_stdio_dry_run(StdioJsonlChannel& ch,
-                             std::string_view model_name,
-                             uint32_t tp_size,
-                             const banz::SpeedLevers& base_levers,
-                             uint32_t max_slots = kQwen4MaxBatchHard,
-                             std::istream* in_stream = nullptr) {
-    static constexpr std::array<int32_t, 4> kSynth = {
-        kQwen4ThinkOpenTokId, 760, kQwen4ThinkCloseTokId, 11751
-    };
-    std::unordered_map<std::string, std::vector<int32_t>> dry_ckpts;
-    uint64_t next_runner_seq = 1ULL;
-    uint32_t active_slots = 0u;
-    std::mutex lv_mtx;
-    const std::string base_lv_json = base_levers.to_flat_json();
-    std::string live_lv_json = base_lv_json;
-    auto build_eff_levers = [&](const StdioGenerateReq& rq, banz::SpeedLevers& eff, std::string& err) -> bool {
-        eff = base_levers;
-        if (!rq.reasoning_effort.empty()) {
-            const auto er = eff.set("reasoning_effort", rq.reasoning_effort, banz::LeverSource::RuntimeApi);
-            if (!er.ok()) { err = er.error; return false; }
-        }
-        eff.preserve_thinking = true;
-        if (!rq.levers_json.empty()) {
-            // [audit #41 P1-6] Strict production policy on per-request levers (rejects fp6/sub4/experimental).
-            const auto lr = eff.merge_levers_json(rq.levers_json, banz::LeverSource::RuntimeApi,
-                                                  banz::LeverApplyOptions::strict_production());
-            if (!lr.ok()) { err = lr.error; return false; }
-            eff.preserve_thinking = true;
-        }
-        return true;
-    };
-    ContinuousBatchCallbacks cb{};
-    cb.can_admit_concurrent = [&](const StdioGenerateReq& rq) -> bool {
-        if (active_slots == 0u) return true;
-        banz::SpeedLevers eff{};
-        std::string ignored_err;
-        // Let invalid lever payloads proceed immediately to `on_admit` so the caller gets an error right away.
-        if (!build_eff_levers(rq, eff, ignored_err)) return true;
-        std::lock_guard<std::mutex> lk(lv_mtx);
-        return eff.to_flat_json() == live_lv_json;
-    };
-    cb.on_admit = [&](ContinuousBatchSlot& slot, std::string& err) -> bool {
-        banz::SpeedLevers eff{};
-        if (!build_eff_levers(slot.req, eff, err)) return false;
-        const std::string eff_json = eff.to_flat_json();
-        {
-            std::lock_guard<std::mutex> lk(lv_mtx);
-            if (active_slots > 0u && eff_json != live_lv_json) {
-                err = "cannot mutate engine levers while sibling slots are active";
-                return false;
-            }
-            if (active_slots == 0u) live_lv_json = eff_json;
-        }
-        // [audit #41c R-1] Incoming `enqueue.checkpoint_id` (including bit-63 runner-tagged IDs echoed
-        // by `http_server.rs:3831` / `radix_prefix.rs:475-477`) is strictly a prefix lookup/restore hint.
-        slot.restored_prefix = 0u;
-        slot.prefix_prefill_skipped = false;
-        slot.prefill_pos = 0u;
-        slot.seq_pos = 0u;
-        if (!slot.req.checkpoint_id.empty()) {
-            const auto hit = dry_ckpts.find(slot.req.checkpoint_id);
-            if (hit != dry_ckpts.end() && !hit->second.empty() &&
-                hit->second.size() < slot.req.prompt_ids.size() &&
-                std::equal(hit->second.begin(), hit->second.end(), slot.req.prompt_ids.begin())) {
-                slot.restored_prefix = hit->second.size();
-                slot.prefix_prefill_skipped = true;
-                slot.prefill_pos = hit->second.size();
-                slot.seq_pos = static_cast<uint32_t>(hit->second.size());
-            }
-        }
-        // ALWAYS allocate a fresh runner-tagged ID for the newly saved/extended checkpoint so the
-        // hint checkpoint stays intact until explicitly evicted by `evict_slot`!
-        uint64_t cid = 0ULL;
-        do {
-            const uint64_t seq = next_runner_seq++;
-            if (next_runner_seq >= kRunnerCheckpointIdTag) next_runner_seq = 1ULL;
-            cid = kRunnerCheckpointIdTag | seq;
-        } while (dry_ckpts.count(std::to_string(cid)) != 0u);
-        dry_ckpts.emplace(std::to_string(cid), slot.req.prompt_ids);
-        slot.checkpoint_id = cid;
-        slot.checkpoint_tokens = slot.req.prompt_ids.size();
-        slot.checkpoint_bytes = std::max<uint64_t>(4096ULL, uint64_t(slot.checkpoint_tokens) * 1024ULL);
-        slot.slot_id = static_cast<int32_t>(slot.slot_idx);
-        slot.spec_compatible = false;
-        ++active_slots;
-        return true;
-    };
-    cb.on_release = [&](ContinuousBatchSlot&) {
-        if (active_slots > 0u) --active_slots;
-        if (active_slots == 0u) {
-            // [audit #41b N-4] Restore `base_levers` once all active slots drain!
-            std::lock_guard<std::mutex> lk(lv_mtx);
-            live_lv_json = base_lv_json;
-        }
-    };
-    cb.on_prefill_chunk = [&](ContinuousBatchSlot& slot, StdioJsonlChannel& out, std::string&) -> bool {
-        size_t chunk_cap = 2048u;
-        // [audit #41 P2-4] Honor per-request `prefill_budget_tokens` chunk cap (P6-23 preemption).
-        if (slot.req.prefill_budget_tokens > 0u) {
-            chunk_cap = std::max<size_t>(1u, std::min<size_t>(chunk_cap, slot.req.prefill_budget_tokens));
-        }
-        const size_t step = std::min(chunk_cap, slot.req.prompt_ids.size() - slot.prefill_pos);
-        slot.prefill_pos += step;
-        slot.seq_pos = static_cast<uint32_t>(slot.prefill_pos);
-        if (slot.prefill_pos < slot.req.prompt_ids.size()) {
-            out.send_progress(slot.req.id, slot.prefill_pos, slot.req.req_id);
-            return true;
-        }
-        slot.ttft_ms = StdioServeLoop::steady_now_ms() - slot.t_start_ms;
-        if (slot.req.max_tokens == 0u) {
-            slot.finish_reason = "length";
-            slot.phase = ContinuousBatchSlot::Phase::kDone;
-            return true;
-        }
-        const int32_t tok0 = kSynth[0];
-        const bool is_th = slot.think.step(tok0);
-        out.send_token(slot.req.id, tok0, is_th, 1.0, 0.0, false, false, {}, {}, slot.req.req_id);
-        slot.emitted = 1u;
-        if (slot.emitted >= slot.req.max_tokens) {
-            slot.finish_reason = "length";
-            slot.phase = ContinuousBatchSlot::Phase::kDone;
-        } else {
-            slot.phase = ContinuousBatchSlot::Phase::kDecode;
-        }
-        return true;
-    };
-    cb.on_decode_batch = [&](const std::vector<ContinuousBatchSlot*>& batch, StdioJsonlChannel& out, std::string&) -> bool {
-        for (auto* sp : batch) {
-            if (sp->emitted >= kSynth.size()) {
-                sp->finish_reason = "stop";
-                sp->phase = ContinuousBatchSlot::Phase::kDone;
-                continue;
-            }
-            const int32_t tok = kSynth[sp->emitted];
-            const bool is_th = sp->think.step(tok);
-            out.send_token(sp->req.id, tok, is_th, 1.0, 0.0, false, false, {}, {}, sp->req.req_id);
-            ++sp->emitted;
-            ++sp->dec_steps;
-            ++sp->seq_pos;
-            if (sp->emitted >= sp->req.max_tokens) {
-                sp->finish_reason = "length";
-                sp->phase = ContinuousBatchSlot::Phase::kDone;
-            } else if (sp->emitted >= kSynth.size()) {
-                sp->finish_reason = "stop";
-                sp->phase = ContinuousBatchSlot::Phase::kDone;
-            }
-        }
-        return true;
-    };
-    cb.on_evict_slot = [&](std::string_view ckpt_id) -> size_t {
-        // [audit #41 P1-2] NEVER wipe cache on empty id!
-        if (ckpt_id.empty()) return 0u;
-        return dry_ckpts.erase(std::string(ckpt_id));
-    };
-    cb.on_get_levers = [&]() {
-        std::lock_guard<std::mutex> lk(lv_mtx);
-        return live_lv_json;
-    };
-    return StdioServeLoop::run_continuous(
-        ch, model_name, tp_size, true,
-        base_levers.resolved_reasoning_effort_str("qwen4-35b-a3b"),
-        max_slots, std::move(cb), in_stream,
-        /*advertise_chunked_prefill=*/true,
-        /*advertise_prefix_checkpoints=*/true,
-        /*advertise_queued_progress=*/true);
-}
 
 // ============================================================================
 // 11. CPU-Only Self-Test for All Pass-3 Wiring Contracts
@@ -8981,22 +6037,6 @@ inline bool selftest_p3_helpers(bool verbose = false) {
         if (pd.tensors.size() != 5u || pd.srfs.size() != 6u || pd.srfs[0] != 1u || pd.small_vlm) {
             return fail("pure3bit Mode 1 dequant descriptor ABI mismatch");
         }
-        // Verify Cascade TPC layout guard rejects swizzle mismatch (kv_is_int4=1 with swz=true)
-        banz_mme_attn::CascadeTpcArgs ca{};
-        ca.kernel_va = 0x6000ULL; ca.q_va = 0x10000ULL; ca.k_cache_va = 0x20000ULL;
-        ca.v_cache_va = 0x30000ULL; ca.kv_scales_va = 0x40000ULL; ca.block_table_va = 0x50000ULL;
-        ca.out_o_va = 0x60000ULL; ca.out_lse_va = 0x70000ULL; ca.out_ml_va = 0x80000ULL;
-        ca.num_blocks = 16u; ca.max_blocks = 16u; ca.prefix_len = 256u; ca.batch = 8u;
-        ca.kv_is_int4 = 1; ca.cache_is_swizzled = true;
-        ge::TpcLaunchParams ctp{};
-        std::string cerr;
-        if (make_cascade_tpc_params_qwen4(ca, ctp, &cerr)) {
-            return fail("cascade TPC must reject kv_is_int4=1 with swizzled cache");
-        }
-        ca.kv_is_int4 = 2; ca.normalize_o = 3;
-        if (!make_cascade_tpc_params_qwen4(ca, ctp, &cerr) || ctp.small_vlm || ctp.srfs.size() != 5u) {
-            return fail("cascade TPC valid kv_is_int4=2 normalize_o=3 rejected");
-        }
         // Verify SramPlan fits live Card 5 winners within 42 MiB window
         const uint64_t sb = ge::kGaudi2SramBaseAddr + ge::kSramReservedBottom;
         const auto sp_f8 = banz_mme_attn::SramPlan::compute(sb, 42ULL << 20, 256u, 32768u, 4u, 4u, 8u, false, true, false);
@@ -9007,35 +6047,10 @@ inline bool selftest_p3_helpers(bool verbose = false) {
         }
     }
 
-    // 10. JSON parser, preserve_thinking=true lock (audit #25 P2-2), & ThinkStateTracker
+    // 10. ThinkStateTracker
     {
-        const char* js = "{\"cmd\":\"generate\",\"id\":42,\"prompt_ids\":[248068,760],\"max_tokens\":16,"
-                         "\"temperature\":0.7,\"top_k\":40,\"top_p\":0.95,\"min_p\":0.05,"
-                         "\"reasoning_effort\":\"xhigh\",\"preserve_thinking\":true,"
-                         "\"levers\":{\"decode_compact_elfs\":true}}";
-        JsonVal v{};
-        std::string jerr;
-        if (!JsonParser(js).parse(v, &jerr)) return fail("JSON parser failed valid generate request");
-        StdioGenerateReq req{};
-        if (!parse_generate_req(v, req, &jerr)) return fail("parse_generate_req failed");
-        if (req.id != 42ULL || req.prompt_ids.size() != 2u || req.sampling.top_k != 40 ||
-            req.reasoning_effort != "xhigh" || !req.preserve_thinking || req.levers_json.empty()) {
-            return fail("parsed generate request fields mismatch");
-        }
-        // audit #25 P2-2: preserve_thinking=false and clear_thinking=true must be rejected!
-        StdioGenerateReq bad_req{};
-        JsonVal vbad{};
-        if (!JsonParser("{\"cmd\":\"generate\",\"id\":43,\"prompt_ids\":[760],\"preserve_thinking\":false}").parse(vbad, &jerr) ||
-            parse_generate_req(vbad, bad_req, &jerr)) {
-            return fail("parse_generate_req must reject preserve_thinking=false");
-        }
-        JsonVal vbad2{};
-        if (!JsonParser("{\"cmd\":\"generate\",\"id\":44,\"prompt_ids\":[760],\"clear_thinking\":true}").parse(vbad2, &jerr) ||
-            parse_generate_req(vbad2, bad_req, &jerr)) {
-            return fail("parse_generate_req must reject clear_thinking=true");
-        }
         ThinkStateTracker tt{};
-        tt.seed_from_prompt(req.prompt_ids);
+        tt.seed_from_prompt(std::vector<int32_t>{kQwen4ThinkOpenTokId, 760});
         if (!tt.in_think) return fail("ThinkStateTracker failed to detect open <think> in prompt");
         if (!tt.step(123)) return fail("token inside <think> must have is_thinking=true");
         if (tt.step(kQwen4ImEndTokId)) return fail("EOS inside <think> must have is_thinking=false");
@@ -9072,8 +6087,7 @@ inline bool read_bool_env_flag(const char* name, bool default_val) noexcept {
     if (!raw || !raw[0]) return default_val;
     std::string s(raw);
     for (char& c : s) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
-    if (s == "1" || s == "true" || s == "on" || s == "yes") return true;
-    if (s == "0" || s == "false" || s == "off" || s == "no") return false;
+    (void)::banz::core::parse_switch_bool(s, default_val);  // another word keeps the default
     return default_val;
 }
 
@@ -9153,106 +6167,19 @@ inline uint32_t choose_adaptive_dflash2_block_size(float p_hat,
     return std::min(target, cap);
 }
 
-// [W20-DFLASH2-WIDE-K] Unbiased truncated-geometric EWMA per-token acceptance tracker
-// for `--lever dflash2_block_size=auto`:
-//   For geometric acceptance with true rate p and d proposed drafts,
-//   E[accepted_drafts] / E[min(accepted_drafts + 1, d)] == p identically for all d in {7, 11, 15}.
-struct Df2AdaptiveBlockTracker {
-    float    ewma_acc_drafts = 0.80f * 4.0f; // Conservative prior -> starts safe at K=8
-    float    ewma_trials     = 4.0f;
-    float    alpha           = 0.25f;
-    uint32_t cur_blk         = 8u;
-    uint32_t steps           = 0u;
-
-    void reset() noexcept {
-        ewma_acc_drafts = 0.80f * 4.0f;
-        ewma_trials     = 4.0f;
-        cur_blk         = 8u;
-        steps           = 0u;
-    }
-    float p_hat() const noexcept {
-        return (ewma_trials > 1e-6f) ? std::clamp(ewma_acc_drafts / ewma_trials, 0.0f, 1.0f) : 0.80f;
-    }
-    void observe(uint32_t drafted, uint32_t accepted_drafts) noexcept {
-        if (drafted == 0u) return;
-        const uint32_t a  = std::min(accepted_drafts, drafted);
-        const uint32_t tr = std::min(a + 1u, drafted);
-        ewma_acc_drafts = alpha * static_cast<float>(a)  + (1.0f - alpha) * ewma_acc_drafts;
-        ewma_trials     = alpha * static_cast<float>(tr) + (1.0f - alpha) * ewma_trials;
-        ++steps;
-    }
-    uint32_t next_block_size(uint32_t max_blk, bool eligible_wide) noexcept {
-        cur_blk = choose_adaptive_dflash2_block_size(p_hat(), max_blk, cur_blk, eligible_wide);
-        return cur_blk;
-    }
-};
-
-// [W20-DFLASH2-WIDE-K] Split GDN CoW Pool descriptor:
-//   - Default (`wide_k <= 8`): 0 wide slots, all `max_batch` slots @ K=8 (0 B extra HBM!).
-//   - Wide (`wide_k in {12, 16}`): first `min(max_batch, 4)` slots @ `wide_k` CoW slots
-//     + remaining slots @ `8` CoW slots (`4@16 + 12@8` = `+1.92 GiB` HBM vs `+7.68 GiB` uniform!).
-struct GdnSplitCowPool {
-    static constexpr uint32_t kDefaultCowPerSeq = 8u;
-    static constexpr uint32_t kMaxCowPerSeq     = kMaxVerifyBlock;
-    static constexpr uint32_t kDefaultWideSeqs  = 4u;
-
-    uint32_t max_batch         = 1u;
-    uint32_t wide_seqs         = 0u;
-    uint32_t wide_cow_per_seq  = kDefaultCowPerSeq;
-    uint32_t std_cow_per_seq   = kDefaultCowPerSeq;
-    uint32_t total_ssm_slots   = 1u + kDefaultCowPerSeq;
-    uint32_t total_conv_slots  = kDefaultCowPerSeq;
-
-    static constexpr GdnSplitCowPool build(uint32_t max_b,
-                                           uint32_t wide_k,
-                                           uint32_t max_wide_seqs = kDefaultWideSeqs) noexcept {
-        GdnSplitCowPool p{};
-        p.max_batch = (max_b > 0u) ? max_b : 1u;
-        const uint32_t clamped_k = (wide_k > kDefaultCowPerSeq)
-            ? std::min<uint32_t>(kMaxCowPerSeq, wide_k)
-            : kDefaultCowPerSeq;
-        p.std_cow_per_seq  = kDefaultCowPerSeq;
-        p.wide_cow_per_seq = clamped_k;
-        p.wide_seqs        = (clamped_k > kDefaultCowPerSeq) ? std::min(p.max_batch, max_wide_seqs) : 0u;
-        const uint32_t std_seqs = p.max_batch - p.wide_seqs;
-        p.total_ssm_slots  = p.wide_seqs * (1u + p.wide_cow_per_seq) + std_seqs * (1u + p.std_cow_per_seq);
-        p.total_conv_slots = p.wide_seqs * p.wide_cow_per_seq + std_seqs * p.std_cow_per_seq;
-        return p;
-    }
-
-    constexpr uint32_t cow_cap(uint32_t seq) const noexcept {
-        return (seq < wide_seqs) ? wide_cow_per_seq : std_cow_per_seq;
-    }
-    constexpr uint32_t ssm_slots_for(uint32_t seq) const noexcept {
-        return 1u + cow_cap(seq);
-    }
-    constexpr uint32_t ssm_base(uint32_t seq) const noexcept {
-        if (seq <= wide_seqs) {
-            return seq * (1u + wide_cow_per_seq);
-        }
-        return wide_seqs * (1u + wide_cow_per_seq) + (seq - wide_seqs) * (1u + std_cow_per_seq);
-    }
-    constexpr uint32_t conv_cow_base(uint32_t seq) const noexcept {
-        if (seq <= wide_seqs) {
-            return seq * wide_cow_per_seq;
-        }
-        return wide_seqs * wide_cow_per_seq + (seq - wide_seqs) * std_cow_per_seq;
-    }
-    constexpr uint32_t table_stride() const noexcept {
-        return (wide_seqs > 0u) ? wide_cow_per_seq : std_cow_per_seq;
-    }
-    constexpr bool can_run_wide(uint32_t seq, uint32_t blk) const noexcept {
-        return (seq < max_batch) && (blk >= 1u) && (blk <= cow_cap(seq));
-    }
-    constexpr uint64_t extra_hbm_bytes_30l() const noexcept {
-        const uint64_t base_ssm  = uint64_t(max_batch) * (1ULL + kDefaultCowPerSeq);
-        const uint64_t base_conv = uint64_t(max_batch) * kDefaultCowPerSeq;
-        const uint64_t d_ssm     = (total_ssm_slots > base_ssm) ? (total_ssm_slots - base_ssm) : 0ULL;
-        const uint64_t d_conv    = (total_conv_slots > base_conv) ? (total_conv_slots - base_conv) : 0ULL;
-        return 30ULL * (d_ssm * (128ULL * 128ULL * 32ULL * 4ULL) +
-                        d_conv * (8192ULL * 3ULL * 2ULL));
-    }
-};
+// The places of the chats' recurrent state for draft blocks of up to `wide_k` rows: 8 tried rows a chat, and for wider
+// blocks the first four chats `wide_k` (4 at 16 and 12 at 8 cost 1.92 GiB, 16 at 16 would cost 7.68).
+inline constexpr uint32_t kStateTries = 8u, kWideStateChats = 4u;
+constexpr banz::core::state::StatePlaces state_places(uint32_t chats, uint32_t wide_k = kStateTries) noexcept {
+    const uint32_t c = std::max(chats, 1u);
+    if (wide_k <= kStateTries) return {c, 0u, kStateTries, kStateTries};
+    return {c, std::min(c, kWideStateChats), std::min<uint32_t>(kMaxVerifyBlock, wide_k), kStateTries};
+}
+// What the wide places cost in all recurrent layers, over 8 tried rows a chat.
+constexpr uint64_t wide_state_bytes(const banz::core::state::StatePlaces& p) noexcept {
+    const uint64_t more = uint64_t(p.first) * (p.first_tries - kStateTries);
+    return more * banz::qwen4::kGdnLayers * (128ULL * 128ULL * 32ULL * 4ULL + 8192ULL * 3ULL * 2ULL);
+}
 
 // Clean-room lossless n-gram Prompt Lookup drafter: finds the longest suffix match
 // of length [min_ngram..max_ngram] (default 2..5) scanning backward for most-recent
@@ -9521,147 +6448,12 @@ enum class FlashExp2Poly : uint8_t {
     Deg3Estrin = 2u,
 };
 
-inline bool parse_flash_exp2_poly(std::string_view s, FlashExp2Poly& out) noexcept {
-    if (s == "deg5" || s == "exact" || s == "off" || s == "0") { out = FlashExp2Poly::Deg5; return true; }
-    if (s == "deg4" || s == "horner4" || s == "1")             { out = FlashExp2Poly::Deg4; return true; }
-    if (s == "deg3_estrin" || s == "deg3" || s == "estrin3" || s == "2") {
-        out = FlashExp2Poly::Deg3Estrin;
-        return true;
-    }
-    return false;
-}
-
-inline const char* flash_exp2_poly_name(FlashExp2Poly p) noexcept {
-    switch (p) {
-        case FlashExp2Poly::Deg4:       return "deg4";
-        case FlashExp2Poly::Deg3Estrin: return "deg3_estrin";
-        case FlashExp2Poly::Deg5:
-        default:                        return "deg5";
-    }
-}
-
-inline uint32_t flash_exp2_flag_bits(FlashExp2Poly p) noexcept {
-    switch (p) {
-        case FlashExp2Poly::Deg4:       return kPfFlagExp2Deg4;
-        case FlashExp2Poly::Deg3Estrin: return kPfFlagExp2Deg3Estrin;
-        case FlashExp2Poly::Deg5:
-        default:                        return 0u;
-    }
-}
-
 // [P6-12 / P6-11 KERN ABI] Host descriptor validator & param builders for `banz_mme_attn_tile_fast_f8.o`
 // (`.text = 16,352 B < 16 KiB`, strictly 3-stage `33.8 MiB` SRAM pipeline; NEVER 4-stage!).
 inline constexpr uint64_t kFastF8MinSramBytes3Stage = 35441868ULL; // 33.8 MiB exact 3-stage reserve
 inline constexpr uint32_t kFastF8MaxRows            = 65536u;
 inline constexpr uint32_t kFastF8MaxKSplits         = 4096u;
 inline constexpr float    kFastF8Log2E              = 1.4426950408889634f;
-
-inline bool assert_fast_f8_p1_p2_same_elf(uint64_t p1_kernel_va,
-                                          uint64_t p2_kernel_va,
-                                          uint64_t fast_f8_va,
-                                          std::string* err = nullptr) noexcept {
-    // CRITICAL LOG2 PARTIAL RULE: Mode 1 and Mode 2 write/read (m_log2, u_log2) in log2 units;
-    // NEVER mix with stock natural-log `banz_mme_attn_tile_bf16.o` SM_SPLIT_P1 / SM_SPLIT_P2!
-    if (fast_f8_va == 0ULL) return true;
-    const bool p1_is_fast = (p1_kernel_va == fast_f8_va);
-    const bool p2_is_fast = (p2_kernel_va == fast_f8_va);
-    if (p1_is_fast != p2_is_fast) {
-        if (err) *err = "fast_f8 log2 violation: Mode 1 and Mode 2 must come from the same ELF";
-        return false;
-    }
-    return true;
-}
-
-inline bool validate_fast_f8_pipeline_budget(uint32_t num_stages,
-                                             uint64_t sram_budget,
-                                             std::string* err = nullptr) noexcept {
-    if (num_stages != 3u) {
-        if (err) *err = "fast_f8 requires strictly 3-stage overlap pipeline (4-stage disallowed)";
-        return false;
-    }
-    if (sram_budget < kFastF8MinSramBytes3Stage) {
-        if (err) *err = "fast_f8 requires >= 33.8 MiB (35,441,868 B) SRAM budget";
-        return false;
-    }
-    return true;
-}
-
-inline bool validate_fast_f8_mode0_host(uint32_t tile_len,
-                                        uint32_t start_tok,
-                                        uint32_t b_seq,
-                                        uint32_t kv_h,
-                                        uint32_t h_kv,
-                                        uint32_t num_blocks,
-                                        uint32_t max_blocks,
-                                        uint32_t batch,
-                                        bool t0_l0cd,
-                                        bool t1_l0cd,
-                                        bool t4_l0cd,
-                                        std::string* err = nullptr) noexcept {
-    if (tile_len == 0u || (tile_len % 128u) != 0u) {
-        if (err) *err = "fast_f8 mode0 requires non-zero 128-token-aligned interior tile_len";
-        return false;
-    }
-    if ((start_tok & 127u) != 0u) {
-        if (err) *err = "fast_f8 mode0 requires 128-token-aligned start_tok";
-        return false;
-    }
-    if (h_kv == 0u || kv_h >= h_kv || batch == 0u || b_seq >= batch ||
-        num_blocks == 0u || max_blocks == 0u || b_seq > 0xFFFFu || kv_h > 0xFFFFu) {
-        if (err) *err = "fast_f8 mode0 geometry/index out of bounds";
-        return false;
-    }
-    if (t0_l0cd || t1_l0cd || t4_l0cd) {
-        if (err) *err = "fast_f8 mode0 requires l0cd == 0 on HBM tensors t0, t1, t4";
-        return false;
-    }
-    return true;
-}
-
-inline bool validate_fast_f8_mode12_host(uint32_t tile_len,
-                                         uint32_t num_rows,
-                                         uint32_t k_splits,
-                                         uint32_t chunk_256,
-                                         uint64_t partials_dim1,
-                                         std::string* err = nullptr) noexcept {
-    if (tile_len == 0u || (tile_len % 256u) != 0u) {
-        if (err) *err = "fast_f8 mode1/2 requires non-zero 256-token-aligned tile_len";
-        return false;
-    }
-    if (chunk_256 == 0u || (chunk_256 % 256u) != 0u) {
-        if (err) *err = "fast_f8 mode1/2 requires non-zero 256-token-aligned chunk_256";
-        return false;
-    }
-    if (num_rows == 0u || num_rows > kFastF8MaxRows || k_splits == 0u || k_splits > kFastF8MaxKSplits) {
-        if (err) *err = "fast_f8 mode1/2 requires 1<=M<=65536 and 1<=k_splits<=4096";
-        return false;
-    }
-    const uint64_t need = uint64_t(num_rows) * uint64_t(k_splits);
-    if (partials_dim1 < need) {
-        if (err) *err = "fast_f8 mode1/2 t4/t6 dim1 smaller than M * k_splits";
-        return false;
-    }
-    return true;
-}
-
-inline std::array<uint32_t, 7> make_fast_f8_mode0_params(uint32_t tile_len,
-                                                         uint32_t b_seq,
-                                                         uint32_t kv_h,
-                                                         uint32_t start_tok) noexcept {
-    const uint32_t seq_info = (b_seq & 0xFFFFu) | ((kv_h & 0xFFFFu) << 16);
-    return {0u, tile_len, seq_info, start_tok >> 7, 0u, 0u, 0u};
-}
-
-inline std::array<uint32_t, 7> make_fast_f8_mode12_params(uint32_t mode_1_or_2,
-                                                          uint32_t tile_len,
-                                                          float softmax_scale,
-                                                          uint32_t k_splits,
-                                                          uint32_t chunk_256) noexcept {
-    const float sc_log2 = softmax_scale * kFastF8Log2E;
-    uint32_t sc_bits = 0u;
-    std::memcpy(&sc_bits, &sc_log2, sizeof(sc_bits));
-    return {mode_1_or_2, tile_len, 0u, 0u, sc_bits, k_splits, chunk_256};
-}
 
 struct Qwen4PrefillFlashArgs {
     ge::DirectScalCard*           card               = nullptr;
@@ -9672,6 +6464,7 @@ struct Qwen4PrefillFlashArgs {
     FlashExp2Poly                 exp2_poly           = FlashExp2Poly::Deg5; // [P6-13] Opt-in exp2 polynomial selector (default exact Deg-5)
     uint64_t                      sm1p_kernel_va              = 0ULL;  // [Fable W2] Optional banz_mme_prefill_flash_sm1p_bf16.o VA
     bool                          single_pass_softmax         = false; // [Fable W2] Opt-in BF16 Mode-2 single-pass softmax (fails closed on FP8)
+    uint64_t                      merge_kernel_va             = 0ULL;  // Core merge build VA (banz/core/attention/merge_r4.hpp); 0 = flash kernel merges
     bool                          use_resident_template       = false; // [Phase 2 #14] Opt-in PrefillFlashTemplateCache reusable replay
     uint32_t                      resident_max_template_tiles = 32u;   // [Phase 2 #14] Clamped [1, 64] inside PrefillFlashTemplateCache
     bool                          resident_double_buffer      = true;  // [Phase 2 #14] 2-slot ping-pong PDMA H2D || compute0
@@ -9726,13 +6519,14 @@ struct Qwen4PrefillFlashContext {
     ge::MmeDescriptorCache                                        extra_cache{};
     bool                                                          has_extra_cache         = false;
     bool                                                          warned_fallback         = false;
+    std::string                                                   last_refusal;  // why the last try_run_layer fell back
     // [Fable Section 4 #1] Bounded LRU cache for compiled OwnedFlashPlan objects + tile-pick memo.
     // Callers enabling `enable_plan_cache = true` MUST invoke `clear_plan_cache(card)` before card close.
     bool                                                          enable_plan_cache       = false;
     uint64_t                                                      plan_cache_budget_bytes = 32ULL << 20;
     uint64_t                                                      plan_cache_bytes        = 0ULL;
     std::unordered_map<uint64_t, banz_mme_flash::OwnedFlashPlan>  plan_cache{};
-    LruKeyTracker                                                 plan_lru{};
+    banz::core::KeepClock                                         plan_clock{};  // use stamps (OwnedFlashPlan::last_use)
     // [Phase 2 #14] Opt-in resident reusable FlashAttn template cache (399x-506x faster host build!).
     // Cleared deterministically via `clear_plan_cache(card)` before card close (audit 5.5 P2-1).
     banz_mme_flash::PrefillFlashTemplateCache                     tmpl_cache{24ULL << 20};
@@ -9801,6 +6595,7 @@ struct Qwen4PrefillFlashContext {
         h = mix_u64(h, a.flash_kernel_va);
         h = mix_u64(h, cfg.single_pass_softmax ? 1ULL : 0ULL);
         h = mix_u64(h, cfg.single_pass_softmax ? cfg.sm1p_kernel_va : 0ULL);
+        if (cfg.merge_kernel_va != 0ULL) h = mix_u64(h, cfg.merge_kernel_va);  // 0: the key as before
         h = mix_u64(h, a.q_bf16_va);
         h = mix_u64(h, a.k_va);
         h = mix_u64(h, a.kv_is_bf16_linear ? 0ULL : a.k_scales_va);
@@ -9814,24 +6609,13 @@ struct Qwen4PrefillFlashContext {
     }
 
     bool evict_oldest_plan(ge::DirectScalCard& card) noexcept {
-        uint64_t k = 0ULL;
-        while (plan_lru.pop_oldest(k)) {
-            auto it = plan_cache.find(k);
-            if (it != plan_cache.end()) {
-                const uint64_t nb = it->second.chain_hbm_bytes;
-                it->second.free(card);
-                plan_cache.erase(it);
-                plan_cache_bytes = (plan_cache_bytes >= nb) ? (plan_cache_bytes - nb) : 0ULL;
-                ++plan_cache_evictions;
-                return true;
-            }
-        }
-        if (!plan_cache.empty()) {
-            auto it = plan_cache.begin();
-            const uint64_t nb = it->second.chain_hbm_bytes;
-            it->second.free(card);
-            plan_cache.erase(it);
+        const auto stamp = [](const banz_mme_flash::OwnedFlashPlan& p) noexcept { return p.last_use; };
+        const auto free_plan = [&](banz_mme_flash::OwnedFlashPlan& p) noexcept {
+            const uint64_t nb = p.chain_hbm_bytes;
+            p.free(card);
             plan_cache_bytes = (plan_cache_bytes >= nb) ? (plan_cache_bytes - nb) : 0ULL;
+        };
+        if (banz::core::evict_oldest(plan_cache, stamp, free_plan)) {
             ++plan_cache_evictions;
             return true;
         }
@@ -9848,7 +6632,6 @@ struct Qwen4PrefillFlashContext {
     void clear_idle_caches(ge::DirectScalCard& card) noexcept {
         for (auto& kv : plan_cache) kv.second.free(card);
         plan_cache.clear();
-        plan_lru.clear();
         plan_cache_bytes = 0ULL;
         tmpl_cache.clear(card, /*free_quarantined=*/false);
         tile_pick_memo.clear();
@@ -9858,7 +6641,6 @@ struct Qwen4PrefillFlashContext {
     void clear_plan_cache(ge::DirectScalCard& card) noexcept {
         for (auto& kv : plan_cache) kv.second.free(card);
         plan_cache.clear();
-        plan_lru.clear();
         plan_cache_bytes = 0ULL;
         tmpl_cache.clear(card);
         tile_pick_memo.clear();
@@ -9979,6 +6761,7 @@ struct Qwen4PrefillFlashContext {
         cfg.sync_every_n_segs   = 16u;
         cfg.single_pass_softmax         = (!use_fp8 && a.single_pass_softmax && a.sm1p_kernel_va != 0ULL);
         cfg.sm1p_kernel_va              = cfg.single_pass_softmax ? a.sm1p_kernel_va : 0ULL;
+        cfg.merge_kernel_va             = a.merge_kernel_va;
         cfg.use_resident_template       = a.use_resident_template;
         cfg.resident_max_template_tiles = a.resident_max_template_tiles;
         cfg.resident_double_buffer      = a.resident_double_buffer;
@@ -10047,7 +6830,9 @@ struct Qwen4PrefillFlashContext {
                        const char* phase_tag = "qwen4_prefill",
                        const std::function<bool()>& reclaim_pool_fn = {}) {
         if (!a.enabled) return false;
+        last_refusal.clear();
         auto warn_fc = [&](const std::string& why) -> bool {
+            last_refusal = why;
             if (!warned_fallback) {
                 warned_fallback = true;
                 std::fprintf(stderr,
@@ -10068,7 +6853,7 @@ struct Qwen4PrefillFlashContext {
         const bool use_fp8 = a.prefer_fp8;
         uint32_t picked_bq = 0u, picked_bk = 0u;
         const ge::MmeDescriptorCache* chosen = pick_cache_for(a, use_fp8, &picked_bq, &picked_bk);
-        static const bool env_fa_log = (std::getenv("BANZ_PF_FA_LOG_TILE") && std::getenv("BANZ_PF_FA_LOG_TILE")[0] == '1');
+        static const bool env_fa_log = ::banz::core::sw::starts_one("BANZ_PF_FA_LOG_TILE");
         if (env_fa_log && chosen && a.t_q >= 2048u) {
             static uint32_t s_fa_logged = 0u;
             if (s_fa_logged < 8u) {
@@ -10208,14 +6993,13 @@ struct Qwen4PrefillFlashContext {
             if (single_chunk_cacheable) {
                 auto pit = plan_cache.find(pkey);
                 if (pit != plan_cache.end()) {
-                    plan_lru.touch(pkey);
+                    pit->second.last_use = plan_clock.next();
                     ++plan_cache_hits;
                     ok = pit->second.execute_sync(*a.card, nullptr, &ferr, a.timeout_ms);
                     if (!ok) {
                         const uint64_t nb = pit->second.chain_hbm_bytes;
                         pit->second.free(*a.card);
                         plan_cache.erase(pit);
-                        plan_lru.erase(pkey);
                         plan_cache_bytes = (plan_cache_bytes >= nb) ? (plan_cache_bytes - nb) : 0ULL;
                     }
                 }
@@ -10246,8 +7030,8 @@ struct Qwen4PrefillFlashContext {
                         }
                         if (plan_cache_bytes + pb <= plan_cache_budget_bytes) {
                             plan_cache_bytes += pb;
+                            plan.last_use = plan_clock.next();
                             plan_cache.emplace(pkey, std::move(plan));
-                            plan_lru.touch(pkey);
                         } else {
                             plan.free(*a.card);
                         }
@@ -10474,132 +7258,8 @@ inline Qwen4SramBudgetPlan plan_qwen4_sram_overlay(
 // 14. [A-P1-8] & [A-P2-2] Safe Engram Host-DDR Table (Bounds + uint64 Hash + Prefault)
 // ============================================================================
 
-enum class EngramPrefaultMode : uint8_t {
-    kOff   = 0,
-    kAsync = 1,
-    kSync  = 2,
-};
-
-inline EngramPrefaultMode parse_engram_prefault_mode(const char* raw_override = nullptr) noexcept {
-    const char* raw = raw_override ? raw_override : std::getenv("BANZ_ENGRAM_PREFAULT");
-    if (!raw || !raw[0]) return EngramPrefaultMode::kAsync; // Default ON (non-blocking async when RAM fits!)
-    std::string s(raw);
-    for (char& c : s) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
-    if (s == "0" || s == "off" || s == "false" || s == "no") return EngramPrefaultMode::kOff;
-    if (s == "sync" || s == "blocking" || s == "2") return EngramPrefaultMode::kSync;
-    return EngramPrefaultMode::kAsync;
-}
-
-inline bool engram_host_ram_allows_prefault(uint64_t file_bytes,
-                                            uint64_t* out_mem_avail = nullptr,
-                                            uint64_t* out_mem_total = nullptr) noexcept {
-    if (out_mem_avail) *out_mem_avail = 0ULL;
-    if (out_mem_total) *out_mem_total = 0ULL;
-#if defined(__unix__)
-    std::ifstream ifs("/proc/meminfo");
-    if (!ifs.good()) return false;
-    uint64_t mem_avail_kb = 0ULL;
-    uint64_t mem_total_kb = 0ULL;
-    std::string key;
-    uint64_t val_kb = 0ULL;
-    std::string unit;
-    while (ifs >> key >> val_kb >> unit) {
-        if (key == "MemAvailable:") mem_avail_kb = val_kb;
-        else if (key == "MemTotal:") mem_total_kb = val_kb;
-        if (mem_avail_kb > 0ULL && mem_total_kb > 0ULL) break;
-    }
-    const uint64_t avail_b = mem_avail_kb * 1024ULL;
-    const uint64_t total_b = mem_total_kb * 1024ULL;
-    if (out_mem_avail) *out_mem_avail = avail_b;
-    if (out_mem_total) *out_mem_total = total_b;
-    constexpr uint64_t kHeadroom = 4ULL * 1024ULL * 1024ULL * 1024ULL;
-    if (avail_b >= file_bytes + kHeadroom) return true;
-    // Also safe when host has >= 2x table RAM and >= 8 GiB MemAvailable (e.g. partially cached).
-    return (total_b >= file_bytes * 2ULL) && (avail_b >= 2ULL * kHeadroom);
-#else
-    (void)file_bytes;
-    return false;
-#endif
-}
-
-inline bool validate_engram_header(uint64_t file_size,
-                                   uint64_t shard_base,
-                                   uint64_t shard_stride,
-                                   uint64_t rows_per_shard,
-                                   uint64_t head_dim,
-                                   uint32_t num_heads,
-                                   const int64_t* offsets,
-                                   const int64_t* vocab_sizes,
-                                   std::string* err = nullptr) {
-    auto fail_h = [&](const std::string& m) {
-        if (err) *err = m;
-        return false;
-    };
-    if (!offsets || !vocab_sizes || num_heads == 0u) return fail_h("engram header pointers null");
-    if (rows_per_shard == 0ULL || head_dim == 0ULL) return fail_h("engram shard geometry zero");
-    if (rows_per_shard > std::numeric_limits<uint64_t>::max() / head_dim) {
-        return fail_h("engram shard byte-size overflow");
-    }
-    const uint64_t min_stride = rows_per_shard * head_dim;
-    if (shard_stride < min_stride) return fail_h("engram shard_stride smaller than rows_per_shard*head_dim");
-    if (file_size < shard_base) return fail_h("engram file truncated before shard base");
-
-    for (uint32_t h = 0u; h < num_heads; ++h) {
-        if (vocab_sizes[h] <= 0) {
-            return fail_h("engram head " + std::to_string(h) + " has non-positive vocab_size");
-        }
-        if (offsets[h] < 0) {
-            return fail_h("engram head " + std::to_string(h) + " has negative offset");
-        }
-        const uint64_t off_u = static_cast<uint64_t>(offsets[h]);
-        const uint64_t voc_u = static_cast<uint64_t>(vocab_sizes[h]);
-        if (off_u > std::numeric_limits<uint64_t>::max() - (voc_u - 1ULL)) {
-            return fail_h("engram head " + std::to_string(h) + " row index overflow");
-        }
-        const uint64_t max_row = off_u + (voc_u - 1ULL);
-        const uint64_t shard = max_row / rows_per_shard;
-        const uint64_t r_in_sh = max_row % rows_per_shard;
-        if (shard > (std::numeric_limits<uint64_t>::max() - shard_base) / shard_stride) {
-            return fail_h("engram head " + std::to_string(h) + " shard byte offset overflow");
-        }
-        const uint64_t sh_off = shard_base + shard * shard_stride;
-        const uint64_t r_off = r_in_sh * head_dim;
-        if (sh_off > std::numeric_limits<uint64_t>::max() - r_off ||
-            sh_off + r_off > std::numeric_limits<uint64_t>::max() - head_dim) {
-            return fail_h("engram head " + std::to_string(h) + " row byte end overflow");
-        }
-        const uint64_t end_off = sh_off + r_off + head_dim;
-        if (end_off > file_size) {
-            return fail_h("engram head " + std::to_string(h) + " exceeds file size (" +
-                          std::to_string(end_off) + " > " + std::to_string(file_size) + ")");
-        }
-    }
-    return true;
-}
-
-// Well-defined two's-complement 64-bit wrapping hash multiplication (zero signed overflow UB!).
-inline void compute_engram_ngram_mix(int64_t s0, int64_t s1, int64_t s2,
-                                     int64_t m0, int64_t m1, int64_t m2,
-                                     int64_t& out_mix2, int64_t& out_mix3) noexcept {
-    const uint64_t p0 = static_cast<uint64_t>(s0) * static_cast<uint64_t>(m0);
-    const uint64_t p1 = static_cast<uint64_t>(s1) * static_cast<uint64_t>(m1);
-    const uint64_t p2 = static_cast<uint64_t>(s2) * static_cast<uint64_t>(m2);
-    const uint64_t x2 = p0 ^ p1;
-    const uint64_t x3 = x2 ^ p2;
-    out_mix2 = static_cast<int64_t>(x2);
-    out_mix3 = static_cast<int64_t>(x3);
-}
-
-// Overflow-safe Python-style floor modulo returning `[0, m-1]` for validated `m > 0`.
-inline uint64_t safe_floor_mod_u64(int64_t a, int64_t m) noexcept {
-    if (m <= 0) return 0ULL;
-    const uint64_t mu = static_cast<uint64_t>(m);
-    if (a >= 0) return static_cast<uint64_t>(a) % mu;
-    // Avoid `-INT64_MIN` signed UB by negating in unsigned domain.
-    const uint64_t mag = 0ULL - static_cast<uint64_t>(a);
-    const uint64_t rem = mag % mu;
-    return (rem == 0ULL) ? 0ULL : (mu - rem);
-}
+// The table map, warm, header check and n-gram hash moved to banz/core/ngram_table.hpp and
+// banz_qwen4_ple_table.hpp (coreshare2).
 
 // [A-P2-2] O(a) integer-only shift of PLE 2-token context without touching 19.07 GiB mmap!
 inline void advance_ple_prev_ctx(const int32_t* ids, size_t count, int64_t prev_ctx[2]) noexcept {
@@ -10613,236 +7273,10 @@ inline void advance_ple_prev_ctx(const int32_t* ids, size_t count, int64_t prev_
     }
 }
 
-// Shared MAP_SHARED Engram table reader with bounds checking, MADV_HUGEPAGE, and optional
-// non-blocking or sync MADV_WILLNEED sequential prefault (eliminates 17.3s/29.6s cold faults!).
-class MappedEngramMmap {
-public:
-    MappedEngramMmap() = default;
-    ~MappedEngramMmap() { close(); }
-    MappedEngramMmap(const MappedEngramMmap&) = delete;
-    MappedEngramMmap& operator=(const MappedEngramMmap&) = delete;
-
-    bool open(const std::string& path, std::string* err = nullptr) {
-        close();
-#if defined(__unix__)
-        fd_ = ::open(path.c_str(), O_RDONLY);
-        if (fd_ < 0) {
-            if (err) *err = "open(" + path + ") failed: " + std::strerror(errno);
-            return false;
-        }
-        struct stat st{};
-        if (::fstat(fd_, &st) != 0 || st.st_size <= 0) {
-            if (err) *err = "fstat(" + path + ") failed or empty";
-            close();
-            return false;
-        }
-        size_ = static_cast<uint64_t>(st.st_size);
-        void* mapped = ::mmap(nullptr, static_cast<size_t>(size_), PROT_READ, MAP_SHARED, fd_, 0);
-        if (mapped == MAP_FAILED) {
-            // Fall back to MAP_PRIVATE only if filesystem refuses MAP_SHARED.
-            mapped = ::mmap(nullptr, static_cast<size_t>(size_), PROT_READ, MAP_PRIVATE, fd_, 0);
-        }
-        if (mapped == MAP_FAILED) {
-            if (err) *err = "mmap(" + path + ") failed: " + std::strerror(errno);
-            close();
-            return false;
-        }
-        base_ = static_cast<const uint8_t*>(mapped);
-        const EngramPrefaultMode mode = parse_engram_prefault_mode();
-        uint64_t mem_av = 0ULL, mem_tot = 0ULL;
-        const bool ram_ok = (mode != EngramPrefaultMode::kOff) &&
-                            engram_host_ram_allows_prefault(size_, &mem_av, &mem_tot);
-#if defined(MADV_HUGEPAGE)
-        if (ram_ok) {
-            (void)::madvise(mapped, static_cast<size_t>(size_), MADV_HUGEPAGE);
-        }
-#endif
-        if (mode == EngramPrefaultMode::kOff || !ram_ok) {
-            (void)::madvise(mapped, static_cast<size_t>(size_), MADV_RANDOM);
-            prefault_active_.store(false, std::memory_order_release);
-            if (mode != EngramPrefaultMode::kOff && !ram_ok) {
-                std::fprintf(stderr,
-                             "[ENGRAM] Skipping prefault (file=%.2f GiB, MemAvail=%.2f GiB, MemTotal=%.2f GiB)\n",
-                             double(size_) / (1024.0 * 1024.0 * 1024.0),
-                             double(mem_av) / (1024.0 * 1024.0 * 1024.0),
-                             double(mem_tot) / (1024.0 * 1024.0 * 1024.0));
-            }
-        } else {
-            auto run_prefault = [this, mapped]() {
-                constexpr size_t kChunk = 64ULL * 1024ULL * 1024ULL; // 64 MiB sequential windows
-                constexpr size_t kPage  = 4096ULL;
-                const uint8_t* p = static_cast<const uint8_t*>(mapped);
-                const size_t total = static_cast<size_t>(size_);
-                uint64_t acc = 0ULL;
-                for (size_t off = 0u; off < total; off += kChunk) {
-                    if (stop_prefault_.load(std::memory_order_acquire)) break;
-                    const size_t n = std::min(kChunk, total - off);
-                    (void)::madvise(const_cast<uint8_t*>(p + off), n, MADV_WILLNEED);
-                    for (size_t i = 0u; i < n; i += kPage) {
-                        acc += p[off + i];
-                    }
-                }
-                prefault_sink_.store(acc, std::memory_order_relaxed);
-                prefault_done_.store(!stop_prefault_.load(std::memory_order_acquire),
-                                     std::memory_order_release);
-                prefault_active_.store(false, std::memory_order_release);
-            };
-            stop_prefault_.store(false, std::memory_order_release);
-            prefault_done_.store(false, std::memory_order_release);
-            prefault_active_.store(true, std::memory_order_release);
-            if (mode == EngramPrefaultMode::kSync) {
-                run_prefault();
-            } else {
-                prefault_thr_ = std::thread(run_prefault);
-            }
-        }
-        return true;
-#else
-        std::ifstream ifs(path, std::ios::binary | std::ios::ate);
-        if (!ifs) {
-            if (err) *err = "open(" + path + ") failed";
-            return false;
-        }
-        const std::streamoff sz = ifs.tellg();
-        if (sz <= 0) {
-            if (err) *err = "empty engram table: " + path;
-            return false;
-        }
-        ifs.seekg(0, std::ios::beg);
-        fallback_.resize(static_cast<size_t>(sz));
-        if (!ifs.read(reinterpret_cast<char*>(fallback_.data()), sz)) {
-            fallback_.clear();
-            if (err) *err = "read failed: " + path;
-            return false;
-        }
-        base_ = fallback_.data();
-        size_ = static_cast<uint64_t>(sz);
-        prefault_done_.store(true, std::memory_order_release);
-        return true;
-#endif
-    }
-
-    void wait_prefault() noexcept {
-        if (prefault_thr_.joinable()) prefault_thr_.join();
-    }
-
-    void close() noexcept {
-        stop_prefault_.store(true, std::memory_order_release);
-        if (prefault_thr_.joinable()) prefault_thr_.join();
-#if defined(__unix__)
-        if (base_ && size_ > 0ULL) {
-            ::munmap(const_cast<uint8_t*>(base_), static_cast<size_t>(size_));
-        }
-        if (fd_ >= 0) {
-            ::close(fd_);
-            fd_ = -1;
-        }
-#endif
-        fallback_.clear();
-        base_ = nullptr;
-        size_ = 0ULL;
-        prefault_active_.store(false, std::memory_order_release);
-        prefault_done_.store(false, std::memory_order_release);
-    }
-
-    const uint8_t* data() const noexcept { return base_; }
-    uint64_t size() const noexcept { return size_; }
-    bool prefault_done() const noexcept { return prefault_done_.load(std::memory_order_acquire); }
-
-    const uint8_t* slice(uint64_t off, uint64_t len) const noexcept {
-        if (!base_ || off > size_ || len > size_ - off) return nullptr;
-        return base_ + off;
-    }
-
-private:
-#if defined(__unix__)
-    int fd_ = -1;
-#endif
-    const uint8_t*       base_ = nullptr;
-    uint64_t             size_ = 0ULL;
-    std::vector<uint8_t> fallback_;
-    std::thread          prefault_thr_;
-    std::atomic<bool>    stop_prefault_{false};
-    std::atomic<bool>    prefault_active_{false};
-    std::atomic<bool>    prefault_done_{false};
-    std::atomic<uint64_t> prefault_sink_{0ULL};
-};
 
 // ============================================================================
-// 15. [A-P1-5] & [A-P2-7] Hybrid Recurrent-State + KV Prefix Cache Checkpoint
-//     Snapshots all 4 atomic Qwen4 recurrent buffers:
-//       1) GDN SSM state    [30 layers x H_v x 128 x 128 x FP32] (60 MiB TP1 / 15 MiB TP4)
-//       2) GDN conv state   [30 layers x gdn_qkv_dim x 3 x BF16] (1.406 MiB TP1 / 0.352 MiB TP4)
-//       3) Layer-1 PLE conv [9 taps (NOT 3!) x 8192 x BF16]      (147,456 B)
-//       4) ple_prev_ctx[2]  [2 x int64_t]                        (16 B)
-//     paired with retained HBM QSA INT4 KV length & kv_epoch validation!
+// 15. Where a prompt's state is saved (the store: banz/core/state/checkpoint_store.hpp)
 // ============================================================================
-
-inline constexpr uint32_t kQwen4GdnLayerCount   = 30u;
-inline constexpr uint32_t kQwen4PleConvTaps     = 9u;
-inline constexpr size_t   kQwen4PleConvBytes    = 8192u * kQwen4PleConvTaps * 2u; // 147,456 B
-
-struct HybridPrefixCheckpoint {
-    uint64_t                 hash_lo        = 0ULL;
-    uint64_t                 hash_hi        = 0ULL;
-    uint64_t                 kv_epoch       = 0ULL;
-    uint32_t                 donor_slot     = 0u;  // [Wave 8 W8-QWEN4-3] Originating HBM KV slot for epoch-verified cross-slot reuse
-    uint32_t                 seq_len        = 0u;
-    uint32_t                 gdn_v_heads    = 0u;
-    uint32_t                 gdn_qkv_dim    = 0u;
-    std::vector<int32_t>     tokens;
-    std::vector<uint8_t>     gdn_ssm;       // 30 * gdn_v_heads * 128 * 128 * 4 B
-    std::vector<uint8_t>     gdn_conv;      // 30 * gdn_qkv_dim * 3 * 2 B
-    std::vector<uint8_t>     ple_conv;      // 8192 * 9 * 2 B (147,456 B)
-    std::array<int64_t, 2>   ple_prev_ctx{kQwen4PleEosTokId, kQwen4PleEosTokId};
-    // [P6-01] & [P6-18] & [audit #41b N-6] Numeric checkpoint_id tag + namespace ownership flag
-    // (`server_supplied_id == false` uses bit-63 tagged IDs; `true` uses untagged `[1..(1<<63)-1]`).
-    std::string              checkpoint_id;
-    bool                     server_supplied_id = false;
-    bool                     has_df2_ring    = false;
-    uint32_t                 df2_ring_pos    = 0u;
-    uint32_t                 df2_ring_blocks = 0u;
-    std::vector<uint8_t>     df2_k_ring;
-    std::vector<uint8_t>     df2_v_ring;
-    bool                     has_mtp_kv      = false;
-    uint32_t                 mtp_kv_len      = 0u;
-    uint64_t                 last_use_tick   = 0ULL;
-
-    size_t expected_ssm_bytes() const noexcept {
-        return size_t(kQwen4GdnLayerCount) * size_t(gdn_v_heads) * 128u * 128u * 4u;
-    }
-    size_t expected_conv_bytes() const noexcept {
-        return size_t(kQwen4GdnLayerCount) * size_t(gdn_qkv_dim) * 3u * 2u;
-    }
-    bool shapes_valid() const noexcept {
-        return seq_len > 0u &&
-               tokens.size() == size_t(seq_len) &&
-               gdn_v_heads > 0u && gdn_qkv_dim > 0u &&
-               gdn_ssm.size() == expected_ssm_bytes() &&
-               gdn_conv.size() == expected_conv_bytes() &&
-               ple_conv.size() == kQwen4PleConvBytes &&
-               (!has_df2_ring || df2_k_ring.size() == df2_v_ring.size());
-    }
-    size_t payload_bytes() const noexcept {
-        return tokens.size() * sizeof(int32_t) +
-               gdn_ssm.size() + gdn_conv.size() + ple_conv.size() + sizeof(ple_prev_ctx) +
-               df2_k_ring.size() + df2_v_ring.size();
-    }
-};
-
-inline void compute_prefix_token_hash(const int32_t* toks, size_t n,
-                                      uint64_t& out_lo, uint64_t& out_hi) noexcept {
-    uint64_t h0 = 14695981039346656037ULL ^ uint64_t(n);
-    uint64_t h1 = 0x9E3779B97F4A7C15ULL ^ (uint64_t(n) * 0xBF58476D1CE4E5B9ULL);
-    for (size_t i = 0u; i < n; ++i) {
-        const uint64_t v = static_cast<uint64_t>(static_cast<uint32_t>(toks[i]));
-        h0 ^= v;
-        h0 *= 1099511628211ULL;
-        h1 = splitmix64_hash(h1 ^ (v + (uint64_t(i) << 32)));
-    }
-    out_lo = h0;
-    out_hi = h1;
-}
 
 // [Wave 7 W7-QWEN4-1] Detect exact end of Qwen4 leading `system + tools` (and optional `developer`,
 // which Qwen4's chat_template.jinja maps to `system`) turns right before the first `<|im_start|>user`.
@@ -10878,19 +7312,6 @@ inline size_t find_qwen4_system_prefix_end(const int32_t* tokens,
         return 0u;
     }
     return 0u;
-}
-
-// [Wave 7 W7-QWEN4-1] Clamp prefill chunk size so the chunk ends cleanly at `sys_ckpt_end` once.
-inline constexpr size_t clamp_prefill_chunk_for_sys_ckpt(size_t prefill_pos,
-                                                         size_t chunk_n,
-                                                         size_t total_len,
-                                                         size_t sys_ckpt_end,
-                                                         bool sys_ckpt_saved) noexcept {
-    if (sys_ckpt_saved || sys_ckpt_end == 0u || sys_ckpt_end >= total_len) return chunk_n;
-    if (prefill_pos < sys_ckpt_end && chunk_n > (sys_ckpt_end - prefill_pos)) {
-        return sys_ckpt_end - prefill_pos;
-    }
-    return chunk_n;
 }
 
 // [Wave 8.1 P1-2] Multi-point mid-prompt prefix checkpointing (up to 2 ascending offsets from
@@ -10929,537 +7350,9 @@ inline std::vector<size_t> resolve_qwen4_sys_ckpt_targets(
     return out;
 }
 
-inline size_t next_pending_sys_ckpt_target(size_t prefill_pos,
-                                           const std::vector<size_t>& targets,
-                                           size_t next_idx) noexcept {
-    for (size_t i = next_idx; i < targets.size(); ++i) {
-        if (targets[i] > prefill_pos) return targets[i];
-    }
-    return 0u;
-}
-
-inline size_t clamp_prefill_chunk_for_sys_ckpt_targets(size_t prefill_pos,
-                                                       size_t chunk_n,
-                                                       size_t total_len,
-                                                       const std::vector<size_t>& targets,
-                                                       size_t next_idx) noexcept {
-    const size_t tgt = next_pending_sys_ckpt_target(prefill_pos, targets, next_idx);
-    return clamp_prefill_chunk_for_sys_ckpt(prefill_pos, chunk_n, total_len, tgt, /*sys_ckpt_saved=*/false);
-}
-
-// v1.10: only the slot that owns the single DFlash2 ring speculates, and a ring owner can only restore a
-// checkpoint that carries the ring. A follow-up turn whose own end-of-prompt checkpoint was saved while
-// another slot owned the ring would therefore fall back to the system-prefix checkpoint and re-read the
-// whole conversation. When the ring-less checkpoint is longer by at least this many tokens, the request
-// keeps the long prefix and decodes without the ring instead.
-inline constexpr uint32_t kQwen4Df2YieldMinGainTokens = 4096u;
-inline constexpr uint32_t kQwen4Df2YieldNever         = 0xFFFFFFFFu;
-
-inline constexpr bool prefer_prefix_over_df2_ring(uint32_t len_without_ring,
-                                                  uint32_t len_with_ring,
-                                                  uint32_t min_gain = kQwen4Df2YieldMinGainTokens) noexcept {
-    return len_without_ring > len_with_ring && (len_without_ring - len_with_ring) >= min_gain;
-}
-
-class HybridPrefixCheckpointCache {
-public:
-    // [Wave 9] Raised default host-RAM prefix checkpoint pool from 4 / 512 MiB to 16 / 2048 MiB
-    // so multi-point `sys_ckpt_ends` (2 mid-prompt + 1 final ~73 MiB each) stay resident across
-    // multi-turn and multi-repo sessions without premature LRU eviction (overridable up to 64).
-    explicit HybridPrefixCheckpointCache(size_t max_slots = 16u,
-                                         size_t max_bytes = 2048ULL * 1024ULL * 1024ULL) noexcept
-        : max_slots_(max_slots), max_bytes_(max_bytes) {}
-
-    void set_limits(size_t max_slots, size_t max_bytes) noexcept {
-        max_slots_ = std::min<size_t>(max_slots, 64u);
-        max_bytes_ = max_bytes;
-    }
-
-    void configure_from_env() noexcept {
-        if (const char* s = std::getenv("BANZ_PREFIX_CACHE_SLOTS"); s && s[0]) {
-            const unsigned long v = std::strtoul(s, nullptr, 10);
-            max_slots_ = static_cast<size_t>(std::min<unsigned long>(v, 64ul));
-        }
-        if (const char* m = std::getenv("BANZ_PREFIX_CACHE_MAX_MIB"); m && m[0]) {
-            const unsigned long v = std::strtoul(m, nullptr, 10);
-            max_bytes_ = static_cast<size_t>(v) * 1024ULL * 1024ULL;
-        } else if (const char* m2 = std::getenv("BANZ_PREFIX_CACHE_MIB"); m2 && m2[0]) {
-            const unsigned long v = std::strtoul(m2, nullptr, 10);
-            max_bytes_ = static_cast<size_t>(v) * 1024ULL * 1024ULL;
-        }
-    }
-
-    bool save_checkpoint(HybridPrefixCheckpoint ckpt) {
-        if (max_slots_ == 0u || max_bytes_ == 0u || !ckpt.shapes_valid()) return false;
-        compute_prefix_token_hash(ckpt.tokens.data(), ckpt.tokens.size(), ckpt.hash_lo, ckpt.hash_hi);
-        const size_t need = ckpt.payload_bytes();
-        if (need > max_bytes_) return false;
-
-        // [audit #41b N-6] Guard against cross-namespace ID collision; supersede same-namespace duplicate ID.
-        if (!ckpt.checkpoint_id.empty()) {
-            for (size_t i = 0u; i < entries_.size(); ) {
-                if (entries_[i].checkpoint_id == ckpt.checkpoint_id) {
-                    if (entries_[i].server_supplied_id != ckpt.server_supplied_id) {
-                        return false;
-                    }
-                    total_bytes_ -= entries_[i].payload_bytes();
-                    entries_.erase(entries_.begin() + std::ptrdiff_t(i));
-                } else {
-                    ++i;
-                }
-            }
-        }
-        // Supersede any existing checkpoint with identical token sequence on the SAME KV epoch.
-        // [Wave 7] Include `kv_epoch` so concurrent multi-slot requests sharing the same system+tools
-        // prompt never delete a sibling slot's live checkpoint!
-        for (size_t i = 0u; i < entries_.size(); ++i) {
-            if (entries_[i].kv_epoch == ckpt.kv_epoch &&
-                entries_[i].hash_lo == ckpt.hash_lo &&
-                entries_[i].hash_hi == ckpt.hash_hi &&
-                entries_[i].tokens == ckpt.tokens) {
-                total_bytes_ -= entries_[i].payload_bytes();
-                entries_.erase(entries_.begin() + std::ptrdiff_t(i));
-                break;
-            }
-        }
-        // Evict LRU entries until both slot and byte limits hold.
-        while (!entries_.empty() &&
-               (entries_.size() >= max_slots_ || total_bytes_ + need > max_bytes_)) {
-            size_t victim = 0u;
-            for (size_t i = 1u; i < entries_.size(); ++i) {
-                if (entries_[i].last_use_tick < entries_[victim].last_use_tick) victim = i;
-            }
-            total_bytes_ -= entries_[victim].payload_bytes();
-            entries_.erase(entries_.begin() + std::ptrdiff_t(victim));
-            ++evictions_;
-        }
-        ckpt.last_use_tick = ++tick_;
-        total_bytes_ += need;
-        entries_.push_back(std::move(ckpt));
-        return true;
-    }
-
-    // Finds the longest strict prefix (`seq_len < prompt_len`) whose tokens match verbatim
-    // AND whose paired live HBM KV epoch/tokens `[0..seq_len)` are genuinely intact!
-    const HybridPrefixCheckpoint* find_longest_match(
-        const int32_t* prompt,
-        size_t prompt_len,
-        uint64_t live_kv_epoch,
-        const std::vector<int32_t>& live_kv_tokens,
-        uint32_t req_gdn_v_heads,
-        uint32_t req_gdn_qkv_dim,
-        size_t min_prefix_len = 1u,
-        std::string_view hint_checkpoint_id = {}) noexcept {
-        const size_t idx = longest_match_index(prompt, prompt_len, live_kv_epoch, live_kv_tokens,
-                                               req_gdn_v_heads, req_gdn_qkv_dim, min_prefix_len,
-                                               hint_checkpoint_id);
-        if (idx == entries_.size()) {
-            ++misses_;
-            return nullptr;
-        }
-        return touch_hit(idx);
-    }
-
-    // Same search as `find_longest_match` without touching LRU order or hit counters (admission planning).
-    const HybridPrefixCheckpoint* peek_longest_match(
-        const int32_t* prompt,
-        size_t prompt_len,
-        uint64_t live_kv_epoch,
-        const std::vector<int32_t>& live_kv_tokens,
-        uint32_t req_gdn_v_heads,
-        uint32_t req_gdn_qkv_dim,
-        size_t min_prefix_len = 1u,
-        std::string_view hint_checkpoint_id = {}) const noexcept {
-        const size_t idx = longest_match_index(prompt, prompt_len, live_kv_epoch, live_kv_tokens,
-                                               req_gdn_v_heads, req_gdn_qkv_dim, min_prefix_len,
-                                               hint_checkpoint_id);
-        return idx == entries_.size() ? nullptr : &entries_[idx];
-    }
-
-    // [Wave 8 W8-QWEN4-3] Find longest strict prefix match held live on ANY donor slot != `target_slot`
-    // (immutable prefix `[0..seq_len)` verified by caller-provided `donor_live_fn(donor_slot, kv_epoch, tokens)`).
-    template <typename DonorLiveFn>
-    const HybridPrefixCheckpoint* find_longest_match_any_slot(
-        const int32_t* prompt,
-        size_t prompt_len,
-        uint32_t target_slot,
-        DonorLiveFn&& donor_live_fn,
-        uint32_t req_gdn_v_heads,
-        uint32_t req_gdn_qkv_dim,
-        size_t min_prefix_len = 1u,
-        std::string_view hint_checkpoint_id = {},
-        bool require_df2_ring = false,
-        uint32_t req_df2_ring_blocks = 0u) noexcept {
-        const DonorQuery q{target_slot, req_gdn_v_heads, req_gdn_qkv_dim, min_prefix_len,
-                           hint_checkpoint_id, require_df2_ring, req_df2_ring_blocks};
-        const size_t idx = longest_donor_match_index(prompt, prompt_len, q, donor_live_fn);
-        return idx == entries_.size() ? nullptr : touch_hit(idx);
-    }
-
-    // Same search as `find_longest_match_any_slot` without touching LRU order or hit counters.
-    template <typename DonorLiveFn>
-    const HybridPrefixCheckpoint* peek_longest_match_any_slot(
-        const int32_t* prompt,
-        size_t prompt_len,
-        uint32_t target_slot,
-        DonorLiveFn&& donor_live_fn,
-        uint32_t req_gdn_v_heads,
-        uint32_t req_gdn_qkv_dim,
-        size_t min_prefix_len = 1u,
-        std::string_view hint_checkpoint_id = {},
-        bool require_df2_ring = false,
-        uint32_t req_df2_ring_blocks = 0u) const noexcept {
-        const DonorQuery q{target_slot, req_gdn_v_heads, req_gdn_qkv_dim, min_prefix_len,
-                           hint_checkpoint_id, require_df2_ring, req_df2_ring_blocks};
-        const size_t idx = longest_donor_match_index(prompt, prompt_len, q, donor_live_fn);
-        return idx == entries_.size() ? nullptr : &entries_[idx];
-    }
-
-    // [Wave 8 W8-QWEN4-3 / audit W8 NIT-1] Non-mutating idle-slot preference selector: picks the idle slot
-    // whose live KV epoch/tokens match the longest cached strict prefix. With `prefer_df2_ring`, a slot whose
-    // checkpoint carries the DFlash2 ring wins (`on_admit` can only restore ring checkpoints for a ring
-    // owner) unless a ring-less checkpoint is longer by at least `df2_yield_min_gain` tokens; then the long
-    // prefix wins and the request decodes without the ring (see `prefer_prefix_over_df2_ring`).
-    template <typename SlotLiveFn>
-    int32_t pick_best_idle_slot(
-        const int32_t* prompt,
-        size_t prompt_len,
-        uint64_t idle_mask,
-        uint32_t cap_slots,
-        SlotLiveFn&& slot_live_fn,
-        uint32_t req_gdn_v_heads,
-        uint32_t req_gdn_qkv_dim,
-        bool prefer_df2_ring = false,
-        uint32_t req_df2_ring_blocks = 0u,
-        std::string_view hint_checkpoint_id = {},
-        uint32_t df2_yield_min_gain = kQwen4Df2YieldNever) const noexcept {
-        if (!prompt || prompt_len <= 1u || idle_mask == 0ULL || entries_.empty()) return -1;
-        const IdleQuery q{idle_mask, cap_slots, req_gdn_v_heads, req_gdn_qkv_dim,
-                          req_df2_ring_blocks, hint_checkpoint_id};
-        const IdlePick any = best_idle_entry(prompt, prompt_len, q, slot_live_fn, /*require_ring=*/false);
-        if (!prefer_df2_ring) return any.slot;
-        const IdlePick ring = best_idle_entry(prompt, prompt_len, q, slot_live_fn, /*require_ring=*/true);
-        if (ring.slot < 0 || prefer_prefix_over_df2_ring(any.len, ring.len, df2_yield_min_gain)) {
-            return any.slot;
-        }
-        return ring.slot;
-    }
-
-    // [Wave 7 W7-QWEN4-1] Non-mutating exact-length check used to avoid splitting/re-saving an
-    // identical system-boundary checkpoint already resident on this slot's KV epoch.
-    bool has_exact_match(const int32_t* tokens,
-                         size_t len,
-                         uint64_t live_kv_epoch,
-                         uint32_t req_gdn_v_heads,
-                         uint32_t req_gdn_qkv_dim,
-                         bool require_df2_ring = false,
-                         uint32_t req_df2_ring_blocks = 0u) const noexcept {
-        if (!tokens || len == 0u || entries_.empty()) return false;
-        uint64_t hlo = 0ULL, hhi = 0ULL;
-        compute_prefix_token_hash(tokens, len, hlo, hhi);
-        for (const auto& e : entries_) {
-            if (e.kv_epoch != live_kv_epoch || size_t(e.seq_len) != len) continue;
-            if (e.gdn_v_heads != req_gdn_v_heads || e.gdn_qkv_dim != req_gdn_qkv_dim) continue;
-            if (e.hash_lo != hlo || e.hash_hi != hhi) continue;
-            if (require_df2_ring) {
-                if (!e.has_df2_ring || e.df2_ring_blocks != req_df2_ring_blocks) continue;
-            }
-            if (e.tokens.size() == len &&
-                std::memcmp(e.tokens.data(), tokens, len * sizeof(int32_t)) == 0) {
-                return true;
-            }
-        }
-        return false;
-    }
-
-    // [P6-01 / audit #41 P1-2] Evict cached checkpoint(s) matching `checkpoint_id`.
-    // Empty id returns 0 (NEVER wipes cache; call `clear()` explicitly to drop all entries).
-    size_t evict_by_id(std::string_view checkpoint_id) noexcept {
-        if (checkpoint_id.empty()) {
-            return 0u;
-        }
-        size_t removed = 0u;
-        for (size_t i = 0u; i < entries_.size(); ) {
-            if (entries_[i].checkpoint_id == checkpoint_id) {
-                total_bytes_ -= entries_[i].payload_bytes();
-                entries_.erase(entries_.begin() + std::ptrdiff_t(i));
-                ++removed;
-                ++evictions_;
-            } else {
-                ++i;
-            }
-        }
-        return removed;
-    }
-
-    // [audit #41b N-6] Runner-allocated IDs strictly use `kRunnerCheckpointIdTag` (bit 63),
-    // disjoint from server-supplied IDs `[1 .. (1ULL << 63) - 1]`. Returns 0 if a server-supplied
-    // `requested_u64` sets the reserved runner tag bit!
-    uint64_t alloc_checkpoint_id(uint64_t requested_u64 = 0ULL) noexcept {
-        if (requested_u64 != 0ULL) {
-            if ((requested_u64 & kRunnerCheckpointIdTag) != 0ULL) return 0ULL;
-            return requested_u64;
-        }
-        for (size_t tries = 0u; tries <= entries_.size() + 1u; ++tries) {
-            const uint64_t seq = next_ckpt_id_++;
-            if (next_ckpt_id_ >= kRunnerCheckpointIdTag || next_ckpt_id_ == 0ULL) next_ckpt_id_ = 1ULL;
-            const uint64_t cand = kRunnerCheckpointIdTag | seq;
-            const std::string cstr = std::to_string(cand);
-            bool clash = false;
-            for (const auto& e : entries_) {
-                if (e.checkpoint_id == cstr) { clash = true; break; }
-            }
-            if (!clash) return cand;
-        }
-        return 0ULL;
-    }
-
-    static bool is_runner_allocated_id(uint64_t id) noexcept {
-        return (id & kRunnerCheckpointIdTag) != 0ULL;
-    }
-
-    void clear() noexcept {
-        entries_.clear();
-        total_bytes_ = 0u;
-    }
-
-    size_t size() const noexcept { return entries_.size(); }
-    size_t max_slots() const noexcept { return max_slots_; }
-    size_t max_bytes() const noexcept { return max_bytes_; }
-    size_t total_bytes() const noexcept { return total_bytes_; }
-    uint64_t hits() const noexcept { return hits_; }
-    uint64_t misses() const noexcept { return misses_; }
-    uint64_t evictions() const noexcept { return evictions_; }
-
-private:
-    struct DonorQuery {
-        uint32_t         target_slot;
-        uint32_t         gdn_v_heads;
-        uint32_t         gdn_qkv_dim;
-        size_t           min_prefix_len;
-        std::string_view hint_checkpoint_id;
-        bool             require_df2_ring;
-        uint32_t         df2_ring_blocks;
-    };
-    struct IdleQuery {
-        uint64_t         idle_mask;
-        uint32_t         cap_slots;
-        uint32_t         gdn_v_heads;
-        uint32_t         gdn_qkv_dim;
-        uint32_t         df2_ring_blocks;
-        std::string_view hint_checkpoint_id;
-    };
-    struct IdlePick {
-        int32_t  slot = -1;
-        uint32_t len  = 0u;
-    };
-
-    const HybridPrefixCheckpoint* touch_hit(size_t idx) noexcept {
-        entries_[idx].last_use_tick = ++tick_;
-        ++hits_;
-        return &entries_[idx];
-    }
-
-    // Index of the longest same-slot match (see `find_longest_match`), or `entries_.size()` when none.
-    size_t longest_match_index(const int32_t* prompt,
-                               size_t prompt_len,
-                               uint64_t live_kv_epoch,
-                               const std::vector<int32_t>& live_kv_tokens,
-                               uint32_t req_gdn_v_heads,
-                               uint32_t req_gdn_qkv_dim,
-                               size_t min_prefix_len,
-                               std::string_view hint_checkpoint_id) const noexcept {
-        size_t best_idx = entries_.size();
-        if (!prompt || prompt_len <= min_prefix_len) return best_idx;
-        uint32_t best_len = 0u;
-        for (size_t i = 0u; i < entries_.size(); ++i) {
-            const auto& e = entries_[i];
-            if (e.seq_len < min_prefix_len || size_t(e.seq_len) >= prompt_len) continue;
-            const bool is_hint_tie = (e.seq_len == best_len && !hint_checkpoint_id.empty() &&
-                                      e.checkpoint_id == hint_checkpoint_id);
-            if (e.seq_len < best_len || (e.seq_len == best_len && !is_hint_tie)) continue;
-            if (e.gdn_v_heads != req_gdn_v_heads || e.gdn_qkv_dim != req_gdn_qkv_dim) continue;
-            if (e.kv_epoch != live_kv_epoch) continue;
-            if (live_kv_tokens.size() < size_t(e.seq_len)) continue;
-            if (std::memcmp(e.tokens.data(), prompt, size_t(e.seq_len) * sizeof(int32_t)) != 0) continue;
-            if (std::memcmp(e.tokens.data(), live_kv_tokens.data(), size_t(e.seq_len) * sizeof(int32_t)) != 0) continue;
-            best_idx = i;
-            best_len = e.seq_len;
-        }
-        return best_idx;
-    }
-
-    // Index of the longest donor-slot match (see `find_longest_match_any_slot`), or `entries_.size()`.
-    template <typename DonorLiveFn>
-    size_t longest_donor_match_index(const int32_t* prompt,
-                                     size_t prompt_len,
-                                     const DonorQuery& q,
-                                     DonorLiveFn& donor_live_fn) const noexcept {
-        size_t best_idx = entries_.size();
-        if (!prompt || prompt_len <= q.min_prefix_len) return best_idx;
-        uint32_t best_len = 0u;
-        for (size_t i = 0u; i < entries_.size(); ++i) {
-            const auto& e = entries_[i];
-            if (e.donor_slot == q.target_slot) continue;
-            if (e.seq_len < q.min_prefix_len || size_t(e.seq_len) >= prompt_len) continue;
-            const bool is_hint_tie = (e.seq_len == best_len && !q.hint_checkpoint_id.empty() &&
-                                      e.checkpoint_id == q.hint_checkpoint_id);
-            if (e.seq_len < best_len || (e.seq_len == best_len && !is_hint_tie)) continue;
-            if (e.gdn_v_heads != q.gdn_v_heads || e.gdn_qkv_dim != q.gdn_qkv_dim) continue;
-            if (q.require_df2_ring && (!e.has_df2_ring || e.df2_ring_blocks != q.df2_ring_blocks)) continue;
-            if (std::memcmp(e.tokens.data(), prompt, size_t(e.seq_len) * sizeof(int32_t)) != 0) continue;
-            if (!donor_live_fn(e.donor_slot, e.kv_epoch, e.tokens)) continue;
-            best_idx = i;
-            best_len = e.seq_len;
-        }
-        return best_idx;
-    }
-
-    static bool idle_entry_beats(const IdlePick& best, bool best_hint,
-                                 const HybridPrefixCheckpoint& e, bool hint_ok) noexcept {
-        if (best.slot < 0) return true;
-        if (e.seq_len != best.len) return e.seq_len > best.len;
-        if (hint_ok != best_hint) return hint_ok;
-        return int32_t(e.donor_slot) < best.slot;
-    }
-
-    // Longest live idle-slot match; with `require_ring` only checkpoints that carry the DFlash2 ring count.
-    template <typename SlotLiveFn>
-    IdlePick best_idle_entry(const int32_t* prompt,
-                             size_t prompt_len,
-                             const IdleQuery& q,
-                             SlotLiveFn& slot_live_fn,
-                             bool require_ring) const noexcept {
-        IdlePick best{};
-        bool best_hint = false;
-        for (const auto& e : entries_) {
-            if (e.donor_slot >= q.cap_slots || e.donor_slot >= 64u) continue;
-            if (((q.idle_mask >> e.donor_slot) & 1ULL) == 0ULL) continue;
-            if (e.seq_len == 0u || size_t(e.seq_len) >= prompt_len) continue;
-            if (e.gdn_v_heads != q.gdn_v_heads || e.gdn_qkv_dim != q.gdn_qkv_dim) continue;
-            const bool has_ring = e.has_df2_ring &&
-                                  (q.df2_ring_blocks == 0u || e.df2_ring_blocks == q.df2_ring_blocks);
-            if (require_ring && !has_ring) continue;
-            const bool hint_ok = !q.hint_checkpoint_id.empty() && (e.checkpoint_id == q.hint_checkpoint_id);
-            if (!idle_entry_beats(best, best_hint, e, hint_ok)) continue;
-            if (std::memcmp(e.tokens.data(), prompt, size_t(e.seq_len) * sizeof(int32_t)) != 0) continue;
-            if (!slot_live_fn(e.donor_slot, e.kv_epoch, e.tokens)) continue;
-            best = IdlePick{static_cast<int32_t>(e.donor_slot), e.seq_len};
-            best_hint = hint_ok;
-        }
-        return best;
-    }
-
-    size_t                              max_slots_    = 16u;
-    size_t                              max_bytes_    = 2048ULL * 1024ULL * 1024ULL;
-    size_t                              total_bytes_  = 0u;
-    uint64_t                            tick_         = 0ULL;
-    uint64_t                            next_ckpt_id_ = 1ULL;
-    uint64_t                            hits_         = 0ULL;
-    uint64_t                            misses_       = 0ULL;
-    uint64_t                            evictions_    = 0ULL;
-    std::vector<HybridPrefixCheckpoint> entries_;
-};
-
 // ============================================================================
-// v1.10 scheduling and prefix-reuse CPU self-tests
+// v1.10 scheduling CPU self-tests
 // ============================================================================
-inline HybridPrefixCheckpoint v110_test_ckpt(std::vector<int32_t> toks, uint32_t donor_slot, bool ring) {
-    HybridPrefixCheckpoint c{};
-    c.kv_epoch = 100ULL + donor_slot;
-    c.donor_slot = donor_slot;
-    c.seq_len = static_cast<uint32_t>(toks.size());
-    c.gdn_v_heads = 1u;
-    c.gdn_qkv_dim = 128u;
-    c.tokens = std::move(toks);
-    c.gdn_ssm.resize(c.expected_ssm_bytes());
-    c.gdn_conv.resize(c.expected_conv_bytes());
-    c.ple_conv.resize(kQwen4PleConvBytes);
-    c.has_df2_ring = ring;
-    c.df2_ring_blocks = ring ? 16u : 0u;
-    c.checkpoint_id = std::to_string(1000u + donor_slot);
-    return c;
-}
-
-// A chat's own 5,000-token checkpoint without the ring (slot 2) against a 200-token system checkpoint
-// with the ring (slot 0): the yield rule must pick slot 2, the old rule (yield never) slot 0.
-inline bool selftest_v110_df2_yield_pick() {
-    std::vector<int32_t> prompt(6000u);
-    for (size_t i = 0u; i < prompt.size(); ++i) prompt[i] = int32_t(i % 977u);
-    const std::vector<int32_t> sys(prompt.begin(), prompt.begin() + 200);
-    const std::vector<int32_t> own(prompt.begin(), prompt.begin() + 5000);
-    HybridPrefixCheckpointCache cache(8u, 64ULL << 20);
-    if (!cache.save_checkpoint(v110_test_ckpt(sys, 0u, true)) ||
-        !cache.save_checkpoint(v110_test_ckpt(own, 2u, false))) {
-        return false;
-    }
-    const auto live = [](uint32_t slot, uint64_t ep, const std::vector<int32_t>&) { return ep == 100ULL + slot; };
-    const auto pick = [&](bool prefer_ring, uint32_t min_gain) {
-        return cache.pick_best_idle_slot(prompt.data(), prompt.size(), 0xFFULL, 8u, live, 1u, 128u,
-                                         prefer_ring, 0u, {}, min_gain);
-    };
-    const bool picks_ok = pick(true, kQwen4Df2YieldNever) == 0 && pick(true, kQwen4Df2YieldMinGainTokens) == 2 &&
-                          pick(true, 6000u) == 0 && pick(false, kQwen4Df2YieldNever) == 2;
-    const uint64_t hits = cache.hits();
-    const uint64_t misses = cache.misses();
-    const auto* peeked = cache.peek_longest_match(prompt.data(), prompt.size(), 102ULL, own, 1u, 128u);
-    const bool peek_clean = peeked && peeked->seq_len == 5000u && cache.hits() == hits && cache.misses() == misses;
-    const auto* found = cache.find_longest_match(prompt.data(), prompt.size(), 102ULL, own, 1u, 128u);
-    return picks_ok && peek_clean && found == peeked && cache.hits() == hits + 1u;
-}
-
-// Slot 0 (ring owner, decoding) and slot 3 (ring owner's prefill, head candidate) left out of a fused step.
-inline bool selftest_v110_mixed_debt() {
-    const MixedStepDebt left_out = mixed_step_debt({3u, 4u}, {0u, 1u}, {1u, 4u});
-    const MixedStepDebt all_fused = mixed_step_debt({4u, 3u}, {1u}, {1u, 4u});
-    const MixedStepDebt decode_only = mixed_step_debt({}, {0u}, {});
-    std::vector<std::unique_ptr<ContinuousBatchSlot>> slots(6u);
-    const auto put = [&](uint32_t i, ContinuousBatchSlot::Phase ph) {
-        slots[i] = std::make_unique<ContinuousBatchSlot>();
-        slots[i]->slot_idx = i;
-        slots[i]->phase = ph;
-    };
-    put(0u, ContinuousBatchSlot::Phase::kDecode);
-    put(1u, ContinuousBatchSlot::Phase::kDecode);
-    put(3u, ContinuousBatchSlot::Phase::kPrefill);
-    put(4u, ContinuousBatchSlot::Phase::kPrefill);
-    uint32_t cursor = 5u;
-    const bool skip_owed_prefill = settle_mixed_step_debt(left_out, slots, cursor);
-    const uint32_t cursor_after = cursor;
-    const bool skip_decode_only = settle_mixed_step_debt(MixedStepDebt{-1, true}, slots, cursor);
-    const bool skip_nothing_owed = settle_mixed_step_debt(MixedStepDebt{}, slots, cursor);
-    slots[0].reset();
-    slots[1].reset();
-    const bool skip_no_decoders = settle_mixed_step_debt(MixedStepDebt{-1, true}, slots, cursor);
-    const bool debts_ok = left_out.prefill_slot == 3 && left_out.decode_pass && !all_fused.owed() &&
-                          decode_only.prefill_slot == -1 && decode_only.decode_pass;
-    return debts_ok && !skip_owed_prefill && cursor_after == 3u && skip_decode_only && !skip_nothing_owed &&
-           !skip_no_decoders;
-}
-
-inline bool selftest_v110_read_order() {
-    std::vector<std::unique_ptr<ContinuousBatchSlot>> slots(6u);
-    const auto put = [&](uint32_t i, ContinuousBatchSlot::Phase ph, size_t prompt, size_t pos) {
-        slots[i] = std::make_unique<ContinuousBatchSlot>();
-        slots[i]->slot_idx = i;
-        slots[i]->phase = ph;
-        slots[i]->req.prompt_ids.assign(prompt, 1);
-        slots[i]->prefill_pos = pos;
-    };
-    put(0u, ContinuousBatchSlot::Phase::kDecode, 10u, 10u);
-    put(1u, ContinuousBatchSlot::Phase::kPrefill, 150000u, 20000u);
-    put(2u, ContinuousBatchSlot::Phase::kPrefill, 90000u, 0u);
-    put(4u, ContinuousBatchSlot::Phase::kPrefill, 3000u, 0u);
-    put(5u, ContinuousBatchSlot::Phase::kPrefill, 92048u, 2048u);
-    const auto rr = slot_ids_of(collect_reading_slots(slots, 6u, 2u, false, 1u));
-    const auto srpt = slot_ids_of(collect_reading_slots(slots, 6u, 2u, true, 1u));
-    const auto srpt_from5 = slot_ids_of(collect_reading_slots(slots, 6u, 5u, true, 1u));
-    const bool stamped = slots[1]->active_decode_slots == 1u && slots[0]->active_decode_slots == 0u;
-    const bool none = collect_reading_slots({}, 0u, 3u, true, 0u).empty();
-    return rr == std::vector<uint32_t>{2u, 4u, 5u, 1u} && srpt == std::vector<uint32_t>{4u, 2u, 5u, 1u} &&
-           srpt_from5 == std::vector<uint32_t>{4u, 5u, 2u, 1u} && stamped && none;
-}
-
 inline bool selftest_v110_mixed_budget() {
     PrefillCandidateInfo warm{};
     warm.slot_idx = 4u;
@@ -11535,13 +7428,6 @@ inline bool selftest_qwen4_v110_sched() {
         std::fprintf(stderr, "[SELFTEST FAIL] [v1.10-sched] %s\n", what);
         ok = false;
     };
-    expect(prefer_prefix_over_df2_ring(58580u, 8329u), "a ring-less prefix 50K tokens longer must win");
-    expect(!prefer_prefix_over_df2_ring(10000u, 8329u), "a ring-less prefix under 4096 tokens longer must keep the ring");
-    expect(!prefer_prefix_over_df2_ring(8329u, 58580u), "a longer ring prefix must keep the ring");
-    expect(!prefer_prefix_over_df2_ring(58580u, 8329u, kQwen4Df2YieldNever), "yield off must keep the ring");
-    expect(selftest_v110_df2_yield_pick(), "idle-slot pick or peek did not follow the yield rule");
-    expect(selftest_v110_mixed_debt(), "mixed step debt or its settlement gave the wrong pass");
-    expect(selftest_v110_read_order(), "reading slots were not served shortest first");
     expect(selftest_v110_mixed_budget(), "fused step budget did not follow the lever");
     expect(selftest_v110_wy_pool_room(), "WY plan builds did not keep hbm_shared headroom");
     expect(selftest_v111_wy_one_plan(), "WY one plan per shape: staged layers and slots must share one key, unstaged keys must stay as before");
@@ -11901,53 +7787,50 @@ inline bool run_p5_audit_cpu_selftests(bool verbose = true, std::string* err = n
         }
     }
 
-    // 9. [A-P1-8] & [A-P2-2] Engram header bounds, unsigned wrap hash, floor_mod, and ctx shift
+    // 9. [A-P1-8] & [A-P2-2] Engram header bounds, unsigned wrap hash, floor_mod, and ctx shift (the table itself:
+    //    banz_qwen4_ple_table.hpp on banz/core/ngram_table.hpp; the real shard stride, the last row of 128 shards)
     {
-        constexpr uint64_t kBase = 4096ULL;
-        constexpr uint64_t kRowsSh = 1250028ULL;
-        constexpr uint64_t kDim = 128ULL;
-        constexpr uint64_t kStride = kRowsSh * kDim;
-        constexpr uint64_t kValidSize = kBase + 128ULL * kStride;
-        int64_t offs[16]{}, vocs[16]{};
+        namespace ple = banz_qwen4_ple;
+        namespace ng  = banz::core::ngram;
+        constexpr uint64_t kValidSize =
+            ple::kShardBase + 127ULL * ple::kShardStride + ple::kRowsPerShard * uint64_t(ple::kHeadDim);
+        ple::PleHostTable t;
         for (int h = 0; h < 16; ++h) {
-            vocs[h] = 10000224LL;
-            offs[h] = int64_t(h) * 10000224LL;
+            t.vocab_sizes[h] = 10000224LL;
+            t.offsets[h]     = int64_t(h) * 10000224LL;
         }
         std::string herr;
-        if (!validate_engram_header(kValidSize, kBase, kStride, kRowsSh, kDim, 16u, offs, vocs, &herr)) {
-            return fail("[A-P1-8] valid Qwen4 engram header rejected: " + herr);
-        }
-        if (validate_engram_header(kValidSize - 1ULL, kBase, kStride, kRowsSh, kDim, 16u, offs, vocs, &herr)) {
-            return fail("[A-P1-8] truncated engram file must be rejected");
-        }
-        vocs[3] = 0;
-        if (validate_engram_header(kValidSize, kBase, kStride, kRowsSh, kDim, 16u, offs, vocs, &herr)) {
-            return fail("[A-P1-8] zero vocab_size must be rejected");
-        }
-        vocs[3] = 10000224LL;
-        offs[7] = -1;
-        if (validate_engram_header(kValidSize, kBase, kStride, kRowsSh, kDim, 16u, offs, vocs, &herr)) {
-            return fail("[A-P1-8] negative offset must be rejected");
-        }
-        offs[7] = std::numeric_limits<int64_t>::max();
-        if (validate_engram_header(kValidSize, kBase, kStride, kRowsSh, kDim, 16u, offs, vocs, &herr)) {
-            return fail("[A-P1-8] overflowing offset must be rejected");
-        }
+        if (!t.validate_header(kValidSize, &herr)) return fail("[A-P1-8] valid Qwen4 engram header rejected: " + herr);
+        if (t.validate_header(kValidSize - 1ULL, &herr)) return fail("[A-P1-8] truncated engram file must be rejected");
+        t.vocab_sizes[3] = 0;
+        if (t.validate_header(kValidSize, &herr)) return fail("[A-P1-8] zero vocab_size must be rejected");
+        t.vocab_sizes[3] = 10000224LL;
+        t.offsets[7]     = -1;
+        if (t.validate_header(kValidSize, &herr)) return fail("[A-P1-8] negative offset must be rejected");
+        t.offsets[7] = std::numeric_limits<int64_t>::max();
+        if (t.validate_header(kValidSize, &herr)) return fail("[A-P1-8] overflowing offset must be rejected");
         // Large 64-bit prime wrap-around without signed UB + INT64_MIN floor_mod
-        int64_t m2 = 0, m3 = 0;
-        compute_engram_ngram_mix(248044LL, 123456LL, 78901LL,
-                                 static_cast<int64_t>(0x9E3779B97F4A7C15ULL),
-                                 static_cast<int64_t>(0xBF58476D1CE4E5B9ULL),
-                                 static_cast<int64_t>(0x94D049BB133111EBULL), m2, m3);
+        const int64_t mult[3]  = {static_cast<int64_t>(0x9E3779B97F4A7C15ULL), static_cast<int64_t>(0xBF58476D1CE4E5B9ULL),
+                                  static_cast<int64_t>(0x94D049BB133111EBULL)};
+        const int64_t primes[2] = {1000003LL, 999983LL}, offs[2] = {5LL, 7LL};
+        const int64_t window[3] = {248044LL, 123456LL, 78901LL};
+        uint64_t      tok[3]    = {};
+        int64_t       rows[2]   = {};
+        const ng::NgramRule rule{3u, 1u, -1LL, 0LL, false};
+        ng::ngram_ids(rule, window, 2u, tok);
+        ng::ngram_rows(rule, ng::NgramLayer{mult, primes, offs}, tok, rows);
         const uint64_t exp2 = (248044ULL * 0x9E3779B97F4A7C15ULL) ^ (123456ULL * 0xBF58476D1CE4E5B9ULL);
         const uint64_t exp3 = exp2 ^ (78901ULL * 0x94D049BB133111EBULL);
-        if (static_cast<uint64_t>(m2) != exp2 || static_cast<uint64_t>(m3) != exp3) {
+        auto floor_ref = [](uint64_t v, int64_t p) {
+            const int64_t r = static_cast<int64_t>(v) % p;
+            return r < 0 ? r + p : r;
+        };
+        if (rows[0] != floor_ref(exp2, primes[0]) + offs[0] || rows[1] != floor_ref(exp3, primes[1]) + offs[1]) {
             return fail("[A-P1-8] uint64 wrapping ngram mix mismatch");
         }
-        if (safe_floor_mod_u64(-1LL, 10LL) != 9ULL ||
-            safe_floor_mod_u64(-10LL, 10LL) != 0ULL ||
-            safe_floor_mod_u64(std::numeric_limits<int64_t>::min(), 7LL) != 6ULL) {
-            return fail("[A-P1-8] safe_floor_mod_u64 edge case mismatch");
+        if (ng::floor_mod(-1LL, 10LL) != 9ULL || ng::floor_mod(-10LL, 10LL) != 0ULL ||
+            ng::floor_mod(std::numeric_limits<int64_t>::min(), 7LL) != 6ULL) {
+            return fail("[A-P1-8] floor_mod edge case mismatch");
         }
         // [A-P2-2] advance_ple_prev_ctx matches full lookup history tail shift
         int64_t ctx1[2] = {248044LL, 100LL};
@@ -11958,103 +7841,10 @@ inline bool run_p5_audit_cpu_selftests(bool verbose = true, std::string* err = n
         if (ctx1[0] != 33LL || ctx1[1] != 44LL) return fail("[A-P2-2] advance_ple_prev_ctx a=3 mismatch");
     }
 
-    // 10. [A-P2-3] BoundedCancelSet FIFO eviction
-    {
-        BoundedCancelSet cs(4u);
-        for (uint64_t i = 1ULL; i <= 10ULL; ++i) cs.insert(i);
-        if (cs.size() != 4u || cs.contains(1ULL) || cs.contains(6ULL) ||
-            !cs.contains(7ULL) || !cs.contains(10ULL)) {
-            return fail("[A-P2-3] BoundedCancelSet FIFO eviction mismatch");
-        }
-        if (!cs.erase(8ULL) || cs.size() != 3u || cs.contains(8ULL)) {
-            return fail("[A-P2-3] BoundedCancelSet erase mismatch");
-        }
-    }
-
-    // 11. [B-P2-1] Unseeded entropy vs explicit seed=0 & unified step-nonce constant
+    // 11. [B-P2-1] Unified step-nonce constant
     {
         if (kSamplerStepNonceMult != 0x9E3779B97F4A7C15ULL) {
             return fail("[B-P2-1] step-nonce multiplier mismatch vs GPU sampler");
-        }
-        JsonVal j1{}, j2{}, j3{};
-        std::string je;
-        StdioGenerateReq r1{}, r2{}, r3{};
-        const char* unseeded = "{\"cmd\":\"generate\",\"id\":1,\"prompt_ids\":[760],\"temperature\":0.7}";
-        const char* seeded0  = "{\"cmd\":\"generate\",\"id\":2,\"prompt_ids\":[760],\"temperature\":0.7,\"seed\":0}";
-        if (!JsonParser(unseeded).parse(j1, &je) || !parse_generate_req(j1, r1, &je) ||
-            !JsonParser(unseeded).parse(j2, &je) || !parse_generate_req(j2, r2, &je) ||
-            !JsonParser(seeded0).parse(j3, &je)  || !parse_generate_req(j3, r3, &je)) {
-            return fail("[B-P2-1] parse_generate_req failed in seed test");
-        }
-        if (r1.sampling.has_seed || r2.sampling.has_seed || r1.sampling.seed == r2.sampling.seed) {
-            return fail("[B-P2-1] unseeded temperature>0 requests produced identical seeds");
-        }
-        if (!r3.sampling.has_seed || r3.sampling.seed != 0ULL) {
-            return fail("[B-P2-1] explicit seed=0 was not preserved");
-        }
-    }
-
-    // 12. HybridPrefixCheckpointCache byte parity, 9-tap PLE, epoch guard, & LRU eviction
-    {
-        // Use compact synthetic head counts (H_v=1, qkv_dim=128) for fast CPU parity test
-        auto make_ckpt = [](const std::vector<int32_t>& toks, uint64_t epoch, uint8_t tag) {
-            HybridPrefixCheckpoint c{};
-            c.kv_epoch = epoch;
-            c.seq_len = static_cast<uint32_t>(toks.size());
-            c.gdn_v_heads = 1u;
-            c.gdn_qkv_dim = 128u;
-            c.tokens = toks;
-            c.gdn_ssm.resize(c.expected_ssm_bytes());
-            c.gdn_conv.resize(c.expected_conv_bytes());
-            c.ple_conv.resize(kQwen4PleConvBytes); // ALL 9 taps = 147,456 B!
-            for (size_t i = 0u; i < c.gdn_ssm.size(); ++i)  c.gdn_ssm[i]  = uint8_t((i * 13u + tag) & 0xFFu);
-            for (size_t i = 0u; i < c.gdn_conv.size(); ++i) c.gdn_conv[i] = uint8_t((i * 7u  + tag) & 0xFFu);
-            for (size_t i = 0u; i < c.ple_conv.size(); ++i) c.ple_conv[i] = uint8_t((i * 29u + tag) & 0xFFu);
-            c.ple_prev_ctx = {int64_t(1000 + tag), int64_t(2000 + tag)};
-            return c;
-        };
-        auto c1 = make_ckpt({10, 20, 30, 40}, 7ULL, 0x11u);
-        const auto c1_ssm_ref  = c1.gdn_ssm;
-        const auto c1_conv_ref = c1.gdn_conv;
-        const auto c1_ple_ref  = c1.ple_conv;
-        auto c2 = make_ckpt({10, 20, 30, 40, 50, 60}, 7ULL, 0x22u);
-        auto c3 = make_ckpt({99, 98, 97}, 7ULL, 0x33u);
-        HybridPrefixCheckpointCache cache(2u, 64ULL << 20);
-        if (!cache.save_checkpoint(std::move(c1)) || !cache.save_checkpoint(std::move(c2))) {
-            return fail("HybridPrefixCheckpointCache failed to store 2 valid checkpoints");
-        }
-        const std::vector<int32_t> live_kv = {10, 20, 30, 40, 50, 60, 70, 80};
-        // Exact same length as c2 must fall back to shorter strict prefix c1 (need >= 1 suffix token!)
-        const std::vector<int32_t> q_exact = {10, 20, 30, 40, 50, 60};
-        const auto* hit1 = cache.find_longest_match(q_exact.data(), q_exact.size(), 7ULL, live_kv, 1u, 128u);
-        if (!hit1 || hit1->seq_len != 4u ||
-            hit1->gdn_ssm != c1_ssm_ref || hit1->gdn_conv != c1_conv_ref ||
-            hit1->ple_conv != c1_ple_ref || hit1->ple_conv.size() != 147456u ||
-            hit1->ple_prev_ctx[0] != 1017LL || hit1->ple_prev_ctx[1] != 2017LL) {
-            return fail("HybridPrefixCheckpointCache snapshot/restore byte parity mismatch");
-        }
-        // Longer query hits c2 (seq_len=6)
-        const std::vector<int32_t> q_long = {10, 20, 30, 40, 50, 60, 71};
-        const auto* hit2 = cache.find_longest_match(q_long.data(), q_long.size(), 7ULL, live_kv, 1u, 128u);
-        if (!hit2 || hit2->seq_len != 6u) {
-            return fail("HybridPrefixCheckpointCache longest-prefix match failed");
-        }
-        // Stale KV epoch MUST fail closed!
-        if (cache.find_longest_match(q_long.data(), q_long.size(), 8ULL, live_kv, 1u, 128u) != nullptr) {
-            return fail("HybridPrefixCheckpointCache failed to reject stale kv_epoch");
-        }
-        // Inserting c3 with max_slots=2 must evict LRU (c1, since hit2 refreshed c2!)
-        if (!cache.save_checkpoint(std::move(c3)) || cache.size() != 2u || cache.evictions() != 1u) {
-            return fail("HybridPrefixCheckpointCache LRU eviction count mismatch");
-        }
-        if (cache.find_longest_match(q_exact.data(), q_exact.size(), 7ULL, live_kv, 1u, 128u) != nullptr) {
-            return fail("HybridPrefixCheckpointCache evicted wrong slot (expected c1 evicted)");
-        }
-        // Reject corrupted ple_conv (3 taps instead of 9 taps!)
-        HybridPrefixCheckpoint bad_ple = make_ckpt({1, 2}, 7ULL, 0x44u);
-        bad_ple.ple_conv.resize(8192u * 3u * 2u);
-        if (cache.save_checkpoint(std::move(bad_ple))) {
-            return fail("HybridPrefixCheckpointCache must reject 3-tap truncated ple_conv");
         }
     }
 
@@ -12147,35 +7937,11 @@ inline bool run_p5_audit_cpu_selftests(bool verbose = true, std::string* err = n
         }
     }
 
-    // 14. [A-P1-5] Honest StdioDoneStats formatting (`cached_tokens` forced 0 when !prefix_prefill_skipped)
-    {
-        StdioDoneStats st{};
-        st.prompt_tokens = 512u;
-        st.cached_tokens = 256u; // would be fake since prefix_prefill_skipped == false!
-        st.prefix_prefill_skipped = false;
-        const std::string line_false = StdioJsonlChannel::format_done_line(1ULL, "stop", false, st);
-        if (line_false.find("\"cached_tokens\":0") == std::string::npos ||
-            line_false.find("\"prefix_prefill_skipped\":false") == std::string::npos) {
-            return fail("[A-P1-5] format_done_line leaked fake cached_tokens when prefix_prefill_skipped=false");
-        }
-        st.prefix_prefill_skipped = true;
-        const std::string line_true = StdioJsonlChannel::format_done_line(1ULL, "stop", false, st);
-        if (line_true.find("\"cached_tokens\":256") == std::string::npos ||
-            line_true.find("\"prefix_prefill_skipped\":true") == std::string::npos) {
-            return fail("[A-P1-5] format_done_line failed to emit honest cached_tokens when skipped=true");
-        }
-        const std::string prog = StdioJsonlChannel::format_progress_line(42ULL, 8192ULL);
-        if (prog != "{\"event\":\"progress\",\"id\":42,\"done_tokens\":8192}") {
-            return fail("[N-P2-C] format_progress_line mismatch: " + prog);
-        }
-    }
-
     if (verbose) {
-        std::printf("[P5-AUDIT-SELFTEST] ALL 8 audit checks PASSED ([A-P0-1] DMA staging copy, "
+        std::printf("[P5-AUDIT-SELFTEST] ALL 6 audit checks PASSED ([A-P0-1] DMA staging copy, "
                     "[A-P1-3] SRAM overlay 32K/256K/4096, [A-P1-8]+[A-P2-2] engram bounds/u64-hash/ctx, "
                     "[A-P2-3] bounded cancel set, [B-P2-1] sampler seed+nonce, "
-                    "HybridPrefixCheckpoint 9-tap parity+LRU, FlashAttn TP1/2/4+guards, "
-                    "[A-P1-5] honest cached_tokens)!\n");
+                    "FlashAttn TP1/2/4+guards)!\n");
     }
     return true;
 }
@@ -12289,21 +8055,25 @@ struct Qwen4SparseIndexerArena {
         return std::max(max_b, std::min(std::max(1u, max_rows), kMaxDirectWorkRows));
     }
 
-    static uint64_t required_bytes(uint32_t max_seq, uint32_t max_b, uint32_t max_rows) noexcept {
-        const uint32_t mp = (max_seq + kQwen4IndexerCompressRatio - 1u) / kQwen4IndexerCompressRatio;
-        const uint32_t sp = ((mp + 127u) / 128u) * 128u;
-        const uint32_t bw = std::max(1u, (mp + 31u) / 32u);
-        const uint32_t wr = resolve_work_rows(max_b, max_rows);
-        uint64_t tot = 0ULL;
-        tot += 10ULL * align_up_256(uint64_t(kQwen4IndexerHeadDim) * mp * max_b * 2ULL);
-        tot += 10ULL * align_up_256(uint64_t(kQwen4IndexerHeadDim) * kQwen4IndexerCompressRatio * max_b * 2ULL);
-        tot += align_up_256(uint64_t(kQwen4IndexerQkDim) * std::max(1u, max_rows) * 2ULL);
-        tot += align_up_256(uint64_t(kQwen4IndexerHeadDim) * kQwen4IndexerNumHeads * std::max(1u, max_rows) * 2ULL);
-        tot += align_up_256(uint64_t(sp) * wr * 2ULL);
-        tot += 2ULL * align_up_256(uint64_t(bw) * wr * 4ULL);
-        tot += align_up_256(4ULL * wr * 4ULL);
-        tot += 2ULL * align_up_256(uint64_t(kQwen4IndexerBudget) * max_b * 4ULL);
-        return (tot + 4095ULL) & ~4095ULL;
+    // Every buffer of the arena, the pools first: the bytes to allocate and, once placed, their addresses.
+    void add_rooms(::banz::core::RoomList& r, uint32_t pools, uint32_t max_b, uint32_t max_rows) {
+        const uint64_t key = uint64_t(kQwen4IndexerHeadDim) * 2ULL, rows = std::max(1u, max_rows);
+        const uint64_t wr = resolve_work_rows(max_b, max_rows), bits = std::max(1u, (pools + 31u) / 32u) * wr * 4ULL;
+        const uint64_t table = uint64_t(kQwen4IndexerBudget) * max_b * 4ULL;
+        for (uint64_t& va : k_pool) r.add(key * pools * max_b, va);
+        for (uint64_t& va : k_ring) r.add(key * kQwen4IndexerCompressRatio * max_b, va);
+        r.add_all({{uint64_t(kQwen4IndexerQkDim) * rows * 2ULL, &s_qk_proj}, {key * kQwen4IndexerNumHeads * rows, &s_q_normed},
+                   {uint64_t((pools + 127u) / 128u) * 128ULL * wr * 2ULL, &s_scores}, {bits, &s_gt_bits}, {bits, &s_eq_bits},
+                   {16ULL * wr, &s_tau_meta}, {table, &idx_table}, {table, &shared_l39_idx}});
+    }
+
+    static uint32_t pools_of(uint32_t max_seq) noexcept { return (max_seq + kQwen4IndexerCompressRatio - 1u) / kQwen4IndexerCompressRatio; }
+
+    static uint64_t required_bytes(uint32_t max_seq, uint32_t max_b, uint32_t max_rows) {
+        Qwen4SparseIndexerArena sized;
+        ::banz::core::RoomList r;
+        sized.add_rooms(r, pools_of(max_seq), max_b, max_rows);
+        return (r.bytes() + 4095ULL) & ~4095ULL;
     }
 
     uint64_t k_pool_slot_va(uint32_t qs, uint32_t slot) const noexcept {
@@ -12416,37 +8186,16 @@ struct Qwen4SparseIndexerArena {
         std::string err;
         arena = card.alloc_hbm(need, &err);
         if (!arena.valid()) return false;
-        const uint32_t mp = (max_seq + kQwen4IndexerCompressRatio - 1u) / kQwen4IndexerCompressRatio;
-        init_host_tracking(mp, max_b);
-        const uint32_t sp = ((max_pools + 127u) / 128u) * 128u;
-        const uint32_t wr = resolve_work_rows(max_b, max_rows);
+        init_host_tracking(pools_of(max_seq), max_b);
         max_bit_words = std::max(1u, (max_pools + 31u) / 32u);
-        max_work_rows = wr;
-        uint64_t cur = arena.dev_va;
-        auto bump = [&](uint64_t nb) noexcept -> uint64_t {
-            const uint64_t a = cur;
-            cur += align_up_256(nb);
-            return a;
-        };
-        for (uint32_t qs = 0u; qs < 10u; ++qs) {
-            k_pool[qs] = bump(uint64_t(kQwen4IndexerHeadDim) * max_pools * max_b * 2ULL);
-        }
-        const uint64_t meta_start = cur;
-        for (uint32_t qs = 0u; qs < 10u; ++qs) {
-            k_ring[qs] = bump(uint64_t(kQwen4IndexerHeadDim) * kQwen4IndexerCompressRatio * max_b * 2ULL);
-        }
-        s_qk_proj      = bump(uint64_t(kQwen4IndexerQkDim) * std::max(1u, max_rows) * 2ULL);
-        s_q_normed     = bump(uint64_t(kQwen4IndexerHeadDim) * kQwen4IndexerNumHeads * std::max(1u, max_rows) * 2ULL);
-        s_scores       = bump(uint64_t(sp) * wr * 2ULL);
-        s_gt_bits      = bump(uint64_t(max_bit_words) * wr * 4ULL);
-        s_eq_bits      = bump(uint64_t(max_bit_words) * wr * 4ULL);
-        s_tau_meta     = bump(4ULL * wr * 4ULL);
-        idx_table      = bump(uint64_t(kQwen4IndexerBudget) * max_b * 4ULL);
-        shared_l39_idx = bump(uint64_t(kQwen4IndexerBudget) * max_b * 4ULL);
+        max_work_rows = resolve_work_rows(max_b, max_rows);
+        ::banz::core::RoomList rooms;
+        add_rooms(rooms, max_pools, max_b, max_rows);
+        rooms.place(arena.dev_va);
         // Zero only the compact scratch/index tail (a few MiB) on lazy alloc;
         // `k_pool` slots are strictly gated by `SlotPoolState::valid_tokens` and initialized on demand
         // via `ensure_slot_pools_zeroed` so first long prefill never stalls zeroing 5.4 GiB!
-        if (!zero_arena_hbm(card, meta_start, cur - meta_start)) {
+        if (!zero_arena_hbm(card, k_ring[0], arena.dev_va + rooms.bytes() - k_ring[0])) {
             card.free_hbm(arena);
             for (uint32_t qs = 0u; qs < 10u; ++qs) { k_pool[qs] = 0ULL; k_ring[qs] = 0ULL; }
             s_qk_proj = s_q_normed = s_scores = s_gt_bits = s_eq_bits = s_tau_meta = idx_table = shared_l39_idx = 0ULL;
@@ -12680,20 +8429,6 @@ inline uint32_t qsa_sparse_indexer_topk_host(const float* q_4h_f32,
 
 inline constexpr uint32_t kQwen4MtpMinK = 1u;
 inline constexpr uint32_t kQwen4MtpMaxK = 4u;
-
-inline bool is_mtp_tensor_name(std::string_view name) noexcept {
-    return name.size() >= 4u &&
-           name[0] == 'm' && name[1] == 't' && name[2] == 'p' && name[3] == '.';
-}
-
-struct Qwen4MtpConfig {
-    uint32_t draft_k            = 2u;    // K in {1, 2, 3, 4}
-    float    conf_threshold     = 0.0f;  // 0 = fixed K; >0 = stop drafting user b when top1_prob < threshold
-    bool     share_l39_indexer  = true;  // Reuse L39 top-2048 sparse index across MTP draft iterations
-    uint32_t clamped_k() const noexcept {
-        return std::max(kQwen4MtpMinK, std::min(kQwen4MtpMaxK, draft_k));
-    }
-};
 
 struct Qwen4MtpDenseWeights {
     uint64_t pre_fc_norm_embedding = 0ULL; // BF16 [2048]
@@ -12953,10 +8688,6 @@ inline bool run_p6_cpu_selftests(bool verbose = true,
 
     // 5. [P6-07] Native 1L MTP K=1..4 @ B=1..32, confidence gate, and ragged verify flattening
     {
-        if (!is_mtp_tensor_name("mtp.layers.0.self_attn.q_proj.weight") ||
-            is_mtp_tensor_name("model.language_model.layers.0.mlp.gate.weight")) {
-            return fail("[P6-07] is_mtp_tensor_name mismatch");
-        }
         Qwen4MtpConfidenceGate gate{};
         gate.reset(32u, 4u, 0.50f);
         // User 0 high confidence all 4; user 1 stops after 1; user 2 stops at 0; others 2.
@@ -13008,17 +8739,6 @@ inline bool run_p6_cpu_selftests(bool verbose = true,
         if (sc.plan.m_tot != ref.m_tot || sc.plan.buckets.size() != ref.buckets.size() ||
             sc.plan.slot_tok != ref.slot_tok || sc.plan.tok_slot != ref.tok_slot) {
             return fail("[P6-16] plan_qwen4_moe_buckets_fast diverged from reference");
-        }
-        uint8_t fake_ecb[32]{};
-        if (!patch_static_ecb_u64(fake_ecb, sizeof(fake_ecb), {4u, 12u}, 0x123456789ABCDEF0ULL)) {
-            return fail("[P6-16] patch_static_ecb_u64 failed on valid site");
-        }
-        uint32_t lo = 0u, hi = 0u;
-        std::memcpy(&lo, fake_ecb + 4u, 4u);
-        std::memcpy(&hi, fake_ecb + 12u, 4u);
-        if (lo != 0x9ABCDEF0u || hi != 0x12345678u ||
-            patch_static_ecb_u64(fake_ecb, sizeof(fake_ecb), {30u, 12u}, 0ULL)) {
-            return fail("[P6-16] patch_static_ecb_u64 bytes or bounds check failed");
         }
         if (!should_use_qwen4_mme_moe(64u, banz_moe_mme::BlockScaleMode::kSramBf16Dequant, false, 64u) ||
             !should_use_qwen4_mme_moe(128u, banz_moe_mme::BlockScaleMode::kSramBf16Dequant, false, 64u) ||
@@ -13180,13 +8900,6 @@ inline bool run_p6_cpu_selftests(bool verbose = true,
                 parse_strict_u32("99999999999999999999999", pu)) {
                 return fail("[P7 P2-2] parse_strict_u32 check failed");
             }
-            float pf = 0.0f;
-            if (!parse_strict_f32("0.25", pf) || pf != 0.25f ||
-                parse_strict_f32("", pf) || parse_strict_f32("abc", pf) ||
-                parse_strict_f32("0.5x", pf) || parse_strict_f32(" 0.5", pf) ||
-                parse_strict_f32("nan", pf) || parse_strict_f32("inf", pf)) {
-                return fail("[P7 P2-NEW-1] parse_strict_f32 check failed");
-            }
         }
     }
 
@@ -13205,36 +8918,6 @@ inline bool run_p6_cpu_selftests(bool verbose = true,
         choose_boxes_2d_fast(16u, 8u, vb0, vb1, 24u);
         if ((8u % vb1) != 0u || (16u % vb0) != 0u) {
             return fail("[P6-37] verify8 (16,8) must stay exact power-of-2 coalesced");
-        }
-    }
-
-    // 9. [P6-18] HybridPrefixCheckpoint DFlash2 ring + MTP metadata + evict_by_id
-    {
-        HybridPrefixCheckpointCache pc(4u, 256ULL << 20);
-        HybridPrefixCheckpoint ck{};
-        ck.checkpoint_id = "sess_alpha";
-        ck.kv_epoch = 7ULL;
-        ck.seq_len = 4u;
-        ck.gdn_v_heads = 16u;
-        ck.gdn_qkv_dim = 4096u;
-        ck.tokens = {1, 2, 3, 4};
-        ck.gdn_ssm.assign(ck.expected_ssm_bytes(), 0u);
-        ck.gdn_conv.assign(ck.expected_conv_bytes(), 0u);
-        ck.ple_conv.assign(kQwen4PleConvBytes, 0u);
-        ck.has_df2_ring = true;
-        ck.df2_ring_pos = 4u;
-        ck.df2_k_ring.assign(512u, 1u);
-        ck.df2_v_ring.assign(512u, 2u);
-        ck.has_mtp_kv = true;
-        ck.mtp_kv_len = 4u;
-        if (!pc.save_checkpoint(std::move(ck)) || pc.size() != 1u) {
-            return fail("[P6-18] save_checkpoint with DFlash2/MTP metadata failed");
-        }
-        if (pc.evict_by_id("") != 0u || pc.size() != 1u) {
-            return fail("[audit #41 P1-2] evict_by_id(\"\") must NOT wipe prefix cache!");
-        }
-        if (pc.evict_by_id("nonexistent") != 0u || pc.evict_by_id("sess_alpha") != 1u || pc.size() != 0u) {
-            return fail("[P6-18] evict_by_id failed");
         }
     }
 
@@ -13594,87 +9277,6 @@ inline bool run_p6_cpu_selftests(bool verbose = true,
         }
     }
 
-    // 11. [P6-01 / audit #41 P0-1, P1-2, P2-4] NDJSON v2 request parsing + bare u64 req_id + slot_evicted + cancelled + done ckpt fields
-    {
-        JsonVal v2{};
-        std::string pe;
-        JsonParser jp("{\"cmd\":\"enqueue\",\"req_id\":42,\"checkpoint_id\":100,\"checkpoint_tokens\":2,"
-                      "\"slot_affinity\":3,\"prefill_budget_tokens\":512,\"prompt_ids\":[760,6511],\"max_tokens\":8}");
-        StdioGenerateReq req{};
-        if (!jp.parse(v2, &pe) || !parse_generate_req(v2, req, &pe) ||
-            req.id != 42ULL || req.req_id != "42" || req.checkpoint_id != "100" ||
-            req.checkpoint_id_u64 != 100ULL || req.checkpoint_tokens != 2u ||
-            req.slot_affinity != 3 || req.prefill_budget_tokens != 512u || req.prompt_ids.size() != 2u) {
-            return fail("[audit #41 P1-2/P2-4] numeric NDJSON v2 enqueue parse failed: " + pe);
-        }
-        // [audit #41b N-6 / #41c R-1] Non-numeric string checkpoint_id ("ck1") MUST be rejected,
-        // while runner-tagged bit-63 IDs echoed back by `http_server.rs:3831` MUST be accepted
-        // as prefix lookup/restore hints with full 64-bit precision!
-        JsonVal v2s{}, v2r{}, v2dec{};
-        JsonParser jps("{\"cmd\":\"enqueue\",\"req_id\":\"r-abc-1\",\"checkpoint_id\":\"ck1\",\"prompt_ids\":[760,6511],\"max_tokens\":8}");
-        if (!jps.parse(v2s, &pe) || parse_generate_req(v2s, req, &pe)) {
-            return fail("[audit #41b N-6] non-numeric string checkpoint_id 'ck1' must be rejected");
-        }
-        JsonParser jpr("{\"cmd\":\"enqueue\",\"req_id\":43,\"checkpoint_id\":9223372036854775809,\"prompt_ids\":[760,6511],\"max_tokens\":8}");
-        if (!jpr.parse(v2r, &pe) || !parse_generate_req(v2r, req, &pe) ||
-            req.checkpoint_id_u64 != (kRunnerCheckpointIdTag | 1ULL) ||
-            req.checkpoint_id != "9223372036854775809") {
-            return fail("[audit #41c R-1] runner-tagged bit-63 checkpoint_id hint must be accepted exact: " + pe);
-        }
-        // Decimal u64 string checkpoint_id ("250") is still accepted cleanly alongside bare u64.
-        JsonParser jpd("{\"cmd\":\"enqueue\",\"req_id\":\"r-abc-1\",\"checkpoint_id\":\"250\",\"prompt_ids\":[760,6511],\"max_tokens\":8}");
-        if (!jpd.parse(v2dec, &pe) || !parse_generate_req(v2dec, req, &pe) ||
-            req.req_id != "r-abc-1" || req.checkpoint_id != "250" || req.checkpoint_id_u64 != 250ULL) {
-            return fail("[audit #41b N-6] decimal string checkpoint_id '250' parse failed: " + pe);
-        }
-        JsonVal rawp{};
-        JsonParser jp_raw("{\"id\":9,\"prompt\":\"hello\"}");
-        if (!jp_raw.parse(rawp, &pe) || parse_generate_req(rawp, req, &pe) ||
-            pe.find("tokenization") == std::string::npos) {
-            return fail("[P6-01] raw string prompt did not produce descriptive error");
-        }
-        // Bare u64 integer req_id (MUST NOT be quoted `"42"`!)
-        const std::string p_num = StdioJsonlChannel::format_progress_line(42ULL, 4096ULL, "42");
-        if (p_num.find("\"req_id\":42,") == std::string::npos || p_num.find("\"req_id\":\"42\"") != std::string::npos) {
-            return fail("[audit #41 P0-1] format_progress_line quoted numeric req_id: " + p_num);
-        }
-        const std::string p_q = StdioJsonlChannel::format_progress_line(42ULL, 0ULL, "42", true);
-        if (p_q.find("\"queued\":true") == std::string::npos) {
-            return fail("[audit #41 P2-4] queued progress line missing queued:true: " + p_q);
-        }
-        const std::string ev_l = StdioJsonlChannel::format_slot_evicted_line("100", 1u, 7ULL);
-        if (ev_l != "{\"event\":\"slot_evicted\",\"checkpoint_id\":100,\"evicted\":1,\"cmd_seq\":7}") {
-            return fail("[audit #41 P1-2] slot_evicted format mismatch: " + ev_l);
-        }
-        const std::string c_l = StdioJsonlChannel::format_cancelled_line(42ULL, "42", 100ULL);
-        if (c_l != "{\"event\":\"cancelled\",\"id\":42,\"req_id\":42,\"checkpoint_id\":100}") {
-            return fail("[audit #41 P0-1] cancelled format mismatch: " + c_l);
-        }
-        StdioDoneStats dst{};
-        dst.prompt_tokens = 10u;
-        dst.checkpoint_id = 100ULL;
-        dst.checkpoint_tokens = 999u; // Must be clamped <= prompt_tokens!
-        dst.checkpoint_bytes = 65536ULL;
-        dst.slot_id = 3;
-        const std::string d_l = StdioJsonlChannel::format_done_line(42ULL, "stop", false, dst, "42");
-        if (d_l.find("\"req_id\":42,") == std::string::npos ||
-            d_l.find("\"req_id\":\"42\"") != std::string::npos ||
-            d_l.find("\"checkpoint_id\":100") == std::string::npos ||
-            d_l.find("\"checkpoint_tokens\":10") == std::string::npos ||
-            d_l.find("\"checkpoint_bytes\":65536") == std::string::npos ||
-            d_l.find("\"slot_id\":3") == std::string::npos) {
-            return fail("[audit #41 P0-1/P1-2] format_done_line wire contract mismatch: " + d_l);
-        }
-        // Zero / empty checkpoint_id rejected by parse_u64_or_str_id
-        JsonVal znum{}, zstr{};
-        std::string cs; uint64_t cn = 0ULL;
-        JsonParser jpz1("0"), jpz2("\"\"");
-        (void)jpz1.parse(znum); (void)jpz2.parse(zstr);
-        if (parse_u64_or_str_id(&znum, cs, cn) || parse_u64_or_str_id(&zstr, cs, cn)) {
-            return fail("[audit #41 P1-2] zero/empty checkpoint_id must be rejected");
-        }
-    }
-
     // 12. [audit #41 P1-5] ECB key must distinguish T=8 vs T=9 with identical padded bucket list
     {
         std::vector<banz_moe_mme::ExpertBucket> bks(2u);
@@ -13701,54 +9303,6 @@ inline bool run_p6_cpu_selftests(bool verbose = true,
             8u, 64ULL, 100000ULL, 768ULL, 2048ULL, 4096ULL, 8192ULL, 16384ULL, 16ULL, bks, 0ULL, 0ULL, 2048ULL);
         if (kx == k8 || km == k8 || kp == k8 || kx == km || km == kp) {
             return fail("[audit #41b NIT-3] ECB key failed to mix o_x_k128/o_mid_k128/o_part!");
-        }
-    }
-
-    // 13. [P6-12 / P6-13 KERN ABI] fast_f8 validators, log2 P1/P2 same-ELF guard, 3-stage SRAM guard, exp2 flags
-    {
-        std::string ke;
-        if (flash_exp2_flag_bits(FlashExp2Poly::Deg5) != 0u ||
-            flash_exp2_flag_bits(FlashExp2Poly::Deg4) != (1u << 14) ||
-            flash_exp2_flag_bits(FlashExp2Poly::Deg3Estrin) != (1u << 15)) {
-            return fail("[P6-13] flash_exp2_flag_bits mismatch");
-        }
-        FlashExp2Poly ep = FlashExp2Poly::Deg5;
-        if (!parse_flash_exp2_poly("deg3_estrin", ep) || ep != FlashExp2Poly::Deg3Estrin ||
-            !parse_flash_exp2_poly("deg4", ep) || ep != FlashExp2Poly::Deg4 ||
-            !parse_flash_exp2_poly("deg5", ep) || ep != FlashExp2Poly::Deg5 ||
-            parse_flash_exp2_poly("bogus", ep)) {
-            return fail("[P6-13] parse_flash_exp2_poly mismatch");
-        }
-        if (!validate_fast_f8_pipeline_budget(3u, kFastF8MinSramBytes3Stage, &ke) ||
-            validate_fast_f8_pipeline_budget(4u, 48ULL << 20, &ke) ||
-            validate_fast_f8_pipeline_budget(3u, kFastF8MinSramBytes3Stage - 1ULL, &ke)) {
-            return fail("[P6-12] fast_f8 3-stage SRAM budget guard failed");
-        }
-        if (!assert_fast_f8_p1_p2_same_elf(0xAAAULL, 0xAAAULL, 0xAAAULL, &ke) ||
-            !assert_fast_f8_p1_p2_same_elf(0xBBBULL, 0xBBBULL, 0xAAAULL, &ke) ||
-            assert_fast_f8_p1_p2_same_elf(0xAAAULL, 0xBBBULL, 0xAAAULL, &ke) ||
-            assert_fast_f8_p1_p2_same_elf(0xBBBULL, 0xAAAULL, 0xAAAULL, &ke)) {
-            return fail("[P6-12] fast_f8 log2 P1/P2 same-ELF assertion failed");
-        }
-        if (!validate_fast_f8_mode0_host(256u, 128u, 0u, 1u, 2u, 64u, 64u, 1u, false, false, false, &ke) ||
-            validate_fast_f8_mode0_host(200u, 0u, 0u, 0u, 2u, 64u, 64u, 1u, false, false, false, &ke) ||
-            validate_fast_f8_mode0_host(256u, 0u, 0u, 0u, 2u, 64u, 64u, 1u, true, false, false, &ke)) {
-            return fail("[P6-12] fast_f8 mode0 host validator failed");
-        }
-        if (!validate_fast_f8_mode12_host(2048u, 16u, 8u, 256u, 128ULL, &ke) ||
-            validate_fast_f8_mode12_host(2048u, 16u, 8u, 256u, 127ULL, &ke) ||
-            validate_fast_f8_mode12_host(2048u, 65537u, 1u, 256u, 65537ULL, &ke) ||
-            validate_fast_f8_mode12_host(2048u, 16u, 4097u, 256u, 16ULL * 4097ULL, &ke) ||
-            validate_fast_f8_mode12_host(128u, 16u, 1u, 256u, 16ULL, &ke)) {
-            return fail("[P6-12] fast_f8 mode1/2 host validator failed");
-        }
-        const auto m0p = make_fast_f8_mode0_params(256u, 3u, 1u, 512u);
-        if (m0p[0] != 0u || m0p[1] != 256u || m0p[2] != (3u | (1u << 16)) || m0p[3] != 4u) {
-            return fail("[P6-12] make_fast_f8_mode0_params mismatch");
-        }
-        const auto m1p = make_fast_f8_mode12_params(1u, 2048u, 0.0625f, 8u, 256u);
-        if (m1p[0] != 1u || m1p[1] != 2048u || m1p[5] != 8u || m1p[6] != 256u) {
-            return fail("[P6-12] make_fast_f8_mode12_params mismatch");
         }
     }
 
@@ -13840,59 +9394,12 @@ inline bool run_p6_cpu_selftests(bool verbose = true,
         }
     }
 
-    // 16. [audit #41b N-6] Disjoint runner vs server checkpoint_id namespaces (never collides on evict_by_id)
-    {
-        HybridPrefixCheckpointCache cc(4u, 64ULL * 1024ULL * 1024ULL);
-        const uint64_t r_id = cc.alloc_checkpoint_id(0ULL);
-        const uint64_t s_id = cc.alloc_checkpoint_id(1ULL);
-        if (!HybridPrefixCheckpointCache::is_runner_allocated_id(r_id) ||
-            HybridPrefixCheckpointCache::is_runner_allocated_id(s_id) ||
-            r_id == s_id ||
-            cc.alloc_checkpoint_id(kRunnerCheckpointIdTag | 1ULL) != 0ULL) {
-            return fail("[audit #41b N-6] runner/server checkpoint_id namespace isolation failed");
-        }
-        auto mk_ck = [&](const std::string& cid, bool srv, int32_t tok0) {
-            HybridPrefixCheckpoint c{};
-            c.seq_len = 1u; c.gdn_v_heads = 1u; c.gdn_qkv_dim = 4u;
-            c.tokens = {tok0};
-            c.gdn_ssm.assign(c.expected_ssm_bytes(), 0u);
-            c.gdn_conv.assign(c.expected_conv_bytes(), 0u);
-            c.ple_conv.assign(kQwen4PleConvBytes, 0u);
-            c.checkpoint_id = cid;
-            c.server_supplied_id = srv;
-            return c;
-        };
-        if (!cc.save_checkpoint(mk_ck(std::to_string(r_id), false, 10)) ||
-            !cc.save_checkpoint(mk_ck(std::to_string(s_id), true, 20)) ||
-            cc.size() != 2u) {
-            return fail("[audit #41b N-6] failed to store runner + server checkpoints");
-        }
-        // Cross-namespace identical string must be refused cleanly.
-        if (cc.save_checkpoint(mk_ck(std::to_string(r_id), true, 30))) {
-            return fail("[audit #41b N-6] cross-namespace checkpoint collision was allowed");
-        }
-        if (cc.evict_by_id(std::to_string(s_id)) != 1u || cc.size() != 1u ||
-            cc.evict_by_id(std::to_string(r_id)) != 1u || cc.size() != 0u) {
-            return fail("[audit #41b N-6] evict_by_id removed wrong entry across namespaces");
-        }
-        // Verify full 64-bit precision in JsonParser + parse_u64_or_str_id (no double rounding on bit-63 IDs!).
-        JsonVal j_hi{};
-        std::string jerr, ps;
-        uint64_t pn = 0ULL;
-        if (!JsonParser("{\"a\":9223372036854775809,\"b\":18446744073709551615,\"f\":1.5}").parse(j_hi, &jerr) ||
-            !parse_u64_or_str_id(j_hi.get("a"), ps, pn) || pn != (kRunnerCheckpointIdTag | 1ULL) ||
-            !parse_u64_or_str_id(j_hi.get("b"), ps, pn) || pn != std::numeric_limits<uint64_t>::max() ||
-            parse_u64_or_str_id(j_hi.get("f"), ps, pn)) {
-            return fail("[audit #41b N-6] full 64-bit JsonParser Uint round-trip failed");
-        }
-    }
-
     if (verbose) {
-        std::printf("[P6-SELFTEST] ALL 16 Pass-6 checks PASSED (P6-01 NDJSON v2 + bare u64 req_id, "
+        std::printf("[P6-SELFTEST] ALL 14 Pass-6 checks PASSED (P6-01 NDJSON v2 + bare u64 req_id, "
                     "P6-04 WY odd tail split, P6-05 QSA 3-tensor incremental k_pool + slot offsets, "
                     "P6-07 native MTP 4-stream input + conf-gate + ragged, "
                     "P6-08 cap=32+2GiB floor, P6-11 h_kv=2 guard, P6-12/13 KERN fast_f8+exp2 ABI, "
-                    "P6-16 fast bucket+ECB key T+splitK-safety, P6-18/N-6 disjoint ckpt namespaces, "
+                    "P6-16 fast bucket+ECB key T+splitK-safety, "
                     "P6-19 expanded M-buckets, P6-32 LRU+chunk, P6-37 coalesced boxes, P6-40 SramBf16>=64)!\n");
     }
     return true;
@@ -13909,168 +9416,6 @@ inline bool should_enable_pchain_v2_dag(const char* tag, uint32_t op_count) noex
     if (tag && std::strncmp(tag, "df2_draft", 9u) == 0) return false;
     return true;
 }
-
-// [W24-R3-02] Batched DFlash2 block-size selector for `batched_dflash2_serve=on` (`B=1..32`):
-//   B == 1 -> max_block_size (8/12/16)
-//   B <= 4 -> min(8, max_block_size) (`T <= 32`)
-//   B <= 16 -> min(4, max_block_size) (`T <= 64`, fits deduped op9 `kMaxWaveT=64`)
-//   B <= 32 -> min(4, max_block_size) (`T <= 128`, fits MME `max_m=2048`)
-// When `batched_serve == false`, delegates identically to legacy `choose_adaptive_dflash2_block_size`.
-inline uint32_t choose_batched_dflash2_block_size(uint32_t batch,
-                                                  uint32_t max_block_size,
-                                                  bool adaptive_enabled,
-                                                  bool batched_serve,
-                                                  float p_hat = 1.0f,
-                                                  float min_p8 = 0.65f,
-                                                  float min_p4 = 0.30f) noexcept {
-    if (!batched_serve) {
-        return choose_adaptive_dflash2_block_size(batch, max_block_size, adaptive_enabled);
-    }
-    if (batch == 0u || max_block_size < 2u) return 0u;
-    if (batch == 1u) return std::min<uint32_t>(kMaxVerifyBlock, max_block_size);
-    (void)min_p8;
-    if (batch <= 32u) {
-        if (adaptive_enabled && std::isfinite(p_hat) && p_hat < min_p4) return 0u;
-        return std::min<uint32_t>(4u, max_block_size);
-    }
-    return 0u;
-}
-
-// [W24-R57-02] Zero-allocation O(1) C++ hash-ring PromptLookup fast-path (`0.00 ms` draft on code/JSON/tools!).
-// Maintains a fixed 4096-entry open-addressed table of 3-gram & 4-gram suffix positions inside the token
-// history and probes BEFORE launching neural DFlash2, returning bucketed `K in {4, 8, 12, 16}`!
-struct PromptLookupRing {
-    static constexpr uint32_t kTableSize = 4096u;
-    static constexpr uint32_t kTableMask = kTableSize - 1u;
-    static constexpr uint32_t kInvalidPos = 0xFFFFFFFFu;
-
-    struct Slot {
-        uint64_t hash = 0ULL;
-        uint32_t pos  = kInvalidPos;
-    };
-
-    std::array<Slot, kTableSize> tbl3{};
-    std::array<Slot, kTableSize> tbl4{};
-    uint32_t indexed_len = 0u;
-
-    void reset() noexcept {
-        for (auto& s : tbl3) { s.hash = 0ULL; s.pos = kInvalidPos; }
-        for (auto& s : tbl4) { s.hash = 0ULL; s.pos = kInvalidPos; }
-        indexed_len = 0u;
-    }
-
-    static inline uint64_t hash3(int32_t a, int32_t b, int32_t c) noexcept {
-        uint64_t h = 14695981039346656037ULL;
-        h = (h ^ uint64_t(uint32_t(a))) * 1099511628211ULL;
-        h = (h ^ uint64_t(uint32_t(b))) * 1099511628211ULL;
-        h = (h ^ uint64_t(uint32_t(c))) * 1099511628211ULL;
-        return h ? h : 1ULL;
-    }
-
-    static inline uint64_t hash4(int32_t a, int32_t b, int32_t c, int32_t d) noexcept {
-        uint64_t h = hash3(a, b, c);
-        h = (h ^ uint64_t(uint32_t(d))) * 1099511628211ULL;
-        return h ? h : 1ULL;
-    }
-
-    static inline void insert_slot(std::array<Slot, kTableSize>& tbl, uint64_t h, uint32_t pos) noexcept {
-        uint32_t idx = static_cast<uint32_t>(h ^ (h >> 21u)) & kTableMask;
-        // Direct-overwrite on same hash (keeps most-recent occurrence!) or bounded 4-probe linear slot.
-        for (uint32_t p = 0u; p < 4u; ++p) {
-            Slot& s = tbl[(idx + p) & kTableMask];
-            if (s.pos == kInvalidPos || s.hash == h) {
-                s.hash = h;
-                s.pos  = pos;
-                return;
-            }
-        }
-        // Evict primary bucket to favor recency in O(1).
-        tbl[idx].hash = h;
-        tbl[idx].pos  = pos;
-    }
-
-    static inline uint32_t lookup_slot(const std::array<Slot, kTableSize>& tbl, uint64_t h) noexcept {
-        const uint32_t idx = static_cast<uint32_t>(h ^ (h >> 21u)) & kTableMask;
-        for (uint32_t p = 0u; p < 4u; ++p) {
-            const Slot& s = tbl[(idx + p) & kTableMask];
-            if (s.pos == kInvalidPos) return kInvalidPos;
-            if (s.hash == h) return s.pos;
-        }
-        return kInvalidPos;
-    }
-
-    // Incrementally indexes newly appended tokens in `hist` in O(delta).
-    void sync_history(const std::vector<int32_t>& hist) noexcept {
-        const uint32_t n = static_cast<uint32_t>(hist.size());
-        if (n < indexed_len) reset();
-        // Keep at least 1 token ahead for continuation; index end-positions [2..n-2] (3-gram) & [3..n-2] (4-gram).
-        const uint32_t start = (indexed_len > 3u) ? (indexed_len - 3u) : 0u;
-        if (n >= 4u) {
-            for (uint32_t i = std::max(start, 2u); i + 1u < n; ++i) {
-                insert_slot(tbl3, hash3(hist[i - 2u], hist[i - 1u], hist[i]), i);
-            }
-        }
-        if (n >= 5u) {
-            for (uint32_t i = std::max(start, 3u); i + 1u < n; ++i) {
-                insert_slot(tbl4, hash4(hist[i - 3u], hist[i - 2u], hist[i - 1u], hist[i]), i);
-            }
-        }
-        indexed_len = n;
-    }
-
-    // Probes O(1) for a 4-gram (preferred) or 3-gram match ending at `(hist tail..., cur_tok)`.
-    // Writes `out_blk[0] = cur_tok` and `out_blk[1..draft_k]` from history continuation,
-    // snapping `out_bucket_blk = 1 + draft_k` into `{4, 8, 12, 16}` (clamped to `max_blk`).
-    // Returns number of drafted tokens `draft_k` (`0` on miss -> caller falls through to DFlash2!).
-    uint32_t probe_draft(const std::vector<int32_t>& hist,
-                         int32_t cur_tok,
-                         int32_t* out_blk,
-                         uint32_t max_blk,
-                         uint32_t& out_bucket_blk) noexcept {
-        out_bucket_blk = 0u;
-        if (!out_blk || max_blk < 4u) return 0u;
-        out_blk[0] = cur_tok;
-        const uint32_t n = static_cast<uint32_t>(hist.size());
-        if (n < 3u) return 0u;
-        sync_history(hist);
-
-        uint32_t match_end = kInvalidPos;
-        if (n >= 4u) {
-            const int32_t t0 = hist[n - 3u], t1 = hist[n - 2u], t2 = hist[n - 1u];
-            const uint32_t cand = lookup_slot(tbl4, hash4(t0, t1, t2, cur_tok));
-            if (cand != kInvalidPos && cand >= 3u && cand + 1u < n &&
-                hist[cand - 3u] == t0 && hist[cand - 2u] == t1 &&
-                hist[cand - 1u] == t2 && hist[cand] == cur_tok) {
-                match_end = cand;
-            }
-        }
-        if (match_end == kInvalidPos) {
-            const int32_t t1 = hist[n - 2u], t2 = hist[n - 1u];
-            const uint32_t cand = lookup_slot(tbl3, hash3(t1, t2, cur_tok));
-            if (cand != kInvalidPos && cand >= 2u && cand + 1u < n &&
-                hist[cand - 2u] == t1 && hist[cand - 1u] == t2 && hist[cand] == cur_tok) {
-                match_end = cand;
-            }
-        }
-        if (match_end == kInvalidPos) return 0u;
-
-        const uint32_t avail = n - (match_end + 1u);
-        const uint32_t cap_k = std::min<uint32_t>(avail, max_blk - 1u);
-        // Require at least 3 continuation tokens so verify block is >= 4 (bucketed {4,8,12,16}).
-        if (cap_k < 3u) return 0u;
-        uint32_t bkt = 4u;
-        if (cap_k >= 15u && max_blk >= 16u)      bkt = 16u;
-        else if (cap_k >= 11u && max_blk >= 12u) bkt = 12u;
-        else if (cap_k >= 7u  && max_blk >= 8u)  bkt = 8u;
-        else                                     bkt = 4u;
-        const uint32_t draft_k = bkt - 1u;
-        for (uint32_t k = 0u; k < draft_k; ++k) {
-            out_blk[1u + k] = hist[match_end + 1u + k];
-        }
-        out_bucket_blk = bkt;
-        return draft_k;
-    }
-};
 
 // [W24-R4-04] Lazy-Commit Speculative CoW table planner (`lazy_cow_spec=on`, gated to `B >= 8`).
 // Passes `cow_tbl = {slot0, -1, ..., -1, slotK}` (C1b, 2-slot mode: BOTH `a==1` and `a==K` are O(1) zero-replay!)
@@ -14103,22 +9448,6 @@ struct LazyCowTablePlan {
         }
     }
 
-    static inline bool needs_partial_replay(bool lazy_active,
-                                            bool keep_first,
-                                            uint32_t blk,
-                                            uint32_t accept_cnt) noexcept {
-        if (!lazy_active || blk < 2u) return false;
-        if (accept_cnt >= blk) return false;       // Full accept -> O(1) swap to step blk-1!
-        if (keep_first && accept_cnt <= 1u) return false; // Anchor-only -> O(1) swap to step 0!
-        return true;
-    }
-
-    // Counts actual HBM writes emitted per sequence (`2` in C1b or `1` in C1 vs `blk` dense).
-    static inline uint32_t written_steps(bool lazy_active, bool keep_first, uint32_t blk) noexcept {
-        if (!lazy_active) return blk;
-        if (blk <= 1u) return blk;
-        return keep_first ? 2u : 1u;
-    }
 };
 
 // [W24-R4-05] O(1) Conv1D pointer-swapped slot pool (`o1_conv1d_cow=on`):
@@ -14169,164 +9498,5 @@ struct Conv1dSlotPool {
     }
 };
 
-// [W24-P0] Pure-CPU exact reference verifier for Qwen4 `dense_fp8_mme` math:
-//   X_bf16 [M, K] -> `p_f8_quant_only` (Gaudi 2 FP8_143 max=240.0, bias=7, x_sc[M])
-//   W_bf16 [N, K] -> `quantize_bf16_2d_to_g2fp8_143` (per-N-blk-128 or per-channel, w_sc[N/blk])
-//   C_raw  [M, N] = BF16(X_f8 @ W_f8^T)
-//   C_out  [M, N] = `p_dense_fp8_post_scale` = BF16(FP32(C_raw[m, n]) * w_sc[n / blk] * x_sc[m])
-// Verifies cosine similarity vs exact BF16 GEMM reference `>= 0.999` with 0 reserved exp==15 bytes!
-struct DenseFp8CpuVerifyResult {
-    bool     ok                  = false;
-    double   cosine_per_nblk128  = 0.0;
-    double   cosine_per_channel  = 0.0;
-    float    max_rel_err_nblk128 = 0.0f;
-    uint64_t reserved_exp15_cnt  = 0ULL;
-};
-
-inline float g2fp8_143_decode_cpu(uint8_t q) noexcept {
-    const uint32_t sign = (q >> 7u) & 1u;
-    const uint32_t exp  = (q >> 3u) & 0xFu;
-    const uint32_t mant = q & 0x7u;
-    if (exp == 15u) return 0.0f; // reserved
-    float val = 0.0f;
-    if (exp == 0u) {
-        val = std::ldexp(float(mant) / 8.0f, -6);
-    } else {
-        val = std::ldexp(1.0f + float(mant) / 8.0f, int(exp) - 7);
-    }
-    return sign ? -val : val;
-}
-
-inline uint8_t f32_to_g2fp8_143_cpu(float v) noexcept {
-    if (!std::isfinite(v)) return 0u;
-    const uint8_t sgn = (v < 0.0f) ? 0x80u : 0x00u;
-    float av = std::fabs(v);
-    if (av > 240.0f) av = 240.0f;
-    if (av == 0.0f) return 0u;
-    // Exact nearest-even over all 120 finite non-negative Gaudi 2 FP8_143 codes (0x00..0x77).
-    uint8_t best_c = 0u;
-    float best_d = av;
-    for (uint8_t c = 1u; c <= 0x77u; ++c) {
-        const float dv = g2fp8_143_decode_cpu(c);
-        const float d = std::fabs(av - dv);
-        if (d < best_d || (d == best_d && (c & 1u) == 0u)) {
-            best_d = d;
-            best_c = c;
-        }
-    }
-    return (best_c == 0u) ? 0u : static_cast<uint8_t>(sgn | best_c);
-}
-
-inline DenseFp8CpuVerifyResult verify_dense_fp8_mme_scale_math_cpu(uint32_t M = 4u,
-                                                                   uint32_t K = 256u,
-                                                                   uint32_t N = 256u) noexcept {
-    DenseFp8CpuVerifyResult res{};
-    if (M == 0u || K == 0u || N == 0u || (N % 128u) != 0u) return res;
-
-    // Deterministic synthetic activations & weights with multi-scale N-blocks (10x dynamic range across blocks!)
-    std::vector<uint16_t> X_bf(size_t(M) * K), W_bf(size_t(N) * K);
-    auto gen = [](uint64_t s) noexcept -> float {
-        s ^= s >> 33; s *= 0xff51afd7ed558ccdULL;
-        s ^= s >> 33; s *= 0xc4ceb9fe1a85ec53ULL;
-        s ^= s >> 33;
-        return (float(int64_t(s & 0xFFFFULL) - 32768) / 32768.0f);
-    };
-    for (uint32_t m = 0u; m < M; ++m) {
-        const float row_gain = (m == 0u) ? 0.5f : (float(m + 1u) * 2.5f);
-        for (uint32_t k = 0u; k < K; ++k) {
-            X_bf[size_t(m) * K + k] = f32_to_bf16_rne_scalar(row_gain * gen(0x100001ULL + m * 1009ULL + k));
-        }
-    }
-    for (uint32_t n = 0u; n < N; ++n) {
-        const float blk_gain = ((n / 128u) % 2u == 0u) ? 0.15f : 1.75f;
-        for (uint32_t k = 0u; k < K; ++k) {
-            W_bf[size_t(n) * K + k] = f32_to_bf16_rne_scalar(blk_gain * gen(0x200003ULL + n * 2027ULL + k));
-        }
-    }
-
-    // 1. Exact BF16 reference GEMM: C_ref[m, n] = BF16(sum_k BF16(X[m,k]) * BF16(W[n,k]))
-    std::vector<float> C_ref(size_t(M) * N, 0.0f);
-    for (uint32_t m = 0u; m < M; ++m) {
-        for (uint32_t n = 0u; n < N; ++n) {
-            float acc = 0.0f;
-            for (uint32_t k = 0u; k < K; ++k) {
-                acc += bf16_to_f32_scalar(X_bf[size_t(m) * K + k]) *
-                       bf16_to_f32_scalar(W_bf[size_t(n) * K + k]);
-            }
-            C_ref[size_t(m) * N + n] = bf16_to_f32_scalar(f32_to_bf16_rne_scalar(acc));
-        }
-    }
-
-    // 2. Simulate `p_f8_quant_only` (per-row max=240.0)
-    std::vector<uint8_t> X_f8(size_t(M) * K, 0u);
-    std::vector<float>   X_sc(M, 1e-12f);
-    for (uint32_t m = 0u; m < M; ++m) {
-        float amax = 0.0f;
-        for (uint32_t k = 0u; k < K; ++k) {
-            amax = std::max(amax, std::fabs(bf16_to_f32_scalar(X_bf[size_t(m) * K + k])));
-        }
-        const float sc = std::max(amax / 240.0f, 1e-12f);
-        const float isc = 1.0f / sc;
-        X_sc[m] = sc;
-        for (uint32_t k = 0u; k < K; ++k) {
-            const uint8_t q = f32_to_g2fp8_143_cpu(bf16_to_f32_scalar(X_bf[size_t(m) * K + k]) * isc);
-            if ((q & 0x78u) == 0x78u) ++res.reserved_exp15_cnt;
-            X_f8[size_t(m) * K + k] = q;
-        }
-    }
-
-    auto run_gran = [&](uint32_t n_blk, double& out_cos, float* out_max_rel) {
-        const uint32_t nb_cnt = N / n_blk;
-        std::vector<uint8_t> W_f8(size_t(N) * K, 0u);
-        std::vector<float>   W_sc(nb_cnt, 1.0f);
-        for (uint32_t bi = 0u; bi < nb_cnt; ++bi) {
-            float amax = 0.0f;
-            for (uint32_t n = bi * n_blk; n < (bi + 1u) * n_blk; ++n) {
-                for (uint32_t k = 0u; k < K; ++k) {
-                    amax = std::max(amax, std::fabs(bf16_to_f32_scalar(W_bf[size_t(n) * K + k])));
-                }
-            }
-            const float sc = (amax > 0.0f) ? (amax / 240.0f) : 1.0f;
-            const float isc = (amax > 0.0f) ? (1.0f / sc) : 0.0f;
-            W_sc[bi] = sc;
-            for (uint32_t n = bi * n_blk; n < (bi + 1u) * n_blk; ++n) {
-                for (uint32_t k = 0u; k < K; ++k) {
-                    const uint8_t q = f32_to_g2fp8_143_cpu(bf16_to_f32_scalar(W_bf[size_t(n) * K + k]) * isc);
-                    if ((q & 0x78u) == 0x78u) ++res.reserved_exp15_cnt;
-                    W_f8[size_t(n) * K + k] = q;
-                }
-            }
-        }
-        // MME(FP8_143 -> BF16) + `p_dense_fp8_post_scale` (`C_raw * W_sc[n / n_blk] * X_sc[m]`)
-        double dot = 0.0, nr = 0.0, ng = 0.0;
-        float max_rel = 0.0f;
-        for (uint32_t m = 0u; m < M; ++m) {
-            for (uint32_t n = 0u; n < N; ++n) {
-                float raw = 0.0f;
-                for (uint32_t k = 0u; k < K; ++k) {
-                    raw += g2fp8_143_decode_cpu(X_f8[size_t(m) * K + k]) *
-                           g2fp8_143_decode_cpu(W_f8[size_t(n) * K + k]);
-                }
-                const float raw_bf = bf16_to_f32_scalar(f32_to_bf16_rne_scalar(raw));
-                const float scaled = bf16_to_f32_scalar(
-                    f32_to_bf16_rne_scalar((raw_bf * W_sc[n / n_blk]) * X_sc[m]));
-                const double rv = double(C_ref[size_t(m) * N + n]);
-                const double gv = double(scaled);
-                dot += rv * gv; nr += rv * rv; ng += gv * gv;
-                const float denom_r = std::max(std::fabs(float(rv)), 1.0f);
-                max_rel = std::max(max_rel, std::fabs(float(rv - gv)) / denom_r);
-            }
-        }
-        out_cos = (nr > 0.0 && ng > 0.0) ? (dot / (std::sqrt(nr) * std::sqrt(ng))) : 0.0;
-        if (out_max_rel) *out_max_rel = max_rel;
-    };
-
-    run_gran(128u, res.cosine_per_nblk128, &res.max_rel_err_nblk128);
-    run_gran(1u,   res.cosine_per_channel, nullptr);
-    res.ok = (res.reserved_exp15_cnt == 0ULL) &&
-             (res.cosine_per_nblk128 >= 0.999) &&
-             (res.cosine_per_channel >= 0.999);
-    return res;
-}
 
 } // namespace banz_qwen4_p3

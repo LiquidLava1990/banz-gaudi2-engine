@@ -108,7 +108,7 @@ def summarize(lines, model, batch, steps, warmup, *, step_ms=None, stream_gbps=2
     multiplicities = (_verify_ids(records, selected, groups, batch, layers, experts, widths)
                       if verify_ids else None)
     ids = mean(x[0] for x in selected.values())
-    # Per-rank HC, other fixed, shared and output head inventory (Astra B).
+    # Per-rank HC, other fixed, shared and output head inventory (the).
     # Keep original useful weight bytes even when a stage expands FP8 to BF16.
     fixed = sum((686047232, 2652382208, 251822080, 1017118720) if qwen else
                 (70788600, 3046665600, 264305664, 317194240))
@@ -199,7 +199,7 @@ if __name__ == "__main__":
     p.add_argument("--steps", type=int, default=32)
     p.add_argument("--warmup", type=int)
     p.add_argument("--stream-gbps", type=float, default=2287,
-                   help="Per-card mixed traffic scenario, default Astra stream reference")
+                   help="Per-card mixed traffic scenario, default the reference")
     p.add_argument("--step-ms", type=float, help="Matched ordinary warm wall ms per step")
     p.add_argument("--verify-ids", action="store_true",
                    help="Require full rank-zero ROUTE_IDS and verify every measured step")

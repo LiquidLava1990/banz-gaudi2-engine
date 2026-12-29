@@ -1,0 +1,6 @@
+/* A backend module exports its C entry and nothing else (cmake/wp3.cmake); libstdc++ keeps namespace std visible
+   under -fvisibility=hidden, so the template code it instantiates is made local here. */
+{
+    global: banz_backend_serve;
+    local: *;
+};

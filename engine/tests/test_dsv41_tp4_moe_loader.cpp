@@ -2,7 +2,7 @@
 // CPU test of the two routed expert layouts a DeepSeek V4.1 1214 pack can have, from the pack tag to the launches:
 //   EP4          96 whole experts a rank at intermediate 2304, local l is expert 4 * l + rank (the pack as B4 writes it)
 //   TP4-sharded  all 384 experts on every rank at intermediate 576, local l is expert l
-//                (`tp4_shard_576_contig_w13`, tools/banz_dsv41_repack_tp4_moe.py)
+//                (`tp4_shard_576_contig_w13`, addons/dsv41/pack/banz_dsv41_repack_tp4_moe.py)
 //
 // What it holds:
 //   1. EP4 detection: tag and stored shape, the rank shard, the compiled graph's pieces and slots, the upload rule.
@@ -21,19 +21,19 @@
 // Use: test_dsv41_tp4_moe_loader <tree root>   (BANZ_TEST_SCRATCH: a throwaway folder for the tiny pack files)
 // Build: links banz_f1 like the other engine tests, with -I<tree>/tools.
 
-#include "../../tools/banz_dsv41_compact_moe.hpp"
-#include "../../tools/banz_dsv41_dd_4op_moe.hpp"
-#include "../../tools/banz_dsv41_fp8_mme.hpp"
+#include "banz_dsv41_experts.hpp"
+#include "../../addons/dsv41/runner/banz_dsv41_direct_decode.hpp"
+#include "../../addons/dsv41/runner/banz_dsv41_fp8_mme.hpp"
 
 #include "banz/bnzw_loader.hpp"
 #include "banz/dsv41_driver.hpp"
 #include "banz/dsv41_moe_layout.hpp"
 #include "banz/dsv41_tile_records.hpp"
-#include "banz/dsv41_upload.hpp"
+#include "banz/load/dsv41_upload.hpp"
 #include "banz/dsv41_views.hpp"
 #include "banz/dsv41_weights.hpp"
 #include "banz/record_passes.hpp"
-#include "banz/weight_upload.hpp"
+#include "banz/load/weight_upload.hpp"
 #include "recording_port.hpp"
 
 #include <algorithm>
@@ -55,6 +55,7 @@ namespace dw = banz::dsv41;
 namespace bw = banz::weights;
 namespace fs = std::filesystem;
 using namespace banz::dsv41;
+using banz::core::experts::eplb_applies;
 
 int g_passed = 0;
 int g_failed = 0;
@@ -633,7 +634,7 @@ DirectDecodeMmeBank synthetic_mme_bank(uint32_t rows, const DirectDecodeDims& d)
 }
 
 // The repacked expert block of one layer in HBM: [w1.weight][w3.weight][w1.scale][w3.scale][w2.weight][w2.scale],
-// one stride from expert to expert (tools/banz_dsv41_repack_tp4_moe.py).
+// one stride from expert to expert (addons/dsv41/pack/banz_dsv41_repack_tp4_moe.py).
 struct ExpertBlock {
     uint64_t w1 = 0u, s1 = 0u, w2 = 0u, s2 = 0u, stride = 0u;
 
@@ -694,8 +695,6 @@ std::vector<DirectDecodeLayerWeights> synthetic_layers(const DirectDecodeDims& d
     return layers;
 }
 
-volatile uint32_t g_mailbox[4] = {0u, 0u, 0u, 0u};
-
 DirectDecodeWorkspaceVas synthetic_workspace() {
     DirectDecodeWorkspaceVas ws{};
     uint64_t                 va = 0x0000100800000000ULL;
@@ -709,11 +708,6 @@ DirectDecodeWorkspaceVas synthetic_workspace() {
         *p = va;
         va += 0x100000ULL;
     }
-    ws.host_n_used_ptr     = &g_mailbox[0];
-    ws.host_n_used_dev_va  = 0x0000200000010000ULL;
-    ws.host_n_used_c32_ptr = &g_mailbox[1];
-    ws.host_n_used_c32_va  = 0x0000200000010004ULL;
-    ws.host_route_abi_ptr  = &g_mailbox[2];
     return ws;
 }
 
@@ -778,7 +772,7 @@ void test_vmoe_windows_over_repacked_block() {
     DirectDecodeVmoeLayerWeights vw{};
     std::string                  err;
     CHECK(detail_dag::build_vmoe_layer_weights(tp.layers[3], tp.dims, of_tp, vw, &err), "TP4 vmoe windows: " + err);
-    CHECK(dd_tensor_va(vw.up_w) == tp.layers[3].fp4_pk13_va && vw.up_w.dim_0_size == 2560u && vw.up_w.dim_1_size == 576u &&
+    CHECK(tpc_tensor_va(vw.up_w) == tp.layers[3].fp4_pk13_va && vw.up_w.dim_0_size == 2560u && vw.up_w.dim_1_size == 576u &&
               vw.up_w.dim_2_size == 2u && vw.up_w.dim_3_size == 384u && vw.up_w.dim_2_stride == 576u * 2560u &&
               vw.up_w.dim_3_stride == blk.stride && vw.up_sc.dim_0_size == 160u && vw.up_sc.dim_3_size == 384u &&
               vw.dn_w.dim_0_size == 288u && vw.dn_w.dim_1_size == 5120u && vw.dn_w.dim_3_size == 384u &&
@@ -802,9 +796,9 @@ void test_vmoe_planner_sets_cover_once() {
     CHECK(detail_dag::build_vmoe_layer_weights(tp.layers[3], tp.dims, lay, vw, &err), err);
     std::vector<int> seen(384u, 0);
     for (uint32_t g = 0u; g < lay.groups(); ++g) {
-        const ::ge::BlockTpcTensor w = detail_dag::dd_vmoe_group_window(vw.up_w, g, lay.groups(), lay.group_experts());
+        const ::ge::BlockTpcTensor& w = vw.up_w;
         for (uint32_t l = 0u; l < w.dim_3_size; ++l) {
-            const uint64_t at = dd_tensor_va(w) + uint64_t(l) * w.dim_3_stride - tp.layers[3].fp4_pk13_va;
+            const uint64_t at = tpc_tensor_va(w) + uint64_t(l) * w.dim_3_stride - tp.layers[3].fp4_pk13_va;
             CHECK(at % blk.stride == 0u && at / blk.stride == lay.groups() * l + g, "planner set window addresses expert groups * l + g");
             ++seen[size_t(at / blk.stride)];
         }
@@ -836,10 +830,10 @@ void check_route_set_op(const DdFixture& fx, const ::ge::TpcLaunchParams& p, uin
     const uint32_t              flags = 1u | (tp ? 0u : 2u) | 4u | kDirectDecodeRouteFlagTwoTier;
     const std::vector<uint32_t> want  = {kRouteRows, 6u, 96u, tp ? set : rank, 4u, flags};
     CHECK(p.srfs == want && p.tensors.size() == 11u, "route SRFs {rows, top_k, 96, rank | set, 4, flags}");
-    CHECK(dd_tensor_va(p.tensors[3]) == fx.ws.set_meta_cap8_va(set) && dd_tensor_va(p.tensors[5]) == fx.ws.set_w_cap8_va(set) &&
-              dd_tensor_va(p.tensors[7]) == fx.ws.set_route_counts_va(set) &&
-              dd_tensor_va(p.tensors[8]) == fx.ws.set_meta_cap32_va(set) &&
-              dd_tensor_va(p.tensors[10]) == fx.ws.set_w_cap32_va(set) && p.tensors[3].dim_1_size == 96u,
+    CHECK(tpc_tensor_va(p.tensors[3]) == fx.ws.set_meta_cap8_va(set) && tpc_tensor_va(p.tensors[5]) == fx.ws.set_w_cap8_va(set) &&
+              tpc_tensor_va(p.tensors[7]) == fx.ws.set_route_counts_va(set) &&
+              tpc_tensor_va(p.tensors[8]) == fx.ws.set_meta_cap32_va(set) &&
+              tpc_tensor_va(p.tensors[10]) == fx.ws.set_w_cap32_va(set) && p.tensors[3].dim_1_size == 96u,
           "each set writes its own tile tables and counts");
     const DirectDecodeLayerWeights&   lw = fx.layers[5];
     const detail_dag::DdRouteSetBases at = detail_dag::dd_route_set_bases(lw, fx.dims, set);
@@ -857,7 +851,6 @@ void check_route_set_op(const DdFixture& fx, const ::ge::TpcLaunchParams& p, uin
 void check_rank_route_ops(const DdFixture& fx, uint32_t rank, std::vector<int>& planned) {
     DirectDecodeConfig cfg{};
     cfg.enabled         = true;
-    cfg.use_pcie_tpc_io = false;
     const DirectDecodeMmeBank  mb = synthetic_mme_bank(kRouteRows, fx.dims);
     DirectDecodeAttnSramLayout S{};
     std::string                err;
@@ -865,7 +858,7 @@ void check_rank_route_ops(const DdFixture& fx, uint32_t rank, std::vector<int>& 
                                             &err),
           err);
     const auto ops = detail_dag::build_ffn_prep_chain_ops(5u, kRouteRows, rank, fx.dims, cfg, S, fx.kb, mb, fx.layers[5],
-                                                          fx.ws, fx.ws.comm_rx_hbm_va, /*host_pcie=*/false,
+                                                          fx.ws, fx.ws.comm_rx_hbm_va,
                                                           /*two_tier=*/true, rank == 0u);
     const auto route = ops_of(ops, fx.kb.route_rmw_i32.hbm_va);
     CHECK(route.size() == fx.dims.route_sets() && route.back() == &ops.back(), "one route launch a set, last in the chain");
@@ -918,7 +911,7 @@ struct PendingImages {
     }
     void note_layer_enders(const DirectDecodeBucketState& bs) {
         layer_enders = {bs.zero_expert_send.prepared.tpc_exec_dev_va};
-        for (const auto* finals : {&bs.rmw_cap8_final, &bs.rmw_cap32_final}) {
+        for (const auto* finals : {&bs.rmw_cap8.fin, &bs.rmw_cap32.fin}) {
             for (const PatchedHostEcbChain& ch : *finals) {
                 if (ch.valid) layer_enders.push_back(ch.prepared.tpc_exec_dev_va);
             }
@@ -930,32 +923,31 @@ struct PendingImages {
     }
 };
 
-using RouteCounts = std::array<DirectDecodeBackend::RouteSetCounts, kDirectDecodeMaxRouteSets>;
+using RouteCounts = std::array<::banz::core::chain::SetCounts, kDirectDecodeMaxRouteSets>;
 
 // A 40 layer step on the CPU backend with `counts` published by every layer's route sets.
 bool run_step(const DdFixture& fx, uint32_t rows, const RouteCounts& counts, bool double_buf, PendingImages& log,
               DirectDecodeStepStats& stats, uint32_t& sets_asked, std::string& err) {
     DirectDecodeConfig cfg{};
     cfg.enabled         = true;
-    cfg.use_pcie_tpc_io = false;
     cfg.max_rows        = 96u;
     cfg.rmw_double_buf  = double_buf;
     auto backend = DirectDecodeBackend::make_cpu_mock(
         [&](const ::ge::PreparedChain& ch, std::string*) { log.launch(ch); return true; },
         [&](double, std::string*) { log.wait(); return true; });
     backend.collective_orders_after_chains = true;
-    backend.read_route_meta_fn = [&](const DirectDecodeBackend::RouteReadRequest& rq, DirectDecodeBackend::RoutePublish& pub,
+    backend.read_route_meta_fn = [&](const ::banz::core::chain::CountedRead& rq, ::banz::core::chain::LayerCounts& pub,
                                      std::string*) {
         sets_asked  = rq.sets;
-        pub.n_cap8  = counts[0].n_cap8;
-        pub.n_cap32 = counts[0].n_cap32;
-        pub.abi_tag = counts[0].abi_tag;
-        for (uint32_t g = 1u; g < kDirectDecodeMaxRouteSets; ++g) pub.more[g - 1u] = counts[g];
+        pub[0].small  = counts[0].small;
+        pub[0].large = counts[0].large;
+        pub[0].tag = counts[0].tag;
+        for (uint32_t g = 1u; g < kDirectDecodeMaxRouteSets; ++g) pub[g] = counts[g];
         return true;
     };
     const auto          roce = [](uint64_t, uint64_t, size_t, std::string*) { return true; };
     DirectDecodeEngine  eng;
-    if (!eng.init(cfg, fx.dims, backend, fx.kb, synthetic_mme_bank(rows, fx.dims), fx.layers, fx.ws, {}, roce, {rows},
+    if (!eng.init(cfg, fx.dims, backend, fx.kb, synthetic_mme_bank(rows, fx.dims), fx.layers, fx.ws, roce, {rows},
                   &err)) {
         return false;
     }
@@ -1038,7 +1030,7 @@ void test_engine_tp4_empty_sets_and_overflow() {
     CHECK(empty.ok && empty.st.rmw_moe_chains_run == 40u && empty.st.n_used_sum == 0u && empty.log.layer_ends == 40u,
           "four empty sets run the zero expert send once a layer: " + empty.err);
     RouteCounts bad = counts;
-    bad[3].n_cap8   = 97u;
+    bad[3].small  = 97u;
     const StepResult over = step24(fx, bad);
     CHECK(!over.ok && over.err.find("route set 3") != std::string::npos,
           "a set that publishes more tiles than its table holds is a hard fault naming the set: " + over.err);
@@ -1075,7 +1067,6 @@ void test_engine_tp4_inline_vmoe() {
     DdFixture          fx(true);
     DirectDecodeConfig cfg{};
     cfg.enabled         = true;
-    cfg.use_pcie_tpc_io = false;
     cfg.inline_vmoe     = true;
     PendingImages log;
     uint32_t      route_reads = 0u;
@@ -1083,12 +1074,12 @@ void test_engine_tp4_inline_vmoe() {
         [&](const ::ge::PreparedChain& ch, std::string*) { log.launch(ch); return true; },
         [&](double, std::string*) { log.wait(); return true; });
     backend.collective_orders_after_chains = true;
-    backend.read_route_meta_fn = [&](const DirectDecodeBackend::RouteReadRequest&, DirectDecodeBackend::RoutePublish&,
+    backend.read_route_meta_fn = [&](const ::banz::core::chain::CountedRead&, ::banz::core::chain::LayerCounts&,
                                      std::string*) { ++route_reads; return true; };
     const auto         roce = [](uint64_t, uint64_t, size_t, std::string*) { return true; };
     DirectDecodeEngine eng;
     std::string        err;
-    CHECK(eng.init(cfg, fx.dims, backend, fx.kb, synthetic_mme_bank(8u, fx.dims), fx.layers, fx.ws, {}, roce, {8u}, &err),
+    CHECK(eng.init(cfg, fx.dims, backend, fx.kb, synthetic_mme_bank(8u, fx.dims), fx.layers, fx.ws, roce, {8u}, &err),
           "TP4 b=8 init: " + err);
     DirectDecodeVmoeBinding b{};
     CHECK(tp4_vmoe_binding(fx, b, err), "TP4 vmoe windows: " + err);
@@ -1471,11 +1462,11 @@ void test_compact_moe_plans_tp4_shard(const std::string& root) {
     }
     CHECK(ep_routed == 2048u * 6u && tp_routed == 4u * 2048u * 6u,
           "EP4 runs each pick on one rank, TP4 on all four (a quarter of the expert each)");
-    ::setenv("BANZ_DSV41_EPLB", "1", 1);
+    ::setenv("BANZ_CORE_HOLDER_LIST", "x", 1);
     const bool ep_on = eplb_applies(false, kWorld), tp_off = !eplb_applies(true, 1u), one_off = !eplb_applies(false, 1u);
-    ::unsetenv("BANZ_DSV41_EPLB");
+    ::unsetenv("BANZ_CORE_HOLDER_LIST");
     CHECK(ep_on && tp_off && one_off && !eplb_applies(false, kWorld),
-          "EPLB follows its switch on an EP pack and is off on a TP-sharded one whatever the switch says");
+          "second expert copies follow their switch on an EP pack and are off on a TP-sharded one whatever the switch says");
 }
 
 // ---------------------------------------------------------------- 4. the double-buffered chunk at 576
@@ -1497,28 +1488,15 @@ void test_dd_4op_geometry_at_576() {
     CHECK(g_ep.inter == 2304u && g_ep.local_experts == 96u && !g_ep.tp_sharded && !g_ep.inter_tail64() &&
               g_ep.w1_fp8_bytes() == 2304ull * 5120u,
           "EP4 chunk geometry is unchanged: 2304, no tail");
-    const Dd4OpGeometry whole_rank = Dd4OpGeometry::tp4(ep.dims);
-    CHECK(whole_rank.inter == 576u && whole_rank.local_experts == 384u && whole_rank.tp_sharded,
-          "Dd4OpGeometry::tp4 keeps naming the whole rank: 384 experts x 576");
     const Dd4OpKernelCaps caps = Dd4OpKernelCaps::of(tp.dims, tp.kb), ep_caps = Dd4OpKernelCaps::of(ep.dims, ep.kb);
     CHECK(caps.mode1_inter_tail64 && caps.tp_channel_tables && !ep_caps.tp_channel_tables,
           "the engine vouches for the tail ELF and, on a TP4-sharded pack only, for TP channel tables");
 }
 
-// SRAM fit: at 576 the two w13 banks AND two w2 banks of their own fit under the cap with the tiles.
+// SRAM fit: the engine's slots and tiles at 576.
 void check_4op_sram_fit(uint32_t cap) {
-    const DdFixture     tp(true), ep(false);
-    const Dd4OpGeometry g = Dd4OpGeometry::route_set(tp.dims), g_ep = Dd4OpGeometry::route_set(ep.dims);
-    std::string         err;
-    Dd4OpSramLayout     own{}, ep_own{};
-    CHECK(Dd4OpSramLayout::build(kSramBase, kDirectDecodeG2TotalSramBytes, cap, g, own, &err), "576 SRAM: " + err);
-    CHECK(!own.w2_overlays_w13 && own.total_bytes <= kDirectDecodeMaxSramBytes &&
-              own.w13_bank[1] == own.w13_bank[0] + g.w13_fp8_bytes() && own.w2_bank[1] == own.w2_bank[0] + g.w2_fp8_bytes() &&
-              own.w2_bank[0] >= own.w13_bank[1] + g.w13_fp8_bytes() && own.x_tile[0] >= own.w2_bank[1] + g.w2_fp8_bytes(),
-          "at 576 both w13 banks and both w2 banks fit");
-    CHECK(Dd4OpSramLayout::build(kSramBase, kDirectDecodeG2TotalSramBytes, cap, g_ep, ep_own, &err) &&
-              ep_own.w2_overlays_w13 && ep_own.total_bytes <= kDirectDecodeMaxSramBytes,
-          "at 2304 w2 still shares the w13 banks");
+    const DdFixture           tp(true);
+    std::string               err;
     DirectDecodeRmwSramLayout rmw{};
     CHECK(DirectDecodeRmwSramLayout::build(kSramBase, kDirectDecodeG2TotalSramBytes, cap, tp.dims, rmw, &err), err);
     CHECK(rmw.rmw_slot[1] == rmw.rmw_slot[0] + 576ull * 5120u &&
@@ -1526,15 +1504,17 @@ void check_4op_sram_fit(uint32_t cap) {
           "the engine's RMW slots and tiles are sized by the rank's intermediate");
 }
 
-// The chunk on banks of its own: Mode 0 and Mode 1 tensors at 576, and every missing voucher blocks it.
+// The chunk on the engine's slots: Mode 0 and Mode 1 tensors at 576, and every missing voucher blocks it.
 void check_4op_chunk_at_576(uint32_t cap) {
     const DdFixture                   tp(true);
     const Dd4OpGeometry               g   = Dd4OpGeometry::route_set(tp.dims);
     const ::ge::MmeDescriptorTemplate w13 = moe_tmpl(cap, 5120u, 1152u), w2 = moe_tmpl(cap, 576u, 5120u);
     const Dd4OpKernelCaps             caps = Dd4OpKernelCaps::of(tp.dims, tp.kb);
     std::string                       err;
+    DirectDecodeRmwSramLayout         rmw{};
     Dd4OpSramLayout                   own{};
-    CHECK(Dd4OpSramLayout::build(kSramBase, kDirectDecodeG2TotalSramBytes, cap, g, own, &err), err);
+    CHECK(DirectDecodeRmwSramLayout::build(kSramBase, kDirectDecodeG2TotalSramBytes, cap, tp.dims, rmw, &err) &&
+              Dd4OpSramLayout::from_rmw_layout(rmw, g, own, &err), err);
     Dd4OpChunkRequest rq{};
     rq.k_exp = 5u;
     rq.cap   = cap;

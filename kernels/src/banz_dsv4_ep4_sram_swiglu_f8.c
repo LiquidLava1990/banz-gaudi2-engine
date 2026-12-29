@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 // Banz F1 Engine: Fused Rescaled Clamped SwiGLU * top_w + Dynamic Per-Row FP8_143 Quantizer
-// for EP4 SRAM Ping-Pong MoE (`banz_dsv4_ep4_sram_swiglu_f8.c`).
+// for EP4 SRAM Ping-Pong MoE (this file).
 //
 // Pure-VPU, zero-LUT (.tpc_metadata[4] == 0x00), zero-.rodata, zero-spill (< 24 KiB .text,
 // 4.5 KiB VLM -> small_vlm = 1 safe):
@@ -25,7 +25,7 @@
 //   7  t_exp_as      F32     [64, k_sram] or [64, M_cap, k_sram]  output per-row FP8 scales
 //
 // Scalar SRFs (4):
-//   SRF 0 (limit):   float  SwiGLU clip limit (10.0f for DSv4.1; <= 0 disables clamp)
+//   SRF 0 (limit):   float  SwiGLU clip limit (10.0f in the served pack; <= 0 disables clamp)
 //   SRF 1 (k_off):   int    starting slot offset in `t_exp_meta` (0 Wave A, 24 Wave B)
 //   SRF 2 (k_chunk): int    number of slots covered by this launch (24 Wave A, 12 Wave B)
 //   SRF 3 (flags):   int    bit 0: apply block-32 E4M3FN UE8M0 fake-quant after SwiGLU
@@ -143,6 +143,28 @@ static inline bfloat128 ep4sw_fq_b32_128(bfloat128 v, uint64 bm) {
   return convert_float128_to_bfloat128(x, SW_RHNE);
 }
 
+// EP4SW_KPERM (the LU pair of the 6 row loop): full 256 stores convert without SW_LINEAR (k = j in lane 2j, k = j + 128
+// in lane 2j + 1: the order the SLUT_LU unpack gives the weights); a tail has no such order and stores FP8 NaN.
+#ifdef EP4SW_KPERM
+#define EP4SW_F8_LANES 0
+#else
+#define EP4SW_F8_LANES SW_LINEAR
+#endif
+// The rounding of the round to odd convert; only the simulator check sets another one (its library lacks SW_RZ).
+#ifndef EP4SW_RZ
+#define EP4SW_RZ SW_RZ
+#endif
+
+static inline minifloat256 ep4sw_tail_f8(const bfloat128 v, const bfloat128 zero) {
+#ifdef EP4SW_KPERM
+  (void)v;
+  (void)zero;
+  return (minifloat256)((uchar256)(unsigned char)0x7Fu);
+#else
+  return convert_bfloat256_to_minifloat256((bfloat256){v, zero}, SW_LINEAR | SW_RHNE | SW_CLIP_FP);
+#endif
+}
+
 static inline bfloat128 ep4sw_rto_bf16(bfloat128 x, float64 isc) {
   const float128 f = v_convert_bf16_to_f32_all_b(x);
   const float64 c0 = v_f32_min_b(v_f32_max_b(f.v1 * isc, -EP4SW_FP8_MAX), EP4SW_FP8_MAX);
@@ -151,7 +173,7 @@ static inline bfloat128 ep4sw_rto_bf16(bfloat128 x, float64 isc) {
   const uint64 u1  = (uint64)c1;
   const uint64 r0  = v_u32_sel_eq_u32_b(u0 & 0xFFFFu, 0u, u0, u0 | 0x00010000u);
   const uint64 r1  = v_u32_sel_eq_u32_b(u1 & 0xFFFFu, 0u, u1, u1 | 0x00010000u);
-  return convert_float128_to_bfloat128((float128){(float64)r0, (float64)r1}, SW_RZ);
+  return convert_float128_to_bfloat128((float128){(float64)r0, (float64)r1}, EP4SW_RZ);
 }
 
 void main(tensor t_y_w13, tensor t_cscale_w13, tensor t_exp_cnt, tensor t_exp_tw,
@@ -292,17 +314,15 @@ void main(tensor t_y_w13, tensor t_cscale_w13, tensor t_exp_cnt, tensor t_exp_tw
       #pragma clang loop unroll(disable)
       for (int ci = 0; ci + 1 < n_ch; ci += 2) {
         const minifloat256 mf = convert_bfloat256_to_minifloat256(
-            (bfloat256){g_ep4sw_act[ci], g_ep4sw_act[ci + 1]}, SW_LINEAR | SW_RHNE | SW_CLIP_FP);
+            (bfloat256){g_ep4sw_act[ci], g_ep4sw_act[ci + 1]}, EP4SW_F8_LANES | SW_RHNE | SW_CLIP_FP);
         v_f8_st_tnsr((int5){ci << 7, m, e, 0, 0}, t_act_exp, mf, 0);
       }
       if (n_ch & 1) {
-        const minifloat256 mf = convert_bfloat256_to_minifloat256(
-            (bfloat256){g_ep4sw_act[n_ch - 1], zbf}, SW_LINEAR | SW_RHNE | SW_CLIP_FP);
+        const minifloat256 mf = ep4sw_tail_f8(g_ep4sw_act[n_ch - 1], zbf);
         v_f8_st_tnsr_partial((int5){(n_ch - 1) << 7, m, e, 0, 0}, t_act_exp, mf, 127, 0, 0);
       }
       if (has_tail64) {
-        const minifloat256 mf = convert_bfloat256_to_minifloat256(
-            (bfloat256){g_ep4sw_act[n_ch], zbf}, SW_LINEAR | SW_RHNE | SW_CLIP_FP);
+        const minifloat256 mf = ep4sw_tail_f8(g_ep4sw_act[n_ch], zbf);
         v_f8_st_tnsr_partial((int5){n_ch << 7, m, e, 0, 0}, t_act_exp, mf, 63, 0, 0);
       }
     }

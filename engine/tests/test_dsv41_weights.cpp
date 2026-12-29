@@ -9,11 +9,11 @@
 // Use: test_dsv41_weights REPO_ROOT [RANK0_BNZW]
 #include "banz/activation_plan.hpp"
 #include "banz/bnzw_loader.hpp"
-#include "banz/dsv41_upload.hpp"
+#include "banz/load/dsv41_upload.hpp"
 #include "banz/dsv41_weights.hpp"
 #include "banz/layer_graph.hpp"
 #include "banz/step_executor.hpp"
-#include "banz/weight_upload.hpp"
+#include "banz/load/weight_upload.hpp"
 
 #include <algorithm>
 #include <cstdint>

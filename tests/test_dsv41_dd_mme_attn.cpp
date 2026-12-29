@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 // Offline CPU Unit Tests for DeepSeek V4.1 256/640-Key Batched MME Attention
-// + On-Device TPC Key-List Builder (`banz_dsv4_dd_kv_keylist.c` + `banz_dsv41_dd_mme_attn.hpp`):
+// + On-Device TPC Key-List Builder (`banz_dsv4_dd_kv_keylist.c` + `banz/core/attention/dd_mme_attn.hpp`):
 //   1) `DdMmeAttnShape::plan` & SRAM disjointness <= 47 MiB for R in {6, 8, 24, 48, 64, 72, 96} x K in {256, 640}
 //   2) Real `ge::compile_gaudi2_mme_descriptor` + `validate_gaudi2_mme_desc` + dual-engine check for K=256 and K=640
 //   3) `build_dd_kv_keylist_tpc_op` & `DdKvKeylistParams::from_paged_attn` ABI + fail-closed checks
@@ -11,7 +11,7 @@
 
 #include "banz/chained_step_ecb.hpp"
 #include "banz/native_mme_desc.hpp"
-#include "banz_dsv41_dd_mme_attn.hpp"
+#include "banz_dsv41_direct_decode.hpp"
 
 #include <algorithm>
 #include <array>
@@ -148,17 +148,17 @@ ge::TpcLaunchParams make_mock_paged_attn(uint32_t rows, uint32_t win_size, uint3
                                          uint32_t max_blocks, uint32_t list_width) {
     ge::TpcLaunchParams mla{};
     mla.tensors.resize(11u);
-    mla.tensors[0]  = dd::dd_make_tpc_tensor_3d(kHbmBase + 0x01000000ULL, ge::kTpcDtBf16,  512u, 16u, rows);
-    mla.tensors[1]  = dd::dd_make_tpc_tensor_4d(kHbmBase + 0x02000000ULL, ge::kTpcDtBf16,  512u, block_tokens, 1u, num_cache_blocks);
+    mla.tensors[0]  = dd::tpc_tensor_3d(kHbmBase + 0x01000000ULL, ge::kTpcDtBf16,  512u, 16u, rows);
+    mla.tensors[1]  = dd::tpc_tensor_4d(kHbmBase + 0x02000000ULL, ge::kTpcDtBf16,  512u, block_tokens, 1u, num_cache_blocks);
     mla.tensors[2]  = mla.tensors[1];
-    mla.tensors[3]  = dd::dd_make_tpc_tensor_2d(kHbmBase + 0x03000000ULL, ge::kTpcDtInt32, max_blocks, rows);
-    mla.tensors[4]  = dd::dd_make_tpc_tensor_2d(kHbmBase + 0x04000000ULL, ge::kTpcDtInt32, 4u, rows);
-    mla.tensors[5]  = dd::dd_make_tpc_tensor_2d(kHbmBase + 0x05000000ULL, ge::kTpcDtInt32, list_width, rows);
-    mla.tensors[6]  = dd::dd_make_tpc_tensor_3d(kHbmBase + 0x06000000ULL, ge::kTpcDtBf16,  512u, 16u, rows);
-    mla.tensors[7]  = dd::dd_make_tpc_tensor_2d(kHbmBase + 0x07000000ULL, ge::kTpcDtFp32,  16u, rows);
-    mla.tensors[8]  = dd::dd_make_tpc_tensor_1d(kHbmBase + 0x08000000ULL, ge::kTpcDtFp32,  16u);
-    mla.tensors[9]  = dd::dd_make_tpc_tensor_4d(kHbmBase + 0x09000000ULL, ge::kTpcDtBf16,  512u, ring_rows, 1u, ring_slots);
-    mla.tensors[10] = dd::dd_make_tpc_tensor_1d(kHbmBase + 0x0A000000ULL, ge::kTpcDtInt32, rows);
+    mla.tensors[3]  = dd::tpc_tensor_2d(kHbmBase + 0x03000000ULL, ge::kTpcDtInt32, max_blocks, rows);
+    mla.tensors[4]  = dd::tpc_tensor_2d(kHbmBase + 0x04000000ULL, ge::kTpcDtInt32, 4u, rows);
+    mla.tensors[5]  = dd::tpc_tensor_2d(kHbmBase + 0x05000000ULL, ge::kTpcDtInt32, list_width, rows);
+    mla.tensors[6]  = dd::tpc_tensor_3d(kHbmBase + 0x06000000ULL, ge::kTpcDtBf16,  512u, 16u, rows);
+    mla.tensors[7]  = dd::tpc_tensor_2d(kHbmBase + 0x07000000ULL, ge::kTpcDtFp32,  16u, rows);
+    mla.tensors[8]  = dd::tpc_tensor_1d(kHbmBase + 0x08000000ULL, ge::kTpcDtFp32,  16u);
+    mla.tensors[9]  = dd::tpc_tensor_4d(kHbmBase + 0x09000000ULL, ge::kTpcDtBf16,  512u, ring_rows, 1u, ring_slots);
+    mla.tensors[10] = dd::tpc_tensor_1d(kHbmBase + 0x0A000000ULL, ge::kTpcDtInt32, rows);
     const dd::DirectDecodeDims d{};
     mla.srfs = {dd::dd_f32_bits(d.softmax_scale), 3u, win_size, 0u, 1u, 0u, 0u, 0u};
     return mla;
@@ -262,7 +262,7 @@ void test_shapes_sram_and_real_mme_descriptors() {
         for (uint32_t keys : dd::kDdMmeAttnKeyBuckets) {
             dd::DdMmeAttnShape shape{};
             err.clear();
-            CHECK(dd::DdMmeAttnShape::plan(rows, keys, free_bytes, shape, &err));
+            CHECK(dd::DdMmeAttnShape::plan(dims.mme_attn, rows, keys, free_bytes, shape, &err));
             CHECK(shape.valid());
             CHECK(shape.rows == rows && shape.keys_per_row == keys);
             CHECK(shape.groups() * shape.group_rows == rows);
@@ -271,7 +271,7 @@ void test_shapes_sram_and_real_mme_descriptors() {
             CHECK(dd::DdMmeAttnSramLayout::build_after(attn_sram, shape, mme_sram, &err));
             CHECK(mme_sram.ready());
             CHECK(mme_sram.combined_bytes() <= dd::kDirectDecodeMaxSramBytes);
-            CHECK(shape.banks * dd::DdMmeAttnShape::bank_bytes(shape.group_rows, keys) == mme_sram.total_bytes);
+            CHECK(shape.banks * shape.bank_bytes() == mme_sram.total_bytes);
 
             std::vector<dd::SramRegion> all = attn_sram.regions;
             all.insert(all.end(), mme_sram.regions.begin(), mme_sram.regions.end());
@@ -289,8 +289,8 @@ void test_shapes_sram_and_real_mme_descriptors() {
             std::string verr;
             CHECK(ge::validate_gaudi2_mme_desc(qk_res.tmpl, &verr));
             CHECK(ge::validate_gaudi2_mme_desc(pv_res.tmpl, &verr));
-            CHECK(dd::dd_mme_tmpl_runs_on_both_engines(qk_res.tmpl));
-            CHECK(dd::dd_mme_tmpl_runs_on_both_engines(pv_res.tmpl));
+            CHECK(::banz::core::chain::runs_on_both_engines(qk_res.tmpl));
+            CHECK(::banz::core::chain::runs_on_both_engines(pv_res.tmpl));
 
             std::printf("  (%2u,%3u)  %2u x %-2u           %u      %6.2f    %6.2f    %6.2f     %-18s %s\n",
                         rows, keys, shape.groups(), shape.group_rows, shape.banks,
@@ -304,11 +304,11 @@ void test_shapes_sram_and_real_mme_descriptors() {
     // Verify unsupported buckets and non-128 key counts fail closed.
     dd::DdMmeAttnShape bad{};
     std::string err;
-    CHECK(!dd::DdMmeAttnShape::plan(4u,  256u, ~0ULL, bad, &err));
-    CHECK(!dd::DdMmeAttnShape::plan(16u, 640u, ~0ULL, bad, &err));
-    CHECK(!dd::DdMmeAttnShape::plan(40u, 640u, ~0ULL, bad, &err));
-    CHECK(!dd::DdMmeAttnShape::plan(6u,  200u, ~0ULL, bad, &err));
-    CHECK(!dd::DdMmeAttnShape::plan(8u,  600u, ~0ULL, bad, &err));
+    CHECK(!dd::DdMmeAttnShape::plan(dims.mme_attn, 4u,  256u, ~0ULL, bad, &err));
+    CHECK(!dd::DdMmeAttnShape::plan(dims.mme_attn, 16u, 640u, ~0ULL, bad, &err));
+    CHECK(!dd::DdMmeAttnShape::plan(dims.mme_attn, 40u, 640u, ~0ULL, bad, &err));
+    CHECK(!dd::DdMmeAttnShape::plan(dims.mme_attn, 6u,  200u, ~0ULL, bad, &err));
+    CHECK(!dd::DdMmeAttnShape::plan(dims.mme_attn, 8u,  600u, ~0ULL, bad, &err));
     std::printf("[PASS] (1-2) All (R, K) shapes fit <= 47 MiB disjointly & compile real Gaudi 2 QK/PV MME descriptors\n");
 }
 
@@ -337,7 +337,7 @@ void test_keylist_tpc_op_abi_and_unbroken_chain_compile() {
             // Build keylist TPC op directly from bound `mla_dsa_attn_decode_sink_bf16` launch.
             dd::DdKvKeylistParams kp{};
             CHECK(dd::DdKvKeylistParams::from_paged_attn(
-                mla, k_keylist, rows, keys, mode, pb_va, sl_va, mask_va,
+                mla, k_keylist, mla.tensors[1].dim_1_size, rows, keys, mode, pb_va, sl_va, mask_va,
                 /*wait_mask=*/0u, dd::kDdKvKeylistSobSlot, kp, &err));
             ge::ChainOpSpec kl_op{};
             CHECK(dd::build_dd_kv_keylist_tpc_op(kp, kl_op, &err));
@@ -357,7 +357,8 @@ void test_keylist_tpc_op_abi_and_unbroken_chain_compile() {
             // Build complete unbroken on-device attention block:
             //   kv_keylist (sig TPC 15) -> gather (wait TPC 15) -> MME_QK -> softmax -> MME_PV -> merge (sig TPC 3)
             dd::DdMmeAttnPlan plan{};
-            CHECK(dd::DdMmeAttnShape::plan(rows, keys, dd::DdMmeAttnSramLayout::free_after(attn_sram), plan.shape, &err));
+            CHECK(dd::DdMmeAttnShape::plan(dims.mme_attn, rows, keys, dd::DdMmeAttnSramLayout::free_after(attn_sram),
+                                           plan.shape, &err));
             CHECK(dd::DdMmeAttnSramLayout::build_after(attn_sram, plan.shape, plan.sram, &err));
             plan.kernels = dd::DdMmeAttnKernels{k_gather, k_softmax, k_merge};
             ge::NativeMmeOptions mopts{};
@@ -390,13 +391,29 @@ void test_keylist_tpc_op_abi_and_unbroken_chain_compile() {
                     }
                 }
 
+                // A gather build of four index points a row (key_gather.hpp): its grid and box, every other launch as before.
+                dd::DdMmeAttnChain fast_chain{};
+                plan.kernels.gather_vectors = 4u;
+                CHECK(dd::DdBatchedMmeAttn::emit_batched_mme_attn(
+                    plan, mla, attn_sram.q_all, attn_sram.mla_pv, slots, fast_chain, &err));
+                plan.kernels.gather_vectors = 1u;
+                CHECK(fast_chain.ops.size() == attn_chain.ops.size());
+                for (size_t i = 0u; i < fast_chain.ops.size(); ++i) {
+                    const auto &a = attn_chain.ops[i].tpc, &b = fast_chain.ops[i].tpc;
+                    const bool gather = attn_chain.ops[i].engine_group == ge::kScalGroupTpc &&
+                                        a.kernel_text_hbm_va == k_gather.hbm_va;
+                    CHECK(b.grid_size[0] == a.grid_size[0] * (gather ? 4u : 1u) && a.srfs == b.srfs);
+                    CHECK(gather ? b.box_size[0] % 16u == 0u && b.box_size[0] * 24u >= b.grid_size[0]
+                                 : b.box_size[0] == a.box_size[0]);
+                }
+
                 // Compile combined unbroken chain (`kv_keylist` + `attn_chain`) through real `compile_chain_images`.
                 std::vector<ge::ChainOpSpec> full_ops;
                 if (!split_for_idx) {
                     // Add a stand-in op signaling TPC slot 2 (simulating Op 5 `attn_glue_bf16` Mode 1).
                     full_ops.push_back(dd::detail_dag::make_tpc_op(
                         make_kernel(0x00050000ULL),
-                        {dd::dd_make_tpc_tensor_1d(attn_sram.q_all, ge::kTpcDtBf16, 512u)},
+                        {dd::tpc_tensor_1d(attn_sram.q_all, ge::kTpcDtBf16, 512u)},
                         {0u}, rows, dd::dd_active_tpcs(rows), 0u, 2));
                 }
                 full_ops.push_back(kl_op);
@@ -429,17 +446,43 @@ void test_keylist_tpc_op_abi_and_unbroken_chain_compile() {
         ge::ChainOpSpec op{};
         std::string err;
         CHECK(!dd::DdKvKeylistParams::from_paged_attn(
-            mla, k_keylist, 6u, 256u, 2u /*bad mode*/, pb_va, sl_va, mask_va, 0u, 15, kp, &err));
+            mla, k_keylist, 128u, 6u, 256u, 2u /*bad mode*/, pb_va, sl_va, mask_va, 0u, 15, kp, &err));
         CHECK(!dd::DdKvKeylistParams::from_paged_attn(
-            mla, k_keylist, 6u, 200u /*non-128 K*/, 0u, pb_va, sl_va, mask_va, 0u, 15, kp, &err));
+            mla, k_keylist, 128u, 6u, 200u /*non-128 K*/, 0u, pb_va, sl_va, mask_va, 0u, 15, kp, &err));
         CHECK(!dd::DdKvKeylistParams::from_paged_attn(
-            mla, dd::DirectDecodeKernelEntry{} /*missing kernel*/, 6u, 256u, 0u, pb_va, sl_va, mask_va, 0u, 15, kp, &err));
+            mla, dd::DirectDecodeKernelEntry{} /*missing kernel*/, 128u, 6u, 256u, 0u, pb_va, sl_va, mask_va, 0u,
+            15, kp, &err));
         mla.srfs[1] = 0u; // non-sparse mask mode
         CHECK(!dd::DdKvKeylistParams::from_paged_attn(
-            mla, k_keylist, 6u, 256u, 0u, pb_va, sl_va, mask_va, 0u, 15, kp, &err));
+            mla, k_keylist, 128u, 6u, 256u, 0u, pb_va, sl_va, mask_va, 0u, 15, kp, &err));
         CHECK(!dd::build_dd_kv_keylist_tpc_op(dd::DdKvKeylistParams{}, op, &err));
     }
     std::printf("[PASS] (3-4) build_dd_kv_keylist_tpc_op ABI & unbroken compile_chain_images verified for R=6/8/24/48/96 x K=256/640\n");
+}
+
+struct KeylistShape {
+    uint32_t R, K, mode;
+    int32_t  w, rr, rs, bt_tok, n_cb;
+    uint32_t max_blocks, list_width;
+};
+
+struct KeylistInputs {
+    std::vector<int32_t> row_slots, seq_meta, sparse_list, block_table;
+};
+
+// One run of the real `banz_dsv4_dd_kv_keylist.c` on the CPU shim into the three output buffers.
+void run_keylist_kernel(const KeylistShape& s, KeylistInputs in, std::vector<int32_t>& pb, std::vector<int32_t>& sl,
+                        std::vector<uint32_t>& mask) {
+    kvkl_sim::CpuTensor t_rs{in.row_slots.data(), {s.R, 1u, 1u, 1u, 1u}, 4u};
+    kvkl_sim::CpuTensor t_sm{in.seq_meta.data(), {4u, s.R, 1u, 1u, 1u}, 4u};
+    kvkl_sim::CpuTensor t_sl{in.sparse_list.data(), {s.list_width, s.R, 1u, 1u, 1u}, 4u};
+    kvkl_sim::CpuTensor t_bt{in.block_table.data(), {s.max_blocks, s.R, 1u, 1u, 1u}, 4u};
+    kvkl_sim::CpuTensor t_opb{pb.data(), {s.K, s.R, 1u, 1u, 1u}, 4u};
+    kvkl_sim::CpuTensor t_osl{sl.data(), {s.K, s.R, 1u, 1u, 1u}, 4u};
+    kvkl_sim::CpuTensor t_omk{mask.data(), {s.K / 32u, s.R, 1u, 1u, 1u}, 4u};
+    kvkl_sim::run_grid(s.R, dd::dd_active_tpcs(s.R), &t_rs, &t_sm, &t_sl, &t_bt, &t_opb, &t_osl, &t_omk,
+                       static_cast<int>(s.R), static_cast<int>(s.K), static_cast<int>(s.mode), s.w, s.rr, s.rs,
+                       s.bt_tok, s.n_cb);
 }
 
 void run_kernel_parity_case(uint32_t R, uint32_t K, uint32_t mode,
@@ -517,17 +560,8 @@ void run_kernel_parity_case(uint32_t R, uint32_t K, uint32_t mode,
     std::vector<int32_t>  got_sl(size_t(R) * K, 0x55555555);
     std::vector<uint32_t> got_mask(size_t(R) * (K / 32u), 0xAAAAAAAAu);
 
-    kvkl_sim::CpuTensor t_rs{row_slots.data(), {R, 1u, 1u, 1u, 1u}, 4u};
-    kvkl_sim::CpuTensor t_sm{seq_meta.data(), {4u, R, 1u, 1u, 1u}, 4u};
-    kvkl_sim::CpuTensor t_sl{sparse_list.data(), {list_width, R, 1u, 1u, 1u}, 4u};
-    kvkl_sim::CpuTensor t_bt{block_table.data(), {max_blocks, R, 1u, 1u, 1u}, 4u};
-    kvkl_sim::CpuTensor t_opb{got_pb.data(), {K, R, 1u, 1u, 1u}, 4u};
-    kvkl_sim::CpuTensor t_osl{got_sl.data(), {K, R, 1u, 1u, 1u}, 4u};
-    kvkl_sim::CpuTensor t_omk{got_mask.data(), {K / 32u, R, 1u, 1u, 1u}, 4u};
-
-    kvkl_sim::run_grid(R, dd::dd_active_tpcs(R), &t_rs, &t_sm, &t_sl, &t_bt, &t_opb, &t_osl, &t_omk,
-                       static_cast<int>(R), static_cast<int>(K), static_cast<int>(mode),
-                       w, rr, rs, bt_tok, n_cb);
+    run_keylist_kernel(KeylistShape{R, K, mode, w, rr, rs, bt_tok, n_cb, max_blocks, list_width},
+                       KeylistInputs{row_slots, seq_meta, sparse_list, block_table}, got_pb, got_sl, got_mask);
 
     CHECK(kvkl_sim::g_flushes == static_cast<int>(dd::dd_active_tpcs(R)));
     CHECK(got_pb == ref_pb);
@@ -557,12 +591,143 @@ void test_keylist_kernel_bit_exact_cpu_parity() {
     std::printf("[PASS] (5) Actual banz_dsv4_dd_kv_keylist.c kernel is 100%% bit-exact to host reference (dense + sparse)\n");
 }
 
+// Key lists once a KV group (BANZ_ATTN_GROUP_KEYS, core/attention/kv_group_keys.hpp): inputs of one group layer at
+// 6 rows, 640 keys, sparse: every row past its first window, picks inside its compressed rows.
+KeylistInputs group_layer_inputs(const KeylistShape& s, uint32_t step) {
+    KeylistInputs in{std::vector<int32_t>(s.R), std::vector<int32_t>(size_t(s.R) * 4u, 0),
+                     std::vector<int32_t>(size_t(s.R) * s.list_width, -1),
+                     std::vector<int32_t>(size_t(s.R) * s.max_blocks, -1)};
+    for (uint32_t r = 0u; r < s.R; ++r) {
+        const int32_t comp = 300 + static_cast<int32_t>(r * 41u + step * 3u);
+        in.row_slots[r]            = static_cast<int32_t>((r * 5u + 1u) % static_cast<uint32_t>(s.rs));
+        in.seq_meta[r * 4u + 0u]   = s.w + comp;
+        in.seq_meta[r * 4u + 1u]   = 1900 + static_cast<int32_t>(r * 13u + step);
+        in.seq_meta[r * 4u + 3u]   = std::min<int32_t>(s.w + comp, static_cast<int32_t>(s.list_width));
+        for (uint32_t b = 0u; b < s.max_blocks; ++b) {
+            in.block_table[size_t(r) * s.max_blocks + b] =
+                static_cast<int32_t>((r * 131u + b * 17u + step) % static_cast<uint32_t>(s.n_cb));
+        }
+        for (uint32_t e = static_cast<uint32_t>(s.w); e < s.list_width; ++e) {
+            in.sparse_list[size_t(r) * s.list_width + e] =
+                (e % 23u) == 0u ? -1 : s.w + static_cast<int32_t>((e * 37u + r) % static_cast<uint32_t>(comp));
+        }
+    }
+    return in;
+}
+
+void test_group_reuse_layer_reads_byte_equal_lists() {
+    const KeylistShape s{6u, 640u, dd::kDdKvKeylistModeSparse, 128, 128, 64, 64, 256, 32u, 640u};
+    for (uint32_t step = 0u; step < 4u; ++step) {
+        const KeylistInputs first = group_layer_inputs(s, step);
+        KeylistInputs       reuse = first; // its own seq_meta buffer, same bytes (same window and ratio)
+        std::vector<int32_t>  pb_a(size_t(s.R) * s.K, 0x55555555), sl_a(pb_a), pb_b(size_t(s.R) * s.K, 0x11111111),
+            sl_b(pb_b);
+        std::vector<uint32_t> mk_a(size_t(s.R) * (s.K / 32u), 0xAAAAAAAAu), mk_b(size_t(s.R) * (s.K / 32u), 0x0u);
+        run_keylist_kernel(s, first, pb_a, sl_a, mk_a);
+        run_keylist_kernel(s, reuse, pb_b, sl_b, mk_b);
+        CHECK(pb_a == pb_b && sl_a == sl_b && mk_a == mk_b);
+        CHECK(reuse.seq_meta.data() != first.seq_meta.data());
+
+        // A layer with other picks gets other lists: the plan must refuse it (kv_group_keys picks_differ).
+        KeylistInputs other = first;
+        for (uint32_t r = 0u; r < s.R; ++r) other.sparse_list[size_t(r) * s.list_width + 200u] = s.w + 7;
+        run_keylist_kernel(s, other, pb_b, sl_b, mk_b);
+        CHECK(pb_a != pb_b || sl_a != sl_b);
+    }
+    std::printf("[PASS] (6) a KV group's reuse layer gets its first layer's key lists byte for byte (real kernel)\n");
+}
+
+// The reuse layer's block: no key list launch, its first gather waits on the layer's own glue M0 (TPC slot 1, the
+// window ring write the key list used to wait on), slots as the host staged block; both chains compile.
+void test_group_reuse_chain_compiles() {
+    const dd::DirectDecodeDims dims{};
+    const auto     k_keylist = make_kernel(0x00010000ULL);
+    const uint64_t pb_va = kHbmBase + 0x0B000000ULL, sl_va = kHbmBase + 0x0C000000ULL, mask_va = kHbmBase + 0x0D000000ULL;
+    const uint32_t rows = 6u, keys = 640u;
+    dd::DirectDecodeAttnSramLayout attn_sram{};
+    std::string err;
+    CHECK(dd::DirectDecodeAttnSramLayout::build(kSramBase, dd::kDirectDecodeG2TotalSramBytes, rows, dims, attn_sram,
+                                                &err));
+    const auto mla = make_mock_paged_attn(rows, 128u, 136u, 96u, 128u, 256u, 64u, 640u);
+    dd::DdMmeAttnPlan plan{};
+    CHECK(dd::DdMmeAttnShape::plan(dims.mme_attn, rows, keys, dd::DdMmeAttnSramLayout::free_after(attn_sram),
+                                   plan.shape, &err));
+    CHECK(dd::DdMmeAttnSramLayout::build_after(attn_sram, plan.shape, plan.sram, &err));
+    plan.kernels = dd::DdMmeAttnKernels{make_kernel(0x00020000ULL), make_kernel(0x00030000ULL),
+                                        make_kernel(0x00040000ULL)};
+    ge::NativeMmeOptions mopts{};
+    mopts.mem_a = mopts.mem_b = mopts.mem_c = ge::MmeMemorySpace::SRAM;
+    const auto qk_res = ge::compile_gaudi2_mme_descriptor(plan.shape.qk_key(), mopts);
+    const auto pv_res = ge::compile_gaudi2_mme_descriptor(plan.shape.pv_key(), mopts);
+    CHECK(qk_res.ok && pv_res.ok);
+    plan.qk_tmpl = &qk_res.tmpl;
+    plan.pv_tmpl = &pv_res.tmpl;
+    plan.gather_pb_va = pb_va;
+    plan.gather_sl_va = sl_va;
+    plan.mask_va      = mask_va;
+
+    const uint32_t glue_m0 = dd::detail_dag::tpc_sob_bit(1u);
+    const auto     stand_in = [&](uint64_t text, int32_t signal) {
+        return dd::detail_dag::make_tpc_op(make_kernel(text),
+                                           {dd::tpc_tensor_1d(attn_sram.q_all, ge::kTpcDtBf16, 512u)}, {0u},
+                                           rows, dd::dd_active_tpcs(rows), 0u, signal);
+    };
+    for (uint32_t slot_end : {dd::kDdMmeAttnTpcWindow.end, 13u}) {
+        const auto first_slots = dd::DdMmeAttnChainSlots::paged_with_keylist(false, slot_end);
+        const auto reuse_slots = dd::DdMmeAttnChainSlots::paged_reading_group(false, slot_end, glue_m0);
+        const auto host_slots  = dd::DdMmeAttnChainSlots::paged(false, slot_end);
+        CHECK(reuse_slots.gather_entry_wait_mask == glue_m0);
+        CHECK(reuse_slots.entry_wait_mask == host_slots.entry_wait_mask);
+        CHECK(reuse_slots.tpc_slots == host_slots.tpc_slots && reuse_slots.mme_slots == host_slots.mme_slots);
+        CHECK(reuse_slots.exit_signal_slot == host_slots.exit_signal_slot);
+        CHECK(dd::DdMmeAttnChainSlots::paged_reading_group(true, slot_end, 0u).entry_wait_mask == 0u);
+
+        dd::DdKvKeylistParams kp{};
+        CHECK(dd::DdKvKeylistParams::from_paged_attn(mla, k_keylist, mla.tensors[1].dim_1_size, rows, keys,
+                                                     dd::kDdKvKeylistModeSparse, pb_va, sl_va, mask_va, glue_m0,
+                                                     ::banz::core::chain::producer_slot(::banz::core::chain::ending_at(
+                                                         dd::kDdMmeAttnTpcWindow, slot_end)),
+                                                     kp, &err));
+        ge::ChainOpSpec kl_op{};
+        CHECK(dd::build_dd_kv_keylist_tpc_op(kp, kl_op, &err));
+        for (bool reuse : {false, true}) {
+            dd::DdMmeAttnChain attn{};
+            CHECK(dd::DdBatchedMmeAttn::emit_batched_mme_attn(plan, mla, attn_sram.q_all, attn_sram.mla_pv,
+                                                              reuse ? reuse_slots : first_slots, attn, &err));
+            CHECK(!attn.ops.empty());
+            if (attn.ops.empty()) continue;
+            const uint32_t kl_bit = dd::detail_dag::tpc_sob_bit(static_cast<uint32_t>(kp.signal_slot));
+            CHECK(((attn.ops[0].wait_sob_mask & kl_bit) != 0u) == !reuse);
+            CHECK(((attn.ops[0].wait_sob_mask & glue_m0) != 0u) == reuse);
+            std::vector<ge::ChainOpSpec> ops = {stand_in(0x00060000ULL, 1), stand_in(0x00050000ULL, 2)};
+            if (!reuse) ops.push_back(kl_op);
+            for (const auto& op : attn.ops) ops.push_back(op);
+            ge::ChainSyncConfig sync_cfg{};
+            ge::ChainBuildOptions copts{};
+            copts.use_tpc_auto_signal           = true;
+            copts.enable_shadow_preload         = true;
+            copts.omit_mme_qman_delay           = true;
+            copts.in_chain_sob_reset            = true;
+            copts.enable_tpc_shadow_preload_fix = true;
+            copts.enable_mme_hw_autosignal      = true;
+            copts.enable_qman_compaction        = true;
+            ge::CompiledChainImages img{};
+            err.clear();
+            CHECK(ge::compile_chain_images(ops, sync_cfg, copts, img, &err));
+            if (!err.empty()) std::fprintf(stderr, "group chain end=%u reuse=%d err=%s\n", slot_end, int(reuse), err.c_str());
+        }
+    }
+    std::printf("[PASS] (7) a KV group's reuse block waits on its glue, makes no key list and compiles\n");
+}
+
 } // namespace
 
 int main() {
     test_shapes_sram_and_real_mme_descriptors();
     test_keylist_tpc_op_abi_and_unbroken_chain_compile();
     test_keylist_kernel_bit_exact_cpu_parity();
+    test_group_reuse_layer_reads_byte_equal_lists();
+    test_group_reuse_chain_compiles();
     std::printf("\nAll checks finished: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;
 }

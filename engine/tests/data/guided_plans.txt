@@ -1,0 +1,62 @@
+# One answer format as the server writes it (resin-http guided.rs) and the runner reads it (core/guided/plan.hpp).
+# schema: the request's schema, plan: its table, good and bad: replies. Both sides' tests read this file.
+# Names stand in alphabetic order: the server numbers the parts in the order its JSON reader keeps.
+schema {"type":"object","properties":{"age":{"type":"integer"},"mood":{"enum":["calm","glad",null]},"name":{"type":"string","maxLength":8}},"required":["name","age"],"additionalProperties":false}
+plan {"nodes":[{"kind":"integer"},{"kind":"fixed","values":["\"calm\"","\"glad\"","null"]},{"kind":"string","max":8},{"keys":[{"node":0,"required":true,"text":"age"},{"node":1,"required":false,"text":"mood"},{"node":2,"required":true,"text":"name"}],"kind":"object"}],"root":3}
+good {"name":"Ann","age":41,"mood":"calm"}
+good { "age": 1, "name": "\"é" }
+bad {"name":"Ann"}
+bad {"name":"Ann","age":4.5}
+bad {"name":"far too long","age":4}
+bad {"name":"Ann","age":4,"more":1}
+bad hello plain world
+good {"age": 41, "name": "a  b" }
+bad  {"age":41,"name":"Ann"}
+bad {"age":41,"name":"Ann"} 
+bad {"age":41,"name":"Ann"  }
+bad {"age" :41,"name":"Ann"}
+bad {"age":  41,"name":"Ann"}
+bad {"age":41 ,"name":"Ann"}
+bad {"age":41,  "name":"Ann"}
+schema {"$defs":{"Tree":{"type":"object","properties":{"kids":{"type":"array","items":{"$ref":"#/$defs/Tree"}},"v":{"type":["number","null"]}},"required":["v"]}},"$ref":"#/$defs/Tree"}
+plan {"nodes":[{"choices":[5],"kind":"choice"},{"kind":"array","other":0},{"kind":"number"},{"kind":"fixed","values":["null"]},{"choices":[2,3],"kind":"choice"},{"keys":[{"node":1,"required":false,"text":"kids"},{"node":4,"required":true,"text":"v"}],"kind":"object"}],"root":0}
+good {"v":1,"kids":[{"v":null},{"v":-2.5e3,"kids":[]}]}
+bad {"v":1,"kids":[{"w":1}]}
+bad [{"v":1}]
+schema {"type":"array","minItems":1,"maxItems":2,"items":{"anyOf":[{"type":"object","properties":{"kind":{"const":"a"},"n":{"type":"boolean"}},"required":["kind","n"]},{"type":"object","properties":{"kind":{"const":"b"}},"required":["kind"],"additionalProperties":{"type":"string"}}]}}
+plan {"nodes":[{"kind":"fixed","values":["\"a\""]},{"kind":"fixed","values":["true","false"]},{"keys":[{"node":0,"required":true,"text":"kind"},{"node":1,"required":true,"text":"n"}],"kind":"object"},{"kind":"string"},{"kind":"fixed","values":["\"b\""]},{"keys":[{"node":4,"required":true,"text":"kind"}],"kind":"object","other":3},{"choices":[2,5],"kind":"choice"},{"kind":"array","max":2,"min":1,"other":6}],"root":7}
+good [{"kind":"a","n":true},{"kind":"b","x":"y"}]
+bad []
+bad [{"kind":"a"}]
+bad [{"kind":"b","x":1}]
+schema {"type":"object"}
+plan {"nodes":[{"choices":[1,2,3,4,5],"kind":"choice"},{"kind":"object","other":0},{"kind":"array","other":0},{"kind":"string"},{"kind":"number"},{"kind":"fixed","values":["true","false","null"]},{"keys":[],"kind":"object","other":0}],"root":6}
+good {"a":[1,{"b":null}],"c":"d"}
+bad 1
+schema {"type":"object","properties":{"age":{"type":"integer"},"mood":{"enum":["calm","angry","glad"]},"name":{"type":"string"}},"required":["age","mood","name"],"additionalProperties":false}
+plan {"nodes":[{"kind":"integer"},{"kind":"fixed","values":["\"calm\"","\"angry\"","\"glad\""]},{"kind":"string"},{"keys":[{"node":0,"required":true,"text":"age"},{"node":1,"required":true,"text":"mood"},{"node":2,"required":true,"text":"name"}],"kind":"object"}],"root":3}
+good {"name": "Elara Vance", "age": 34, "mood": "calm" }
+bad {"name": "Elara Vance", "age": 34 }
+schema {"type":"array","minItems":3,"maxItems":3,"items":{"type":"object","properties":{"moons":{"type":"integer"},"planet":{"type":"string"}},"required":["moons","planet"],"additionalProperties":false}}
+plan {"nodes":[{"kind":"integer"},{"kind":"string"},{"keys":[{"node":0,"required":true,"text":"moons"},{"node":1,"required":true,"text":"planet"}],"kind":"object"},{"kind":"array","max":3,"min":3,"other":2}],"root":3}
+good [{"planet":"Mars","moons":2}, {"planet":"Earth","moons":1}, {"planet":"Venus","moons":0}]
+bad [{"planet":"Mars","moons":2}, {"planet":"Earth","moons":1} ]
+schema {"type":"object","properties":{"answer":{"type":"boolean"},"reason":{"type":"string"}},"required":["answer","reason"],"additionalProperties":false}
+plan {"nodes":[{"kind":"fixed","values":["true","false"]},{"kind":"string"},{"keys":[{"node":0,"required":true,"text":"answer"},{"node":1,"required":true,"text":"reason"}],"kind":"object"}],"root":2}
+good { "answer": true, "reason": "hello plain world, with    blanks" }
+bad {"answer": true }
+schema {"type":"object","properties":{"lines":{"type":"array","items":{"type":"string"}},"title":{"type":"string"}},"required":["lines","title"],"additionalProperties":false}
+plan {"nodes":[{"kind":"string"},{"kind":"array","other":0},{"kind":"string"},{"keys":[{"node":1,"required":true,"text":"lines"},{"node":2,"required":true,"text":"title"}],"kind":"object"}],"root":3}
+good {"title":"The Sea","lines":["The sea breathes slow against the shore,","a restless hush"]}
+bad {"title":"The Sea"}
+schema {"type":"array","minItems":1,"items":{"type":"array","minItems":2,"maxItems":2,"items":{"type":"array","maxItems":2,"items":{"type":"integer"}}}}
+plan {"nodes":[{"kind":"integer"},{"kind":"array","max":2,"other":0},{"kind":"array","max":2,"min":2,"other":1},{"kind":"array","min":1,"other":2}],"root":3}
+good [ [[1, 2], []], [ [], [3] ] ]
+bad [[[1,2]]]
+schema {"type":"object","properties":{"score":{"type":"integer","minimum":-2,"exclusiveMaximum":12}},"required":["score"]}
+plan {"nodes":[{"kind":"fixed","values":["-2","-1","0","1","2","3","4","5","6","7","8","9","10","11"]},{"keys":[{"node":0,"required":true,"text":"score"}],"kind":"object"}],"root":1}
+good {"score": 11}
+good {"score":1}
+bad {"score":12}
+bad {"score":-3}
+bad {"score":1.5}

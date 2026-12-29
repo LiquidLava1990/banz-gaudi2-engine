@@ -2,10 +2,11 @@
   "schema_version": 1,
   "model_id": "qwen4-35b-a3b",
   "family": "hybrid_gdn_qsa_mhc_engram_host_ddr_moe",
+  "thinking_efforts": ["none", "low", "high", "xhigh"],
   "hf_reference": {
     "model_type": "qwen4_moe_text",
     "architectures": ["Qwen4MoeForConditionalGeneration"],
-    "checkpoint_hint": "/mnt/fastmodels/Qwen4-35B-A3B-FP8-Abliterated",
+    "checkpoint_hint": "/data/models/Qwen4-35B-A3B-FP8-Abliterated",
     "quantization": "fp8_e4m3_experts_block128_bf16_dense_fp8_host_ddr_ple",
     "multimodal_vision": true
   },
@@ -48,7 +49,7 @@
         "theta": 10000000.0,
         "rotary_dim": 64,
         "partial_rotary_factor": 0.25,
-        "interleaved": true,
+        "interleaved": false,
         "mrope_section": [11, 11, 10]
       },
       "sparse_indexer": {
@@ -202,23 +203,24 @@
     "short": {
       "max_tokens": 4096,
       "prefill_mode": "dense_sram_mme_8x_tp1_ready",
-      "kv_dtype": "int4_symmetric_group32"
+      "kv_dtype": "int4_symmetric_group256"
     },
     "medium": {
       "max_tokens": 32768,
       "prefill_tile_rows": 512,
       "prefill_mode": "rolling_sram_tiled_gdn_qsa",
-      "kv_dtype": "int4_symmetric_group32"
+      "kv_dtype": "int4_symmetric_group256"
     },
     "long": {
       "max_tokens": 1048576,
       "prefill_mode": "cp_macro_chunk_gdn_qsa_1m",
-      "kv_dtype": "int4_symmetric_group32",
+      "kv_dtype": "int4_symmetric_group256",
       "cp_degrees": [1, 2, 4]
     }
   },
   "kv_cache": {
-    "dtype": "int4_symmetric_group32",
+    "dtype": "int4_symmetric_group256",
+    "scale_dtype": "fp32",
     "block_tokens": 128,
     "tp8_lane_or_ownership": true,
     "host_ram_preempt_by_swap": true,
@@ -303,7 +305,7 @@
     "preserve_thinking": true,
     "opt_in_notes": {
       "fp8_hw": "Fixes P6-34 nfast CLI flag gap; mirrors canonical prmoe_fp8_act=true.",
-      "swz_f8": "Disabled (P0-2, OPUS_VET_P7_PERF_INQUISITOR.md): swz_f8 corrupts decode with prepared_chain=off (cos=0.721) and loses to prmoe_f8mac even with prepared_chain=on (98.0 vs 105.9-109.11 t/s; max_err 36,079 vs 1.425).",
+      "swz_f8": "Disabled (P0-2, review-receipt.md): swz_f8 corrupts decode with prepared_chain=off (cos=0.721) and loses to prmoe_f8mac even with prepared_chain=on (98.0 vs 105.9-109.11 t/s; max_err 36,079 vs 1.425).",
       "prmoe_f8mac": "Enabled exact native FP8 MAC per-route MoE GEMV default (105.9-109.11 t/s exact B=1, max_err=1.425).",
       "roce_deterministic": "Enabled deterministic fixed-order RoCEv2 + FP32 RNE reduce (Wave 2 #8: T=4K +5.2%, 0 rank diffs).",
       "mme_prefill_flash_attn": "Enabled in runner_levers (exact BF16 default; 2.4x faster than FP8 FA). Omitted from canonical levers until promoted Experimental->Safe in speed_levers.{cpp,rs}.",

@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
-// Banz F1 Engine: 24-TPC DeepSeek V4.1 EP4 SRAM MoE Pack + Gather + Device QMAN Patcher
-// (`banz_dsv4_ep4_sram_pack_qman.c`).
+// Banz F1 Engine: 24-TPC EP4 SRAM MoE Pack + Gather + Device QMAN Patcher
+// (this file).
 //
 // Pure-VPU, zero-LUT (.tpc_metadata[4] == 0x00), zero-.rodata, zero-spill (< 24 KiB .text,
 // ~3.4 KiB SLM, 0 B static VLM -> small_vlm = 1 safe):
@@ -42,7 +42,12 @@
 //   10  t_exp_meta   I32    [64, 2]                 row 0: l_off + local_e (or -1), row 1: k (or -1)
 //   11  t_code_u32   I32    [QMAN_U32]              HBM MME QMAN code buffer (256B-aligned stages)
 //   12  t_cfg_u32    I32    [256]                   static stage u32 offsets, base VAs, strides & EP cfg
-//   13  t_overflow   I32    [64]                    sticky overflow flag (256B; written 1 only on overflow)
+//   13  t_overflow   I32    [64]                    sticky overflow flag (256B; written 1 only on overflow); the
+//                                                  second build (BANZ_PACK_STAGE_COUNTS=1) also writes stage
+//                                                  count rows after it
+//   14  t_holder     I32    [64]                    third build only (BANZ_PACK_HOLDER=1): the layer's second expert copies
+//                                                  (banz/core/experts/holder_device.hpp); a copy runs in slot
+//                                                  n_local + k, which exp_meta names as any other expert
 //
 // Scalar SRFs (2):
 //   SRF 0 (l_off):          int  layer local-expert offset added to exp_meta[k, 0] (0 for per-layer)
@@ -81,9 +86,18 @@
 //   [194]      swiglu_a_tpc_off  u32 offset in code_u32 for SwiGLU Wave A TPC trigger
 //   [195]      swiglu_b_tpc_off  u32 offset in code_u32 for SwiGLU Wave B TPC trigger
 //   [196]      swiglu_wave_a     Wave A expert slot count (Wave B activates iff n_act > wave_a)
-//   [197..255] reserved
+//   [197]      n_early           W13 stages written active at every launch (banz/core/dyn_qman_fetch.hpp
+//                                kDynQmanEarlyFetchStages: the MME queue can fetch them before this kernel
+//                                patches them, so fresh and stale code must be the same bytes)
+//   [198..255] reserved
 
 #include "tpc_math_safe.h"
+#if BANZ_PACK_STAGE_COUNTS
+#include "banz_stage_counts_tpc.h"
+#endif
+#if BANZ_PACK_HOLDER
+#include "banz_holder_pick_tpc.h"
+#endif
 
 #define EP4Q_N_TPCS       24
 #define EP4Q_MAX_LOCAL    128
@@ -152,6 +166,21 @@ static inline int ep4q_map_local_eid(int gid, int n_local, int rank, int world,
   return ((unsigned int)l < (unsigned int)n_local) ? l : -1;
 }
 
+// One 256 tile of a routed FP8 row. EP4Q_KPERM (the LU pair of the 6 row loop): in the K order of the SLUT_LU weights,
+// k = j in lane 2j and k = j + 128 in lane 2j + 1. Each 128 B half loads as U16 (byte j in the low half of U16 lane j);
+// a partial load leaves the high halves zero, so a shift and an OR put the second half between the first.
+static inline uchar256 ep4q_row_tile(int5 at, tensor x_in) {
+#ifdef EP4Q_KPERM
+  const int as_u16 = SW_L0CS | SW_UNPACK | SW_UNPCK_8_TO_16;
+  const ushort128 lo = (ushort128)v_u8_ld_tnsr_partial_b(at, x_in, 127, 0, as_u16);
+  at[0] += 128;
+  const ushort128 hi = (ushort128)v_u8_ld_tnsr_partial_b(at, x_in, 127, 0, as_u16);
+  return (uchar256)(lo | (hi << (unsigned short)8u));
+#else
+  return v_u8_ld_tnsr_b(at, x_in, SW_L0CS);
+#endif
+}
+
 static inline void ep4q_copy_fp8_row(int t, int m, int k, int nk, tensor x_in, tensor x_exp) {
   int5 xc = {0, t, 0, 0, 0};
   int5 oc = {0, m, k, 0, 0};
@@ -159,10 +188,10 @@ static inline void ep4q_copy_fp8_row(int t, int m, int k, int nk, tensor x_in, t
   #pragma clang loop unroll(disable)
   for (; kb + 3 < nk; kb += 4) {
     const int k0 = kb << 8;
-    xc[0] = k0;       const uchar256 v0 = v_u8_ld_tnsr_b(xc, x_in, SW_L0CS);
-    xc[0] = k0 + 256; const uchar256 v1 = v_u8_ld_tnsr_b(xc, x_in, SW_L0CS);
-    xc[0] = k0 + 512; const uchar256 v2 = v_u8_ld_tnsr_b(xc, x_in, SW_L0CS);
-    xc[0] = k0 + 768; const uchar256 v3 = v_u8_ld_tnsr_b(xc, x_in, SW_L0CS);
+    xc[0] = k0;       const uchar256 v0 = ep4q_row_tile(xc, x_in);
+    xc[0] = k0 + 256; const uchar256 v1 = ep4q_row_tile(xc, x_in);
+    xc[0] = k0 + 512; const uchar256 v2 = ep4q_row_tile(xc, x_in);
+    xc[0] = k0 + 768; const uchar256 v3 = ep4q_row_tile(xc, x_in);
     oc[0] = k0;       v_u8_st_tnsr(oc, x_exp, v0, 0);
     oc[0] = k0 + 256; v_u8_st_tnsr(oc, x_exp, v1, 0);
     oc[0] = k0 + 512; v_u8_st_tnsr(oc, x_exp, v2, 0);
@@ -173,14 +202,18 @@ static inline void ep4q_copy_fp8_row(int t, int m, int k, int nk, tensor x_in, t
     const int k0 = kb << 8;
     xc[0] = k0;
     oc[0] = k0;
-    v_u8_st_tnsr(oc, x_exp, v_u8_ld_tnsr_b(xc, x_in, SW_L0CS), 0);
+    v_u8_st_tnsr(oc, x_exp, ep4q_row_tile(xc, x_in), 0);
   }
 }
 
 void main(tensor t_ffn_x_fp8, tensor t_topk_idx, tensor t_topk_w, tensor t_x_scale,
           tensor t_tok_active, tensor t_moe_x_exp, tensor t_exp_cnt, tensor t_exp_tw,
           tensor t_exp_sx, tensor t_tok_em, tensor t_exp_meta, tensor t_code_u32,
-          tensor t_cfg_u32, tensor t_overflow, int l_off, int use_tok_active) {
+          tensor t_cfg_u32, tensor t_overflow,
+#if BANZ_PACK_HOLDER
+          tensor t_holder,
+#endif
+          int l_off, int use_tok_active) {
   const int5 st = get_index_space_offset();
   const int5 en = st + get_index_space_size();
   const int tid_end = s_i32_min(en[0], EP4Q_N_TPCS);
@@ -203,6 +236,11 @@ void main(tensor t_ffn_x_fp8, tensor t_topk_idx, tensor t_topk_w, tensor t_x_sca
   if (n_w2 < 0) n_w2 = 0;
   if (n_w2 > EP4Q_MAX_W2) n_w2 = EP4Q_MAX_W2;
 
+  // Early fetch stages (cfg_u32[197]): written active at every launch, see section 6.
+  int n_early = ep4q_ld_i32_1d(t_cfg_u32, 197);
+  if (n_early < 0) n_early = 0;
+  if (n_early > n_w13) n_early = n_w13;
+
   const int n_local_raw = ep4q_ld_i32_1d(t_cfg_u32, 133);
   int n_local = (n_local_raw > 0) ? n_local_raw : 96;
   if (n_local > EP4Q_MAX_LOCAL) n_local = EP4Q_MAX_LOCAL;
@@ -215,10 +253,21 @@ void main(tensor t_ffn_x_fp8, tensor t_topk_idx, tensor t_topk_w, tensor t_x_sca
   const int w_shift      = ep4q_pow2_shift(ep_world);
 
   // 1. Deterministic O(1) SLM deduplication of local experts across all 24 TPCs.
+#if BANZ_PACK_HOLDER
+  const BanzHolderPick hp = banz_hp_choose(t_holder, t_topk_idx, t_topk_w, t_tok_active, use_tok_active, J, R, ep_rank,
+                                           ep_world, ep_strided ? w_shift : -1, n_local * ep_world);
+  const int n_slots = hp.on ? s_i32_min(n_local + BANZ_HP_SLOTS, EP4Q_MAX_LOCAL) : n_local;
+#else
+  const int n_slots = n_local;
+#endif
   #pragma clang loop unroll(disable)
-  for (int e = 0; e < n_local; ++e) {
+  for (int e = 0; e < n_slots; ++e) {
     g_ep4_e2s[e] = -1;
   }
+#if BANZ_PACK_HOLDER
+  #pragma clang loop unroll(disable)
+  for (int i = 0; i < hp.n_away; ++i) g_ep4_e2s[g_hp_away[i]] = -2;
+#endif
 
   int n_act    = 0;
   int n_hits   = 0;
@@ -234,10 +283,24 @@ void main(tensor t_ffn_x_fp8, tensor t_topk_idx, tensor t_topk_w, tensor t_x_sca
     for (int j = 0; j < J; ++j) {
       int em_val = -1;
       if (active) {
+#if BANZ_PACK_HOLDER
+        const int gid = hp.on ? g_hp_gid[n_tj] : ep4q_ld_i32_2d(t_topk_idx, j, t);
+        int le = ep4q_map_local_eid(gid, n_local, ep_rank, ep_world, ep_strided, w_shift);
+        if (le < 0) {
+          if (hp.n_in > 0) le = banz_hp_in(gid, hp.n_in);
+        } else if (g_ep4_e2s[le] == -2) {
+          le = -1;  // another card runs it in this step
+        }
+#else
         const int gid = ep4q_ld_i32_2d(t_topk_idx, j, t);
         const int le  = ep4q_map_local_eid(gid, n_local, ep_rank, ep_world, ep_strided, w_shift);
+#endif
         if (le >= 0) {
+#if BANZ_PACK_HOLDER
+          const unsigned int wu = hp.on ? 1u : (unsigned int)ep4q_ld_i32_2d(t_topk_w, j, t);
+#else
           const unsigned int wu = (unsigned int)ep4q_ld_i32_2d(t_topk_w, j, t);
+#endif
           if ((wu - 1u) < 0x7F800000u) {
             int k = g_ep4_e2s[le];
             if (k < 0) {
@@ -381,7 +444,7 @@ void main(tensor t_ffn_x_fp8, tensor t_topk_idx, tensor t_topk_w, tensor t_x_sca
     #pragma clang loop unroll(disable)
     for (int b = tid; b < n_w13; b += EP4Q_N_TPCS) {
       int64 vout = v_nop;
-      if (b < n_act) {
+      if (b < n_act || b < n_early) {  // stages below n_early: always active
         const int buf = b & 1;
         const unsigned int rb_lo = buf ? s13_b1_lo : s13_b0_lo;
         const unsigned int rb_hi = buf ? s13_b1_hi : s13_b0_hi;
@@ -480,7 +543,7 @@ void main(tensor t_ffn_x_fp8, tensor t_topk_idx, tensor t_topk_w, tensor t_x_sca
       for (int b = tid; b < n_w13; b += EP4Q_N_TPCS) {
         const int off = ep4q_ld_i32_1d(t_cfg_u32, 140 + b);
         if (off >= 0) {
-          v_i32_st_tnsr((int5){off, 0, 0, 0, 0}, t_code_u32, (b < n_act) ? v_tpc_exec : v_nop, 0);
+          v_i32_st_tnsr((int5){off, 0, 0, 0, 0}, t_code_u32, (b < n_act || b < n_early) ? v_tpc_exec : v_nop, 0);
         }
       }
 
@@ -507,5 +570,10 @@ void main(tensor t_ffn_x_fp8, tensor t_topk_idx, tensor t_topk_w, tensor t_x_sca
         }
       }
     }
+
+#if BANZ_PACK_STAGE_COUNTS
+    // 9. Stage counts (second build only): one count word per list section (banz_stage_counts_tpc.h).
+    banz_stage_counts_write(t_cfg_u32, t_overflow, tid, EP4Q_N_TPCS, n_act);
+#endif
   }
 }

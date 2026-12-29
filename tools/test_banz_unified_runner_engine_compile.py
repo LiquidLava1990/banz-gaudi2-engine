@@ -11,10 +11,42 @@ from typing import Any, Dict, List, Tuple
 
 import pytest
 
+import unified_runner_bin
+
 TOOLS_DIR = Path(__file__).resolve().parent
 MODELS_DIR = TOOLS_DIR.parent / "models"
-RUNNER_BIN = Path(os.environ.get("BANZ_UNIFIED_RUNNER_BIN", str(TOOLS_DIR.parent / "build" / "bin" / "banz_unified_runner")))
-SCRATCH_DIR = Path(os.environ.get("BANZ_TEST_SCRATCH", "/mnt/data2/Deletable Test/engine_compile_tests"))
+RUNNER_BIN = unified_runner_bin.find(TOOLS_DIR.parent)
+SCRATCH_DIR = Path(os.environ.get("BANZ_TEST_SCRATCH", "/opt/banz-work"))
+
+
+def test_the_build_makes_the_runner_in_its_build_folder_with_the_runner_flags() -> None:
+    """The spec runner is what the forge starts for a model without its own runner (banz_forge._unified_runner_cmd_args)
+    and what banz_card_gap reads. It is built in the build folder (two build folders never share one binary, a read
+    only tree builds) with the flags of the other runners."""
+    cmake = (TOOLS_DIR.parent / "CMakeLists.txt").read_text(encoding="utf-8")
+    block = cmake[cmake.index("add_executable(banz_unified_runner tools/banz_unified_runner.cpp)"):]
+    block = block[:block.index("\n\n")]
+    assert "RUNTIME_OUTPUT_DIRECTORY" not in block and "CMAKE_CURRENT_SOURCE_DIR" not in block
+    assert "-O2 -march=native -Wall -Wextra -Werror" in block and "-Wno-maybe-uninitialized" in block
+
+
+def test_tests_find_the_runner_in_the_build_folders(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import time
+    import unified_runner_bin
+    monkeypatch.delenv("BANZ_UNIFIED_RUNNER_BIN", raising=False)
+    assert not unified_runner_bin.find(tmp_path).is_file()  # nothing built: a path that names where to build
+    for folder in ("linux-x86_64", "debug"):
+        (tmp_path / "build" / folder).mkdir(parents=True)
+        (tmp_path / "build" / folder / "banz_unified_runner").write_bytes(b"")
+        time.sleep(0.02)
+    assert unified_runner_bin.find(tmp_path) == tmp_path / "build" / "debug" / "banz_unified_runner"  # the newest
+    monkeypatch.setenv("BANZ_UNIFIED_RUNNER_BIN", "/x/runner")
+    assert unified_runner_bin.find(tmp_path) == Path("/x/runner")
+    old_default = '"bin" / ' + '"banz_unified_runner"'  # in two parts, so this file does not match itself
+    for name in ("test_banz_unified_runner.py", "test_banz_unified_runner_engine_compile.py",
+                 "test_banz_forge_layouts.py"):
+        text = (TOOLS_DIR / name).read_text(encoding="utf-8")
+        assert old_default not in text and "unified_runner_bin.find(" in text, name
 
 
 def _run(args: List[str]) -> Tuple[int, Dict[str, Any]]:
@@ -28,15 +60,22 @@ def _run(args: List[str]) -> Tuple[int, Dict[str, Any]]:
     return proc.returncode, doc
 
 
-def test_qwen4_tp1_compiles_and_reports_every_section() -> None:
+def test_a_rope_the_kernels_cannot_turn_is_a_gate_fail() -> None:
+    """Its own runner turns these heads; the graph's rope kernel would turn other values, so the compile refuses."""
     rc, doc = _run(["--model-spec", str(MODELS_DIR / "qwen4_35b_a3b.json"), "--tp", "1"])
+    assert rc == 1 and len(doc["errors"]) == 1 and "rope.rotary_dim: 64 of 256" in doc["errors"][0], doc["errors"]
+
+
+def test_glm53_tp4_compiles_and_reports_every_section() -> None:
+    spec = json.loads((MODELS_DIR / "glm53_flash.json").read_text(encoding="utf-8"))
+    rc, doc = _run(["--model-spec", str(MODELS_DIR / "glm53_flash.json"), "--tp", "4"])
     assert rc == 0, doc.get("errors")
     assert doc["schema"] == "banz.engine_compile.v1"
-    assert doc["ok"] is True and doc["tp"] == 1 and doc["rank"] == 0
+    assert doc["ok"] is True and doc["tp"] == 4 and doc["rank"] == 0
     for key in ("errors", "unhandled_spec_keys", "referenced_kernels", "missing_kernels", "required_mme_shapes"):
         assert isinstance(doc[key], list), key
     assert doc["hbm"]["fits"] is True and doc["hbm"]["total_bytes"] > 0
-    assert doc["ops"]["layers"] == 40 and doc["ops"]["by_kind"]["OpAttention"] > 0
+    assert doc["ops"]["layers"] == spec["architecture"]["num_hidden_layers"] and doc["ops"]["by_kind"]["OpAttention"] > 0
 
 
 def test_unsupported_tp_is_a_gate_fail_with_errors() -> None:
@@ -53,14 +92,14 @@ def test_unreadable_spec_exits_2_with_ok_false() -> None:
 
 
 def test_strict_spec_refuses_a_key_the_engine_does_not_read() -> None:
-    spec = json.loads((MODELS_DIR / "qwen4_35b_a3b.json").read_text(encoding="utf-8"))
+    spec = json.loads((MODELS_DIR / "glm53_flash.json").read_text(encoding="utf-8"))
     spec["dimensions"]["compress_ratios"] = [0, 2]
     SCRATCH_DIR.mkdir(parents=True, exist_ok=True)
-    path = SCRATCH_DIR / "qwen4_with_compress_ratios.json"
+    path = SCRATCH_DIR / "glm53_with_compress_ratios.json"
     path.write_text(json.dumps(spec), encoding="utf-8")
-    rc_plan, plan = _run(["--model-spec", str(path), "--tp", "1"])
+    rc_plan, plan = _run(["--model-spec", str(path), "--tp", "4"])
     assert rc_plan == 0 and "dimensions.compress_ratios" in plan["unhandled_spec_keys"]
-    rc_strict, strict = _run(["--model-spec", str(path), "--tp", "1", "--strict-spec"])
+    rc_strict, strict = _run(["--model-spec", str(path), "--tp", "4", "--strict-spec"])
     assert rc_strict == 1 and strict["strict_spec"] is True
     assert any("dimensions.compress_ratios" in e for e in strict["errors"]), strict["errors"]
 

@@ -158,7 +158,7 @@ Mode mode_from_env(const char* value) noexcept;  // null, "", "off", "0" or anyt
 struct LoadContext {
     Mode            mode = Mode::Off;
     bool            spec_fixed = false;  // spec autotune.mode == "fixed"
-    std::string     root;                // e.g. /mnt/fastmodels/banz-f1/autotune
+    std::string     root;                // e.g. /opt/banz-f1/autotune
     CopyKeyParts    key;
     GatedCandidates gated;
     int64_t         now_unix = 0;

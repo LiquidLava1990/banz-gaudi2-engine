@@ -32,7 +32,6 @@
 #include <sys/stat.h>
 #else
 #include <fcntl.h>
-#include <sys/mman.h>
 #include <sys/stat.h>
 #include <unistd.h>
 #endif
@@ -123,12 +122,6 @@ struct CrcSliceTask {
     size_t   len         = 0u;
     uint32_t partial_crc = 0u;
 };
-
-std::string parent_directory(const std::string& p) {
-    const size_t pos = p.find_last_of("/\\");
-    if (pos == std::string::npos) return ".";
-    return p.substr(0, pos);
-}
 
 // -----------------------------------------------------------------------------
 // Page-aligned host staging buffer RAII helper
@@ -786,18 +779,6 @@ struct StreamingCrcVerifier {
         finalize_init();
     }
 
-    void init_subset(const std::vector<const BnzwTensorEntry*>& subset) {
-        items.clear();
-        cursor = 0u;
-        active = false;
-        items.reserve(subset.size());
-        for (const BnzwTensorEntry* ep : subset) {
-            if (!ep || !ep->has_crc32) continue;
-            items.push_back(Item{ep->offset, ep->offset + ep->nbytes, ep->crc32, 0u, false, ep->name.c_str()});
-        }
-        finalize_init();
-    }
-
     void finalize_init() {
         if (items.empty()) return;
         std::sort(items.begin(), items.end(), [](const Item& a, const Item& b) {
@@ -1177,104 +1158,6 @@ void BnzwHbmResident::release() noexcept {
     card = nullptr;
     hbm_arena = HbmAlloc{};
     weights.by_name.clear();
-}
-
-// -----------------------------------------------------------------------------
-// BnzwHostTableMmap (Host-RAM Engram N-gram table reader)
-// -----------------------------------------------------------------------------
-
-BnzwHostTableMmap::~BnzwHostTableMmap() { close(); }
-
-BnzwHostTableMmap::BnzwHostTableMmap(BnzwHostTableMmap&& other) noexcept
-    : path_(std::move(other.path_)),
-      fd_(other.fd_),
-      base_(other.base_),
-      size_(other.size_),
-      fallback_buf_(std::move(other.fallback_buf_)) {
-    other.fd_ = -1;
-    other.base_ = nullptr;
-    other.size_ = 0ull;
-}
-
-BnzwHostTableMmap& BnzwHostTableMmap::operator=(BnzwHostTableMmap&& other) noexcept {
-    if (this != &other) {
-        close();
-        path_ = std::move(other.path_);
-        fd_ = other.fd_;
-        base_ = other.base_;
-        size_ = other.size_;
-        fallback_buf_ = std::move(other.fallback_buf_);
-        other.fd_ = -1;
-        other.base_ = nullptr;
-        other.size_ = 0ull;
-    }
-    return *this;
-}
-
-bool BnzwHostTableMmap::open(const std::string& path, bool prefault_willneed, std::string* err_msg) {
-    close();
-    path_ = path;
-#if defined(_WIN32)
-    (void)prefault_willneed;
-    std::ifstream ifs(path, std::ios::binary | std::ios::ate);
-    if (!ifs) {
-        set_err(err_msg, "bnzw_loader: failed to open engram host table: " + path);
-        return false;
-    }
-    const std::streamoff sz = ifs.tellg();
-    if (sz <= 0) {
-        set_err(err_msg, "bnzw_loader: empty engram host table: " + path);
-        return false;
-    }
-    ifs.seekg(0, std::ios::beg);
-    fallback_buf_.resize(static_cast<size_t>(sz));
-    if (!ifs.read(reinterpret_cast<char*>(fallback_buf_.data()), sz)) {
-        fallback_buf_.clear();
-        set_err(err_msg, "bnzw_loader: failed to read engram host table: " + path);
-        return false;
-    }
-    base_ = fallback_buf_.data();
-    size_ = static_cast<uint64_t>(sz);
-    return true;
-#else
-    fd_ = ::open(path.c_str(), O_RDONLY);
-    if (fd_ < 0) {
-        set_err(err_msg, "bnzw_loader: open(" + path + ") failed: " + std::strerror(errno));
-        return false;
-    }
-    struct stat st{};
-    if (::fstat(fd_, &st) != 0 || st.st_size <= 0) {
-        set_err(err_msg, "bnzw_loader: fstat(" + path + ") failed or empty");
-        close();
-        return false;
-    }
-    size_ = static_cast<uint64_t>(st.st_size);
-    void* mapped = ::mmap(nullptr, static_cast<size_t>(size_), PROT_READ, MAP_PRIVATE, fd_, 0);
-    if (mapped == MAP_FAILED) {
-        set_err(err_msg, "bnzw_loader: mmap(" + path + ") failed: " + std::strerror(errno));
-        close();
-        return false;
-    }
-    ::madvise(mapped, static_cast<size_t>(size_), prefault_willneed ? MADV_WILLNEED : MADV_RANDOM);
-    base_ = static_cast<const uint8_t*>(mapped);
-    return true;
-#endif
-}
-
-void BnzwHostTableMmap::close() noexcept {
-#if !defined(_WIN32)
-    if (base_ && size_ > 0) {
-        ::munmap(const_cast<uint8_t*>(base_), static_cast<size_t>(size_));
-    }
-    if (fd_ >= 0) {
-        ::close(fd_);
-        fd_ = -1;
-    }
-#endif
-    fallback_buf_.clear();
-    base_ = nullptr;
-    size_ = 0ull;
-    path_.clear();
 }
 
 // -----------------------------------------------------------------------------
@@ -1770,118 +1653,9 @@ BnzwWeightMap BnzwLoader::build_weight_views(uint64_t arena_base) const {
     return wm;
 }
 
-BnzwWeightMap BnzwLoader::build_weight_views_from_map(
-    const std::unordered_map<std::string, uint64_t>& addrs) const {
-    BnzwWeightMap wm;
-    wm.rank = manifest_.rank;
-    wm.world_size = manifest_.world_size;
-    wm.by_name.reserve(addrs.size() * 2u + 1u);
-    for (const auto& [name, addr] : addrs) {
-        const BnzwTensorEntry* e = find_entry(name);
-        if (!e) continue;
-        BnzwTensorView tv;
-        tv.addr   = addr;
-        tv.nbytes = e->nbytes;
-        tv.dtype  = e->dtype;
-        tv.shape  = e->shape;
-        wm.by_name.emplace(name, std::move(tv));
-    }
-    return wm;
-}
-
-bool BnzwLoader::open_engram_host_table(BnzwHostTableMmap& out_table,
-                                        bool prefault_willneed,
-                                        std::string* err_msg) const {
-    if (!is_open_ || !manifest_.engram.enabled || manifest_.engram.host_table_file.empty()) {
-        set_err(err_msg, "bnzw_loader: model has no engram host table");
-        return false;
-    }
-    const std::string tbl_path = parent_directory(path_) + "/" + manifest_.engram.host_table_file;
-    return out_table.open(tbl_path, prefault_willneed, err_msg);
-}
-
-bool BnzwLoader::stream_payload_to_sink(const ChunkSink& sink,
-                                        size_t staging_chunk_mib,
-                                        size_t pread_threads,
-                                        BnzwLoadStats* out_stats,
-                                        std::string* err_msg,
-                                        bool verify_crc) const {
-    if (!is_open_) {
-        set_err(err_msg, "bnzw_loader: loader not open");
-        return false;
-    }
-    const auto t0 = std::chrono::steady_clock::now();
-    const uint64_t total_bytes = header_.data_bytes;
-    if (total_bytes == 0) {
-        set_err(err_msg, "bnzw_loader: empty payload");
-        return false;
-    }
-
-    const size_t clamped_threads = std::clamp<size_t>(pread_threads, 1u, kBnzwMaxPreadJobs);
-    const uint64_t chunk_bytes = std::max<uint64_t>(1ull << 20, static_cast<uint64_t>(staging_chunk_mib) << 20);
-    const uint64_t stage_sz = std::min(chunk_bytes, align_up_u64(total_bytes, 4096ull));
-    const bool do_verify_crc = verify_crc && !env_flag_enabled("BANZ_SKIP_CRC");
-    OptionalDirectFd direct_io(path_, env_flag_enabled("BANZ_LOAD_ODIRECT"));
-    const uint64_t alloc_sz = stage_sz + direct_io.extra_stage_bytes();
-
-    AlignedHostBuf stage[2];
-    if (!stage[0].alloc(alloc_sz, 4096ull) || !stage[1].alloc(alloc_sz, 4096ull)) {
-        set_err(err_msg, "bnzw_loader: failed to allocate double-buffered staging");
-        return false;
-    }
-
-    PreadPool pool(clamped_threads);
-    StreamingCrcVerifier crc_verifier;
-    if (do_verify_crc) {
-        crc_verifier.init(manifest_.tensors);
-    }
-
-    int buf = 0;
-    for (uint64_t off = 0; off < total_bytes; off += stage_sz) {
-        const uint64_t len = std::min(stage_sz, total_bytes - off);
-        uint64_t shift = 0ull;
-        if (!direct_io.read(pool, fd_, file_size_, stage[buf].ptr, stage[buf].bytes,
-                            len, header_.data_offset + off, shift)) {
-            set_err(err_msg, "bnzw_loader: parallel pread failed at payload offset " + std::to_string(off));
-            return false;
-        }
-        const uint8_t* chunk_ptr = stage[buf].ptr + shift;
-        if (!crc_verifier.consume(off, chunk_ptr, len, &pool, err_msg)) {
-            return false;
-        }
-        if (!sink(chunk_ptr, off, len, err_msg)) {
-            return false;
-        }
-        buf ^= 1;
-    }
-    if (!crc_verifier.finish(err_msg)) {
-        return false;
-    }
-
-    if (out_stats) {
-        const double elapsed = std::max(
-            1e-6, std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
-        out_stats->path           = path_;
-        out_stats->rank           = manifest_.rank;
-        out_stats->world_size     = manifest_.world_size;
-        out_stats->total_bytes    = total_bytes;
-        out_stats->total_gib      = static_cast<double>(total_bytes) / static_cast<double>(1ull << 30);
-        out_stats->elapsed_s      = elapsed;
-        out_stats->effective_gbps = (static_cast<double>(total_bytes) / 1e9) / elapsed;
-        out_stats->tensors_loaded = manifest_.tensors.size();
-        out_stats->stage_mib      = staging_chunk_mib;
-        out_stats->pread_threads  = clamped_threads;
-        out_stats->crc_verified   = crc_verifier.active;
-        out_stats->used_odirect   = direct_io.ever_used();
-    }
-    return true;
-}
-
 bool BnzwLoader::stream_runs_to_hbm(DirectScalCard& card,
                                     const std::vector<CopyRun>& runs,
                                     uint64_t total_bytes,
-                                    const std::unordered_map<std::string, uint64_t>* custom_rel_offs,
-                                    const std::vector<const BnzwTensorEntry*>* subset_tensors,
                                     size_t loaded_tensors,
                                     size_t staging_chunk_mib,
                                     size_t pread_threads,
@@ -1948,10 +1722,7 @@ bool BnzwLoader::stream_runs_to_hbm(DirectScalCard& card,
     PreadPool pread_pool(clamped_threads);
     StreamingCrcVerifier crc_verifier;
     if (do_verify_crc) {
-        if (subset_tensors) {
-            crc_verifier.init_subset(*subset_tensors);
-        } else if (!custom_rel_offs && runs.size() == 1u &&
-                   runs[0].src_off == 0ull && runs[0].len == header_.data_bytes) {
+        if (runs.size() == 1u && runs[0].src_off == 0ull && runs[0].len == header_.data_bytes) {
             crc_verifier.init(manifest_.tensors);
         }
     }
@@ -2046,16 +1817,7 @@ bool BnzwLoader::stream_runs_to_hbm(DirectScalCard& card,
 
     out_resident.card      = &card;
     out_resident.hbm_arena = arena;
-    if (!custom_rel_offs) {
-        out_resident.weights = build_weight_views(arena.dev_va);
-    } else {
-        std::unordered_map<std::string, uint64_t> addrs;
-        addrs.reserve(custom_rel_offs->size() * 2u + 1u);
-        for (const auto& [name, roff] : *custom_rel_offs) {
-            addrs.emplace(name, arena.dev_va + roff);
-        }
-        out_resident.weights = build_weight_views_from_map(addrs);
-    }
+    out_resident.weights = build_weight_views(arena.dev_va);
 
     const double elapsed = std::max(
         1e-6, std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
@@ -2100,79 +1862,7 @@ bool BnzwLoader::load_to_hbm(DirectScalCard& card,
     return stream_runs_to_hbm(card,
                               runs,
                               header_.data_bytes,
-                              nullptr,
-                              nullptr,
                               manifest_.tensors.size(),
-                              staging_chunk_mib,
-                              pread_threads,
-                              verbose,
-                              verify_crc,
-                              out_resident,
-                              err_msg);
-}
-
-bool BnzwLoader::load_subset_to_hbm(DirectScalCard& card,
-                                    const std::vector<std::string>& prefixes,
-                                    BnzwHbmResident& out_resident,
-                                    size_t staging_chunk_mib,
-                                    size_t pread_threads,
-                                    bool verbose,
-                                    std::string* err_msg,
-                                    bool verify_crc) const {
-    std::vector<const BnzwTensorEntry*> kept;
-    kept.reserve(manifest_.tensors.size());
-    for (const auto& e : manifest_.tensors) {
-        bool match = prefixes.empty();
-        for (const auto& pre : prefixes) {
-            if (e.name.rfind(pre, 0) == 0) {
-                match = true;
-                break;
-            }
-        }
-        if (match) kept.push_back(&e);
-    }
-    if (kept.empty()) {
-        set_err(err_msg, "bnzw_loader: load_subset_to_hbm matched 0 tensors");
-        return false;
-    }
-
-    std::sort(kept.begin(), kept.end(), [](const BnzwTensorEntry* a, const BnzwTensorEntry* b) {
-        return a->offset < b->offset;
-    });
-
-    std::vector<CopyRun> runs;
-    std::unordered_map<std::string, uint64_t> rel_offs;
-    rel_offs.reserve(kept.size() * 2u + 1u);
-    uint64_t dst_cursor = 0ull;
-
-    for (const BnzwTensorEntry* ep : kept) {
-        const uint64_t e_end = align_up_u64(ep->offset + ep->nbytes, kBnzwAlign);
-        if (!runs.empty()) {
-            auto& back = runs.back();
-            const uint64_t back_src_end = back.src_off + back.len;
-            if (ep->offset >= back.src_off && ep->offset <= back_src_end + kBnzwAlign) {
-                const uint64_t new_end = std::max(back_src_end, e_end);
-                const uint64_t added   = new_end - back_src_end;
-                back.len   += added;
-                dst_cursor += added;
-                rel_offs[ep->name] = back.dst_off + (ep->offset - back.src_off);
-                continue;
-            }
-        }
-        dst_cursor = align_up_u64(dst_cursor, kBnzwAlign);
-        const uint64_t run_len = e_end - ep->offset;
-        runs.push_back({ep->offset, dst_cursor, run_len});
-        rel_offs[ep->name] = dst_cursor;
-        dst_cursor += run_len;
-    }
-    const uint64_t total_bytes = align_up_u64(dst_cursor, kBnzwAlign);
-
-    return stream_runs_to_hbm(card,
-                              runs,
-                              total_bytes,
-                              &rel_offs,
-                              &kept,
-                              kept.size(),
                               staging_chunk_mib,
                               pread_threads,
                               verbose,

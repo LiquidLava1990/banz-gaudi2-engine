@@ -35,8 +35,8 @@ void test_copy_keys() {
     check(key_hex(a) != key_hex(b), "the two TP4 copies have their own cache keys");
     check(key_hex(a) == key_hex(a_shuffled), "card order does not change a copy's key");
     check(key_hex(a) != key_hex(a_rebinned), "a card with another binning signature invalidates the copy's cache");
-    check(cache_path("/mnt/fastmodels/banz-f1/autotune", b) ==
-              "/mnt/fastmodels/banz-f1/autotune/deepseek_v41_flash_1214/" + key_hex(b) + ".json",
+    check(cache_path("/opt/banz-f1/autotune", b) ==
+              "/opt/banz-f1/autotune/deepseek_v41_flash_1214/" + key_hex(b) + ".json",
           "cache file sits under the model id");
     auto bad = a;
     bad.model_id = "../etc";

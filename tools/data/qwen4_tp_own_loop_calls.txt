@@ -1,0 +1,217 @@
+# The launches of the TP runner's own loop (its callbacks at b4d66f1c01f1) for the lone chats of tools/test_qwen4_tp_fake_cluster.hpp.
+reset s0
+read s0 @0 +2048 taps
+ring +2048 @0
+read s0 @2048 +952 last taps
+ring +952 @2048
+save 3000 ring
+draft @3000
+check 1x8 @3000 taps reads
+keep 1/8 @3000
+draft @3001
+check 1x8 @3001 taps reads
+keep 2/8 @3001
+draft @3003
+check 1x8 @3003 taps reads
+keep 4/8 @3003
+draft @3007
+check 1x8 @3007 taps reads
+keep 8/8 @3007
+draft @3015
+check 1x8 @3015 taps reads
+keep 8/8 @3015
+draft @3023
+check 1x8 @3023 taps reads
+keep 8/8 @3023
+draft @3031
+check 1x8 @3031 taps reads
+keep 8/8 @3031
+draft @3039
+check 1x8 @3039 taps reads
+keep 8/8 @3039
+trim templates
+trim plan
+trim plan
+restore 3000 ring
+mtp off s0
+index off s0
+read s0 @3000 +44 last taps
+ring +44 @3000
+save 3044 ring
+draft @3044
+check 1x8 @3044 taps reads
+keep 5/8 @3044
+draft @3049
+check 1x8 @3049 taps reads
+keep 2/8 @3049
+draft @3051
+check 1x8 @3051 taps reads
+keep 4/8 @3051
+draft @3055
+check 1x8 @3055 taps reads
+keep 8/8 @3055
+draft @3063
+check 1x8 @3063 taps reads
+keep 8/8 @3063
+draft @3071
+check 1x8 @3071 taps reads
+keep 8/8 @3071
+draft @3079
+check 1x8 @3079 taps reads
+keep 8/8 @3079
+trim templates
+reset s0
+read s0 @0 +1024 taps
+ring +1024 @0
+read s0 @1024 +1024 taps
+ring +1024 @1024
+read s0 @2048 +1024 taps
+ring +1024 @2048
+read s0 @3072 +1024 taps
+ring +1024 @3072
+read s0 @4096 +1024 taps
+ring +1024 @4096
+read s0 @5120 +1024 taps
+ring +1024 @5120
+read s0 @6144 +1024 taps
+ring +1024 @6144
+read s0 @7168 +1024 taps
+ring +1024 @7168
+read s0 @8192 +808 last taps
+ring +808 @8192
+save 9000 ring
+draft @9000
+check 1x8 @9000 taps reads
+keep 1/8 @9000
+draft @9001
+check 1x8 @9001 taps reads
+keep 2/8 @9001
+draft @9003
+check 1x8 @9003 taps reads
+keep 4/8 @9003
+draft @9007
+check 1x8 @9007 taps reads
+keep 8/8 @9007
+draft @9015
+check 1x8 @9015 taps reads
+keep 8/8 @9015
+draft @9023
+check 1x8 @9023 taps reads
+keep 8/8 @9023
+draft @9031
+check 1x8 @9031 taps reads
+keep 8/8 @9031
+draft @9039
+check 1x8 @9039 taps reads
+keep 8/8 @9039
+draft @9047
+check 1x8 @9047 taps reads
+keep 8/8 @9047
+trim templates
+reset s0
+read s0 @0 +600 last row
+save 600
+write s0 @600 row
+write s0 @601 row
+write s0 @602 row
+write s0 @603 row
+write s0 @604 row
+write s0 @605 row
+write s0 @606 row
+write s0 @607 row
+write s0 @608 row
+write s0 @609 row
+write s0 @610 row
+write s0 @611 row
+write s0 @612 row
+write s0 @613 row
+write s0 @614 row
+write s0 @615 row
+write s0 @616 row
+write s0 @617 row
+write s0 @618 row
+write s0 @619 row
+write s0 @620 row
+write s0 @621 row
+write s0 @622 row
+write s0 @623 row
+write s0 @624 row
+write s0 @625 row
+write s0 @626 row
+write s0 @627 row
+write s0 @628 row
+write s0 @629 row
+write s0 @630 row
+write s0 @631 row
+write s0 @632 row
+write s0 @633 row
+write s0 @634 row
+write s0 @635 row
+write s0 @636 row
+write s0 @637 row
+write s0 @638 row
+write s0 @639 row
+write s0 @640 row
+write s0 @641 row
+write s0 @642 row
+write s0 @643 row
+write s0 @644 row
+write s0 @645 row
+write s0 @646 row
+write s0 @647 row
+write s0 @648 row
+write s0 @649 row
+write s0 @650 row
+write s0 @651 row
+write s0 @652 row
+write s0 @653 row
+write s0 @654 row
+write s0 @655 row
+write s0 @656 row
+write s0 @657 row
+write s0 @658 row
+write s0 @659 row
+write s0 @660 row
+trim templates
+reset s0
+read s0 @0 +100 last
+save 100
+trim templates
+reset s0
+read s0 @0 +1 last taps
+ring +1 @0
+save 1 ring
+draft @1
+check 1x8 @1 taps reads
+keep 2/8 @1
+draft @3
+check 1x8 @3 taps reads
+keep 4/8 @3
+draft @7
+check 1x8 @7 taps reads
+keep 8/8 @7
+draft @15
+check 1x8 @15 taps reads
+keep 8/8 @15
+draft @23
+check 1x8 @23 taps reads
+keep 8/8 @23
+draft @31
+check 1x8 @31 taps reads
+keep 8/8 @31
+draft @39
+check 1x8 @39 taps reads
+keep 8/8 @39
+draft @47
+check 1x8 @47 taps reads
+keep 8/8 @47
+draft @55
+check 1x8 @55 taps reads
+keep 8/8 @55
+draft @63
+check 1x8 @63 taps reads
+keep 8/8 @63
+draft @71
+check 1x8 @71 taps reads
+keep 8/8 @71
+trim templates

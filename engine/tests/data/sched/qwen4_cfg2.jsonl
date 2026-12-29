@@ -1,0 +1,29 @@
+{"ev":"config","max_slots":8,"max_positions":262144,"max_launch_rows":0,"solo":4096,"conc":4096,"low_writer_max":4,"low_writer_slice":1024,"min_piece":64,"cap_by_solo":1,"shortest_first":0,"solo_in_one_launch":1,"rows_solo":8,"rows_batched":4,"batched_max":8,"long_from":4092,"long_max":8,"beside":1,"full_piece_every":0}
+{"ev":"read","prompt":1,"pieces":1,"writers":0,"stop":0,"src":"speed4-q4long/any_slot_20261222_193208/logs/qwen4_m6_runner_any.log:59"}
+{"ev":"read","prompt":1,"pieces":1,"writers":1,"stop":0,"src":"speed4-q4long/any_slot_20261222_193208/logs/qwen4_m6_runner_any.log:59"}
+{"ev":"read","prompt":36,"pieces":1,"writers":0,"stop":0,"src":"speed4-q4long/any_slot_20261222_193208/logs/qwen4_m6_runner_any.log:278"}
+{"ev":"read","prompt":36,"pieces":1,"writers":1,"stop":0,"src":"speed4-q4long/any_slot_20261222_193208/logs/qwen4_m6_runner_any.log:278"}
+{"ev":"read","prompt":26470,"pieces":7,"writers":0,"stop":0,"src":"speed4-q4long/any_slot_20261222_193208/logs/qwen4_m6_runner_any.log:4265"}
+{"ev":"read","prompt":26470,"pieces":7,"writers":1,"stop":0,"src":"speed4-q4long/any_slot_20261222_193208/logs/qwen4_m6_runner_any.log:4265"}
+{"ev":"read","prompt":40615,"pieces":10,"writers":0,"stop":0,"src":"speed4-q4long/any_slot_20261222_193208/logs/qwen4_m6_runner_any.log:156"}
+{"ev":"read","prompt":40615,"pieces":10,"writers":1,"stop":0,"src":"speed4-q4long/any_slot_20261222_193208/logs/qwen4_m6_runner_any.log:156"}
+{"ev":"read","prompt":40616,"pieces":10,"writers":0,"stop":0,"src":"speed4-q4long/any_slot_20261222_193208/logs/qwen4_m6_runner_any.log:200"}
+{"ev":"read","prompt":40616,"pieces":10,"writers":1,"stop":0,"src":"speed4-q4long/any_slot_20261222_193208/logs/qwen4_m6_runner_any.log:200"}
+{"ev":"read","prompt":40617,"pieces":10,"writers":0,"stop":0,"src":"speed4-q4long/any_slot_20261222_193208/logs/qwen4_m6_runner_any.log:1346"}
+{"ev":"read","prompt":40617,"pieces":10,"writers":1,"stop":0,"src":"speed4-q4long/any_slot_20261222_193208/logs/qwen4_m6_runner_any.log:1346"}
+{"ev":"read","prompt":41070,"pieces":11,"writers":0,"stop":0,"src":"speed4-q4long/any_slot_20261222_193208/logs/qwen4_m6_runner_any.log:230"}
+{"ev":"read","prompt":41070,"pieces":11,"writers":1,"stop":0,"src":"speed4-q4long/any_slot_20261222_193208/logs/qwen4_m6_runner_any.log:230"}
+{"ev":"read","prompt":41071,"pieces":11,"writers":0,"stop":0,"src":"speed4-q4long/any_slot_20261222_193208/logs/qwen4_m6_runner_any.log:1854"}
+{"ev":"read","prompt":41071,"pieces":11,"writers":1,"stop":0,"src":"speed4-q4long/any_slot_20261222_193208/logs/qwen4_m6_runner_any.log:1854"}
+{"ev":"read","prompt":41072,"pieces":11,"writers":0,"stop":0,"src":"speed4-q4long/any_slot_20261222_193208/logs/qwen4_m6_runner_any.log:3484"}
+{"ev":"read","prompt":41072,"pieces":11,"writers":1,"stop":0,"src":"speed4-q4long/any_slot_20261222_193208/logs/qwen4_m6_runner_any.log:3484"}
+{"ev":"draft","chats":1,"long":0,"rows_per_chat":8,"count":11,"src":"speed4-q4long/any_slot_20261222_193208/logs/qwen4_m6_runner_any.log:159"}
+{"ev":"draft","chats":2,"long":0,"rows_per_chat":4,"count":2115,"src":"speed4-q4long/any_slot_20261222_193208/logs/qwen4_m6_runner_any.log:284"}
+{"ev":"draft","chats":3,"long":0,"rows_per_chat":4,"count":154,"src":"speed4-q4long/any_slot_20261222_193208/logs/qwen4_m6_runner_any.log:384"}
+{"ev":"draft","chats":4,"long":0,"rows_per_chat":4,"count":401,"src":"speed4-q4long/any_slot_20261222_193208/logs/qwen4_m6_runner_any.log:1350"}
+{"ev":"draft","chats":5,"long":0,"rows_per_chat":4,"count":44,"src":"speed4-q4long/any_slot_20261222_193208/logs/qwen4_m6_runner_any.log:2572"}
+{"ev":"draft","chats":6,"long":0,"rows_per_chat":4,"count":40,"src":"speed4-q4long/any_slot_20261222_193208/logs/qwen4_m6_runner_any.log:2679"}
+{"ev":"draft","chats":7,"long":0,"rows_per_chat":4,"count":45,"src":"speed4-q4long/any_slot_20261222_193208/logs/qwen4_m6_runner_any.log:2786"}
+{"ev":"draft","chats":8,"long":0,"rows_per_chat":4,"count":96,"src":"speed4-q4long/any_slot_20261222_193208/logs/qwen4_m6_runner_any.log:2887"}
+{"ev":"draft","chats":8,"long":1,"rows_per_chat":4,"src":"engine/include/banz/qwen4_long_batch.hpp:47 Gate::may_join"}
+{"ev":"note","why":"seen, not compared: causes not printed","lone_chat_4_rows":0,"prefix_hit_reads":0}

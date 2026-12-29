@@ -1,0 +1,12 @@
+{
+  "name": "collective_overlap",
+  "kind": "exchange",
+  "says": "Multi-card collective hop strategy, in-chain doorbell, compute overlap, and expert-parallel dispatch across 2, 4, and 8 cards.",
+  "choices": {
+    "tp_ways": [2, 4, 8],
+    "wire_bytes": [122880, 262144, 491520, 983040],
+    "inchain_doorbell": [false, true],
+    "overlap_pct": [0, 25, 50, 75],
+    "ep_dispatch": [false, true]
+  }
+}

@@ -331,6 +331,9 @@ typedef struct {
 #ifdef MLA_ATTN_SINK
   tensor attn_sink, win_cache, row_slots;
 #endif
+#ifdef MLA_OUT_GATE
+  tensor gate;  // the output gate's raw values, BF16 [d_v, H_q, rows]
+#endif
 } MlaTensors;
 
 // Launch constants: shapes, the member's index box, chunk counts, the SRF modes and the logit softcap.
@@ -367,7 +370,13 @@ MLA_INL void mla_read_launch(__local__ MlaCfg *cfg, const __local__ MlaTensors *
   (void)flags;
   (void)softcap;
 #else
+#ifdef MLA_OUT_GATE  // no scores cap in the gated build (main refuses the flag): its text must fit the code cache
+  const float raw_cap = 0.0f;
+  (void)flags;
+  (void)softcap;
+#else
   const float raw_cap = (flags & MLA_FLAG_SOFTCAP) ? softcap : 0.0f;
+#endif
   union { float f; unsigned int u; } cap_u;
   cap_u.f = raw_cap;
   const int use_softcap =
@@ -400,7 +409,12 @@ MLA_INL void mla_read_launch(__local__ MlaCfg *cfg, const __local__ MlaTensors *
   cfg->mask_mode = mask_mode;
   cfg->sliding_window = sliding_window;
   cfg->diff_block_size = diff_block_size;
+#ifdef MLA_OUT_GATE
+  cfg->emit_unnormalized = 0;
+  (void)emit_unnormalized;
+#else
   cfg->emit_unnormalized = emit_unnormalized;
+#endif
 }
 
 
@@ -1266,6 +1280,55 @@ MLA_INL int mla_dsv4_gather_block(const __local__ MlaCfg *cfg, const __local__ M
   return n;
 }
 
+#ifdef MLA_DSV4_LEAN
+// Lean list walk (mode 3, power-of-two page blocks, a ring of W rows, so a window entry e sits in ring row e): one
+// index read an entry, one unsigned compare for each keep test, a page-table read only on a page change (predicated,
+// no branch), and slot stores that always write slot n while n advances on a kept entry only. It builds the same pb/sl
+// lists as mla_dsv4_gather_block, which still takes a row with a tree mask:
+//   window entry kept for 0 <= e < min(W, kv_len, q_pos + 1) with a ring slot;
+//   page entry kept for 0 <= e - W < min(kv_len - W, max_blk << shift) while its page id is in the pool.
+MLA_INL int mla_dsv4_walk_lean(const __local__ MlaCfg *cfg, const __local__ MlaTensors *ten,
+                               const __local__ MlaRow *rw, __local__ MlaCursor *cur,
+                               __local__ int *pb_blk, __local__ int *sl_blk) {
+  if (rw->tree_mask != 0) return mla_dsv4_gather_block(cfg, ten, rw, cur, pb_blk, sl_blk);
+  const int w = cfg->win_size, q_row = rw->q_row, blk_shift = cfg->blk_shift, blk_mask = cfg->blk_mask;
+  const int kv_len = rw->kv_len, neg_slot = ~rw->ring_slot;
+  const unsigned int ring_lim = (unsigned int)((rw->ring_slot >= 0)
+      ? s_i32_max(s_i32_min(s_i32_min(w, kv_len), rw->q_pos + 1), 0) : 0);
+  const unsigned int page_lim =
+      (unsigned int)s_i32_max(s_i32_min(kv_len - w, cfg->max_blocks_per_seq << blk_shift), 0);
+  const unsigned int num_cb = (unsigned int)cfg->num_cache_blocks;
+  int pos = cur->cur_pos, cached_lb = cur->cached_lb, cached_pb = cur->cached_pb, n = 0;
+  const int lim = s_i32_min(rw->sparse_count, (pos | (MLA_DSV4_BLOCK - 1)) + 1);
+  if (pos < lim) prefetch(gen_addr((int5){pos, q_row, 0, 0, 0}, ten->mask_or_indices), 0);
+  #pragma clang loop unroll_count(2)
+  for (; pos < lim; ++pos) {
+    const int e = s_i32_ld_g(gen_addr((int5){pos, q_row, 0, 0, 0}, ten->mask_or_indices));
+    const int ci = e - w, lb = ci >> blk_shift;
+    const bool ring = e < w;
+    const bool page_ok = (unsigned int)ci < page_lim;
+    const bool fresh = page_ok && lb != cached_lb;
+    cached_pb = s_i32_ld_g(gen_addr((int5){lb, q_row, 0, 0, 0}, ten->block_tables), 0, cached_pb, fresh, 0);
+    cached_lb = fresh ? lb : cached_lb;
+    const bool keep = ring ? ((unsigned int)e < ring_lim) : (page_ok && (unsigned int)cached_pb < num_cb);
+    pb_blk[n] = ring ? neg_slot : cached_pb;
+    sl_blk[n] = ring ? e : (ci & blk_mask);
+    n += keep ? 1 : 0;
+  }
+  cur->cur_pos = pos;
+  cur->cached_lb = cached_lb;
+  cur->cached_pb = cached_pb;
+  if ((n & 1) != 0 && n < MLA_DSV4_BLOCK) {
+    pb_blk[n] = pb_blk[n - 1];
+    sl_blk[n] = sl_blk[n - 1];
+  }
+  return n;
+}
+#define MLA_DSV4_GATHER mla_dsv4_walk_lean
+#else
+#define MLA_DSV4_GATHER mla_dsv4_gather_block
+#endif
+
 // General bit-exact QK dot for one key (cold non-512 / non-shared-KV dims, n_grp == 1, d_qk <= 640).
 MLA_INL float64 mla_dsv4_qk_direct(const __local__ MlaCfg *cfg, const __local__ MlaLanes *ln, tensor kt,
                                    int kv_h0, int pbi, int sl, __local__ float64 *q4) {
@@ -1617,7 +1680,7 @@ MLA_INL void mla_dsv4_run_block(const __local__ MlaCfg *cfg, const __local__ Mla
   const tensor k_win = ten->win_cache, k_main = ten->k_cache, v_main = ten->v_cache;
   const uint64 sh_base = ln->sh_base;
   const uchar256 gm4 = ln->m4, gm2 = ln->m2, gm1 = ln->m1;
-#ifdef MLA_KV_FP4
+#if defined(MLA_KV_FP4) || defined(MLA_DSV4_LEAN)
   const int is_512_sh = 1;  // mla_dsv4_setup refuses any other shape, so the general paths compile out
 #else
   const int is_512_sh = (cfg->dq_full128 == 4 && cfg->dq_tail == 0 && cfg->dv_full128 == 4 &&
@@ -1706,7 +1769,11 @@ MLA_INL void mla_dsv4_attend_multi(const __local__ MlaCfg *cfg, const __local__ 
   int lim[2];
   #pragma clang loop unroll(disable)
   for (int ti = 0; ti < n_toks; ++ti) {
+#ifdef MLA_DSV4_LEAN
+    lim[ti] = rw[ti].sparse_count;
+#else
     lim[ti] = (cfg->mask_mode == 3) ? rw[ti].sparse_count : rw[ti].dense_end;
+#endif
     mla_cursor_start(cfg, rw + ti, MLA_REF(cur[ti]));
   }
   int pb_blk[2 * MLA_DSV4_BLOCK], sl_blk[2 * MLA_DSV4_BLOCK];
@@ -1719,8 +1786,8 @@ MLA_INL void mla_dsv4_attend_multi(const __local__ MlaCfg *cfg, const __local__ 
     for (int ti = 0; ti < n_toks; ++ti) {
       if (cur[ti].cur_pos < lim[ti]) {
         const int off = (ti == 0) ? 0 : MLA_DSV4_BLOCK;
-        n_tok[ti] = mla_dsv4_gather_block(cfg, ten, rw + ti, MLA_REF(cur[ti]),
-                                          MLA_REF(pb_blk[0]) + off, MLA_REF(sl_blk[0]) + off);
+        n_tok[ti] = MLA_DSV4_GATHER(cfg, ten, rw + ti, MLA_REF(cur[ti]),
+                                    MLA_REF(pb_blk[0]) + off, MLA_REF(sl_blk[0]) + off);
       }
     }
     const int n0 = n_tok[0], n1 = n_tok[1];
@@ -1811,6 +1878,15 @@ MLA_INL int mla_dsv4_setup(__local__ MlaCfg *cfg, const __local__ MlaTensors *te
   if (kvq_latent_rows(ten->k_cache) == 0) cfg->num_cache_blocks = 0;  // no FP4 page: every stored entry is skipped
   if (cfg->d_qk != 512 || cfg->shared_kv == 0) return 0;
 #endif
+#ifdef MLA_DSV4_LEAN
+  // The lean build runs the live step's launch only: list mode 3 with a window ring of W rows, D 512 shared KV, the
+  // normalized output and power-of-two page blocks. Anything else must take the full ELF.
+  const int bt = cfg->block_tokens;
+  if (cfg->mask_mode != 3 || w == 0 || cfg->d_qk != 512 || cfg->d_v != 512 || cfg->shared_kv == 0 ||
+      cfg->emit_unnormalized != 0 || (bt & (bt - 1)) != 0 || cfg->ring_rows != w) {
+    return 0;
+  }
+#endif
   if (w == 0) return 1;
   return (cfg->ring_rows >= w && (int)get_dim_size(ten->win_cache, 0) >= width &&
           (int)get_dim_size(ten->win_cache, 2) >= cfg->h_kv && cfg->ring_slots > 0 &&
@@ -1886,6 +1962,20 @@ MLA_INL void mla_store_norm_pre(const __local__ MlaCfg *cfg, const __local__ Mla
   }
 }
 #else
+#ifdef MLA_OUT_GATE
+#define MLA_GATED(at, out, tail) mla_gate_tile(ten->gate, at, out, tail)
+// The output gate on one tile of the rounded output: out * sigmoid(gate), as sigmoid_mul_bf16 makes it from the stored
+// output. tail: the values of a part tile, 0 for a whole one.
+MLA_INL bfloat128 mla_gate_tile(tensor gate, int5 at, bfloat128 out, int tail) {
+  const bfloat128 raw = (tail == 0) ? v_bf16_ld_tnsr_b(at, gate) : v_bf16_ld_tnsr_partial_b(at, gate, (char)(tail - 1), 0);
+  const float128 g = v_convert_bf16_to_f32_all_b(raw);
+  const float128 o = v_convert_bf16_to_f32_all_b(out);
+  const float128 y = {o.v1 * tpc_sigmoid_f32_safe(g.v1), o.v2 * tpc_sigmoid_f32_safe(g.v2)};
+  return convert_float128_to_bfloat128(y, SW_RHNE);
+}
+#else
+#define MLA_GATED(at, out, tail) out
+#endif
 MLA_INL void mla_store_norm(const __local__ MlaCfg *cfg, const __local__ MlaTensors *ten,
                             const __local__ MlaRow *rw, int hi, int hh, float64 mv, float64 lv,
                             __local__ float64 *o4) {
@@ -1895,13 +1985,16 @@ MLA_INL void mla_store_norm(const __local__ MlaCfg *cfg, const __local__ MlaTens
   for (int c = 0; c < dv_full128; ++c) {
     const float128 pair = {MLA_NORMALIZE(O4(hh, (c << 1) + 0), inv_l, neg_l),
                            MLA_NORMALIZE(O4(hh, (c << 1) + 1), inv_l, neg_l)};
-    v_bf16_st_tnsr((int5){c << 7, hi, q_row, 0, 0}, ten->out, convert_float128_to_bfloat128(pair, SW_RHNE));
+    v_bf16_st_tnsr((int5){c << 7, hi, q_row, 0, 0}, ten->out,
+                   MLA_GATED(((int5){c << 7, hi, q_row, 0, 0}), convert_float128_to_bfloat128(pair, SW_RHNE), 0));
   }
   if (dv_tail > 0) {
     const float64 sec = (dv_tail > 64) ? (MLA_NORMALIZE(O4(hh, (dv_full128 << 1) + 1), inv_l, neg_l)) : (float64)0.0f;
     const float128 pair = {MLA_NORMALIZE(O4(hh, (dv_full128 << 1) + 0), inv_l, neg_l), sec};
     v_bf16_st_tnsr_partial((int5){dv_full128 << 7, hi, q_row, 0, 0}, ten->out,
-                           convert_float128_to_bfloat128(pair, SW_LINEAR | SW_RHNE), (char)(dv_tail - 1), 0);
+                           MLA_GATED(((int5){dv_full128 << 7, hi, q_row, 0, 0}),
+                                     convert_float128_to_bfloat128(pair, SW_LINEAR | SW_RHNE), dv_tail),
+                           (char)(dv_tail - 1), 0);
   }
   const float64 lse = v_f32_sel_grt_f32_b(lv, 0.0f, mv + tpc_log_pos_f32_safe(lv), mv);
   v_f32_st_tnsr_partial((int5){hi, q_row, 0, 0, 0}, ten->out_lse, lse, 0, 0);
@@ -1914,7 +2007,11 @@ MLA_INL void mla_dsv4_epilogue(const __local__ MlaCfg *cfg, const __local__ MlaL
                                const __local__ MlaTensors *ten, int q_row0,
                                int n_toks, int head, int n_h, const __local__ MlaSoft *sm,
                                __local__ float64 *o4) {
+#ifdef MLA_DSV4_LEAN
+  const int emit_unnormalized = 0;
+#else
   const int emit_unnormalized = cfg->emit_unnormalized;
+#endif
   const float64 m_st = sm->m, l_st = sm->l;
   const float64 inv_all = (emit_unnormalized == 0) ? mla_rcp_nonneg_f32_compact(l_st) : (float64)0.0f;
   const float64 neg_all = (emit_unnormalized == 0)
@@ -1976,6 +2073,7 @@ MLA_INL void mla_dsv4_rows(const __local__ MlaCfg *cfg, const __local__ MlaLanes
     rw[ti].sparse_count = s_i32_min(s_i32_max(raw_sp, 0), cfg->mask_dim0);
     rw[ti].vis_start = (cfg->sliding_window > 0) ? s_i32_max(0, q_pos - cfg->sliding_window + 1) : 0;
     int vis_end = kv_len;
+#ifndef MLA_DSV4_LEAN
     if (cfg->mask_mode == 0) {
       vis_end = s_i32_min(kv_len, s_i32_max(q_pos + 1, 0));
     } else if (cfg->mask_mode == 1) {
@@ -1983,12 +2081,17 @@ MLA_INL void mla_dsv4_rows(const __local__ MlaCfg *cfg, const __local__ MlaLanes
       const int blk_end_pos = (q_pos >= 0) ? (((q_pos / bs) + 1) * bs) : 0;
       vis_end = s_i32_min(kv_len, s_i32_max(blk_end_pos, 0));
     }
+#endif
     rw[ti].dense_end = vis_end;
     mla_dsv4_row_ring(cfg, ten, MLA_REF(rw[ti]));
   }
   const int h_kv = cfg->h_kv, gqa_group = cfg->gqa_group, h_end = cfg->h_end;
+#ifdef MLA_DSV4_LEAN
+  const int is_512_sh = 1;
+#else
   const int is_512_sh = (cfg->dq_full128 == 4 && cfg->dq_tail == 0 && cfg->dv_full128 == 4 &&
                          cfg->dv_tail == 0 && cfg->shared_kv != 0);
+#endif
   int head = cfg->begin[0];
   #pragma clang loop unroll(disable)
   while (head < h_end) {
@@ -2013,7 +2116,11 @@ MLA_INL void mla_dsv4_rows(const __local__ MlaCfg *cfg, const __local__ MlaLanes
 MLA_INL void mla_epilogue(const __local__ MlaCfg *cfg, const __local__ MlaLanes *ln, const __local__ MlaTensors *ten,
                           const __local__ MlaRow *rw, const __local__ MlaGroup *gr, const __local__ MlaSoft *sm,
                           __local__ float64 *o4) {
+#ifdef MLA_OUT_GATE
+  const int head = gr->head, n_grp = gr->n_grp, emit_unnormalized = 0;
+#else
   const int head = gr->head, n_grp = gr->n_grp, emit_unnormalized = cfg->emit_unnormalized;
+#endif
   const float64 m_st = sm->m, l_st = sm->l;
   float64 mr = m_st, lr = l_st;
   #pragma clang loop unroll(disable)
@@ -2073,13 +2180,20 @@ void main(tensor q, tensor k_cache, tensor v_cache, tensor block_tables, tensor 
 #ifdef MLA_ATTN_SINK
           tensor attn_sink, tensor win_cache, tensor row_slots,
 #endif
+#ifdef MLA_OUT_GATE
+          tensor gate,
+#endif
           float scale, int mask_mode, int sliding_window, int diff_block_size, int num_kv_heads,
           int emit_unnormalized, int flags, float softcap) {
 #ifdef MLA_ATTN_SINK
   const MlaTensors ten = {q,   k_cache, v_cache, block_tables, seq_meta, mask_or_indices,
                           out, out_lse, attn_sink, win_cache, row_slots};
 #else
-  const MlaTensors ten = {q, k_cache, v_cache, block_tables, seq_meta, mask_or_indices, out, out_lse};
+  const MlaTensors ten = {q, k_cache, v_cache, block_tables, seq_meta, mask_or_indices, out, out_lse
+#ifdef MLA_OUT_GATE
+                          , gate
+#endif
+  };
 #endif
   MlaCfg cfg;
   mla_read_launch(MLA_REF(cfg), MLA_REF(ten), scale, mask_mode, sliding_window, diff_block_size, num_kv_heads,
@@ -2093,6 +2207,9 @@ void main(tensor q, tensor k_cache, tensor v_cache, tensor block_tables, tensor 
   if (!launch_bad && !mla_dsv4_setup(MLA_REF(cfg), MLA_REF(ten), flags)) {
     launch_bad = 1;
   }
+#endif
+#ifdef MLA_OUT_GATE
+  launch_bad |= (emit_unnormalized != 0) || (flags & MLA_FLAG_SOFTCAP) != 0;
 #endif
   if (launch_bad) {
     mla_fail_loudly(MLA_REF(cfg), MLA_REF(ten));
@@ -2129,7 +2246,12 @@ void main(tensor q, tensor k_cache, tensor v_cache, tensor block_tables, tensor 
                          cfg.dv_tail == 0 && cfg.shared_kv != 0) ? 1 : 0;
   #pragma clang loop unroll(disable)
   for (int qr = cfg.begin[1]; qr < q_end; ) {
+#ifdef MLA_DSV4_LEAN
+    const int n_toks = 1;
+    (void)is_512_sh;
+#else
     const int n_toks = (is_512_sh && (qr + 1 < q_end)) ? 2 : 1;
+#endif
     mla_dsv4_rows(MLA_REF(cfg), MLA_REF(ln), MLA_REF(ten), qr, n_toks, MLA_REF(vm));
     qr += n_toks;
   }

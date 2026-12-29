@@ -83,8 +83,8 @@ class FamilyPreset:
 
 def _default_r47_root() -> Path:
     if os.name == "nt":
-        return Path("C:/AI Test/Gemini Test/Temporary/w11_synth_lab")
-    return Path("/mnt/data2/Deletable Test/gemini/w11_synth_lab")
+        return Path("C:/AI Test/Engine Test/Temporary/w11_synth_lab")
+    return Path("/mnt/data2/Deletable Test/work/w11_synth_lab")
 
 
 def assert_r47_root(root: Path, *, posix_override: Optional[bool] = None) -> Path:
@@ -100,6 +100,13 @@ def assert_r47_root(root: Path, *, posix_override: Optional[bool] = None) -> Pat
         if not raw.startswith("/"):
             raise ValueError(f"Refusing relative POSIX --root: {root}")
         resolved = Path(raw).resolve(strict=False) if os.name != "nt" else None
+        if resolved is not None and ((resolved / ".git").exists() or (resolved / "CMakeLists.txt").exists() or (resolved / "engine").is_dir()):
+            raise ValueError(f"Refusing repository root as scratch --root: {root}")
+        if posix_override is None and resolved is not None and os.environ.get("BANZ_SYNTH_ALLOW_TMP") == "1":
+            import tempfile as _tf
+            tmp_base = Path(_tf.gettempdir()).resolve(strict=False)
+            if resolved != tmp_base and tmp_base in resolved.parents:
+                return resolved
         parts = resolved.parts if resolved is not None else ("/", *raw_parts)
         ok = (
             len(parts) >= 5
@@ -141,7 +148,7 @@ def _parse_preset_dict(doc: Dict[str, Any], parent_quant: str = "bf16") -> Famil
         preset_id=str(doc["preset_id"]),
         display_name=str(doc["display_name"]),
         description=str(doc.get("description", "")),
-        weight_total_size_bytes=int(doc["weight_total_size_bytes"]),
+        weight_total_size_bytes=int(doc.get("weight_total_size_bytes", 0)),
         quant_mode=str(doc.get("quant_mode", parent_quant)),
         config=dict(doc["config"]),
         expected=dict(doc.get("expected", {})),
@@ -428,10 +435,13 @@ def run_forge(hf_dir: Path, work_dir: Path, *, kernels_dir: Path = DEFAULT_KERNE
         "--kernels-dir", str(kernels_dir),
         "inspect", str(hf_dir), "--out", str(spec_path), "--json",
     ])
-    if rc_ins != 0:
+    ins_doc = json.loads(out_ins) if out_ins.strip().startswith('{') else {}
+    if rc_ins != 0 and not (ins_doc.get('schema_errors') == [] and ins_doc.get('open')):
         raise RuntimeError(f"banz_forge inspect failed (rc={rc_ins}): {err_ins or out_ins}")
-    ins_doc = json.loads(out_ins)
     spec = ins_doc["spec"]
+    if rc_ins != 0:
+        spec_path = work_dir / 'spec.json'
+        spec_path.write_text(json.dumps(spec, indent=2) + '\n', encoding='utf-8')
     plans: Dict[int, Dict[str, Any]] = {}
     for tp in (1, 4, 8):
         wrap_path = work_dir / f"wrap_tp{tp}.sh"
@@ -1028,6 +1038,8 @@ def render_summary(rep: Dict[str, Any]) -> str:
 def clean_lab_root(root: Path) -> bool:
     """Remove an R47-validated synthetic model lab scratch directory."""
     safe_root = assert_r47_root(root)
+    if (safe_root / ".git").exists() or (safe_root / "CMakeLists.txt").exists() or (safe_root / "engine").is_dir():
+        raise ValueError(f"Refusing to clean repository root: {safe_root}")
     if safe_root.exists():
         shutil.rmtree(safe_root)
         return True

@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Semantic CPU-Only Verification Suite for fw_v1.6 (v5-only slim, F1 prologue, F4 mid-wave sync).
-STRICTLY CPU-ONLY: ZERO /dev/accel/* opens! NEVER modifies /mnt/fastmodels/banz-f1/build!
+STRICTLY CPU-ONLY: ZERO /dev/accel/* opens! NEVER modifies /opt/banz-f1/build!
 """
 import argparse
 import hashlib
@@ -10,10 +10,10 @@ import struct
 import subprocess
 import sys
 
-DEFAULT_BUILD = pathlib.Path("/mnt/data2/Deletable Test/gemini/fw_v16_build")
-DEFAULT_STAGE = pathlib.Path("/mnt/data2/Deletable Test/gemini/fw_v16_stage")
-DEFAULT_TC    = pathlib.Path("/mnt/data2/Deletable Test/gemini/w23_r2/fw_v12b/toolchain/arc-multilib-elf32/bin")
-V12A_PATH     = pathlib.Path("/mnt/fastmodels/banz-f1/build/arc_fw/fw_v12a/eng_mme_cmpt.bin")
+DEFAULT_BUILD = pathlib.Path("/opt/banz-work")
+DEFAULT_STAGE = pathlib.Path("/opt/banz-work")
+DEFAULT_TC    = pathlib.Path("/opt/banz-work")
+V12A_PATH     = pathlib.Path("/opt/banz-f1/build/arc_fw/fw_v12a/eng_mme_cmpt.bin")
 
 EXPECTED_SIZE      = 294956
 EXPECTED_DCCM_OFF  = 0x2c
@@ -89,7 +89,7 @@ def disasm_raw(objdump: str, build: pathlib.Path, raw: bytes, vma: int) -> str:
     try:
         return subprocess.check_output(
             [objdump, "-D", "-b", "binary", "-m", "arc:ARCv2", "-EL", f"--adjust-vma=0x{vma:x}", str(tmp)],
-            text=True,
+            stdin=subprocess.DEVNULL, text=True, timeout=60,
         )
     finally:
         tmp.unlink(missing_ok=True)
@@ -230,7 +230,7 @@ def section_disasm(objdump: str, nm: str, build: pathlib.Path, v16: bytes, moe_b
           f"Variant 1.6: 100% valid decoded ARC instructions ({len(insns)} insns)")
     forb = mnems & FORBIDDEN_MNEMS
     check(not forb, f"Variant 1.6: ZERO forbidden/DSP/enter_s instructions (found={sorted(forb)})")
-    nm_u = subprocess.check_output([nm, "-u", str(build / "banz_moe.elf")], text=True).strip()
+    nm_u = subprocess.check_output([nm, "-u", str(build / "banz_moe.elf")], stdin=subprocess.DEVNULL, text=True, timeout=60).strip()
     check(nm_u == "", f"Variant 1.6: ZERO undefined ELF symbols (got {nm_u!r})")
     j_targets = {ops for _, m, ops in insns if m == "j"}
     for tgt in ["0x40005892", "0x400058f0", "0x400059f4", "0x400058e4"]:
@@ -308,7 +308,7 @@ def section_sim(build: pathlib.Path) -> None:
     check(sim_bin.exists(), f"Behavioral simulator binary exists ({sim_bin.name})")
     if not sim_bin.exists():
         return
-    r_sim = subprocess.run([str(sim_bin)], capture_output=True, text=True, timeout=120)
+    r_sim = subprocess.run([str(sim_bin)], stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=120)
     check(r_sim.returncode == 0, f"test_fw_v16_sim exited 0 (got {r_sim.returncode})")
     for line in r_sim.stdout.splitlines():
         if "[PASS]" in line:

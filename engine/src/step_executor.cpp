@@ -2,6 +2,10 @@
 // Banz F1 Engine: Live StepExecutor & Zero-Bubble ARC Chain Planner.
 
 #include "banz/step_executor.hpp"
+#include "banz/core/chain_segment_key.hpp"
+#include "banz/core/step_head_clock.hpp"
+#include "banz/core/last_words.hpp"
+#include "banz/core/step_parts.hpp"
 #include "banz/speed_levers.hpp"
 
 #include <algorithm>
@@ -13,6 +17,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <exception>
+#include <functional>
 #include <limits>
 #include <memory>
 #include <mutex>
@@ -25,6 +30,16 @@
 namespace banz {
 
 namespace {
+
+// The run proof book of an executor at `rank`: the table's rows on rank 0, none on other ranks or for a refused
+// table (core/variant_runs.hpp).
+core::variant_runs::Book variant_book(const ::ge::TpcVariantTable& table, uint32_t rank) {
+    std::vector<std::pair<std::string, std::string>> rows;
+    if (rank == 0u && table.error.empty()) {
+        for (const ::ge::TpcVariant& r : table.rows) rows.emplace_back(r.kernel, r.variant);
+    }
+    return core::variant_runs::Book(rows);
+}
 
 inline uint32_t div_ceil_u32(uint32_t a, uint32_t b) noexcept {
     return (b == 0u) ? 0u : ((a + b - 1u) / b);
@@ -84,6 +99,7 @@ double expert_dtype_bpp(const std::string& dt) noexcept {
 }
 
 double kv_dtype_bpp(const std::string& kv_dtype) noexcept {
+    if (kv_dtype == ::ge::kPagedKvDtype) return 0.53125;  // 4 bit codes and a scale byte a 32 values
     if (starts_with(kv_dtype, "int4_symmetric_group32")) {
         return 0.625;
     }
@@ -379,7 +395,11 @@ struct PreparedChainCacheEntry {
     ::ge::PreparedChain chain{};
     uint64_t            signature = 0ull;
     uint32_t            seg_len   = 0u;
-    LaunchPort*         owner = nullptr;
+    LaunchPort*         owner = nullptr;  // the port it was prepared through: chain_fits compares it, nothing calls it
+    // Where it goes back (LaunchPort::chain_home, the card it was prepared on for a card port): the chain is freed
+    // there and never through its port, which the 1214 session detaches between its steps (core13, 12-23: the chain
+    // pool budget freed a detached driver's chain through a card port with no card, SIGSEGV) or which may be gone.
+    std::shared_ptr<::ge::ChainHome> home;
     // What the last full check of the segment saw (LiveDispatch::chain_fits): a later step under the same nonzero
     // bind key, plan, record pass, registry reload and icache mode launches the chain without building it again.
     uint64_t            bind_key       = 0ull;
@@ -392,10 +412,13 @@ struct PreparedChainCacheEntry {
     // card it was prepared on (the port's own address for a port without one), shared by every executor of that card.
     std::atomic<uint64_t> last_use{0ull};
     const void*         device         = nullptr;
+    // The card's chain pool budget (nullptr when off) and its step at the chain's last launch (ExecChainHolder).
+    core::ChainPoolBudget* budget = nullptr;
+    std::atomic<uint64_t>  use_step{0ull};
 
     ~PreparedChainCacheEntry() {
-        if (owner != nullptr) {
-            owner->free_prepared_chain(chain);
+        if (home != nullptr) {
+            home->free_chain(chain);
         }
     }
 };
@@ -589,7 +612,7 @@ inline bool is_chainable_op_kind(StepOpKind kind) noexcept {
     return balance;
 }
 
-// Each entry frees its chain through the port that prepared it (PreparedChainCacheEntry::owner).
+// Each entry frees its chain at its home (PreparedChainCacheEntry::home), never through its port.
 void free_aux_chains_locked(StepExecAuxState& st) noexcept {
     st.chain_cache.clear();
     st.chain_kernel_epoch = 0ull;
@@ -606,6 +629,9 @@ std::atomic<uint64_t>& chain_tick_counter() noexcept {
 void touch_chain_locked(PreparedChainCacheEntry& entry) noexcept {
     entry.last_use.store(chain_tick_counter().fetch_add(1ull, std::memory_order_relaxed) + 1ull,
                          std::memory_order_relaxed);
+    if (entry.budget != nullptr) {
+        entry.use_step.store(entry.budget->step(), std::memory_order_relaxed);
+    }
 }
 
 std::atomic<uint64_t>& chain_eviction_counter() noexcept {
@@ -714,6 +740,70 @@ std::atomic<uint64_t>& chain_host_spill_counter() noexcept {
     return count;
 }
 
+std::atomic<uint64_t>& chain_seg_rebuild_counter() noexcept {
+    static std::atomic<uint64_t> count{0ull};
+    return count;
+}
+
+// A kept chain let go for a segment of another length under the same key; at 1, 2, 4, 8 ... the count to stderr.
+void note_chain_seg_rebuild() noexcept {
+    const uint64_t n = chain_seg_rebuild_counter().fetch_add(1ull, std::memory_order_relaxed) + 1ull;
+    if (std::has_single_bit(n)) {
+        std::fprintf(stderr, "[STATS] chain cache: seg_len_rebuilds=%llu\n", static_cast<unsigned long long>(n));
+    }
+}
+
+// The cut length a chain cache key carries in bits 32 to 47 (LiveDispatch::segment_key): nonzero for the last segment
+// of a step whose op range ends inside the plan.
+bool cut_key(uint64_t key) noexcept {
+    return ((key >> 32u) & 0xFFFFull) != 0ull;
+}
+
+uint64_t chain_image_bytes(const PreparedChainCacheEntry& e) noexcept {
+    return uint64_t(e.chain.tpc_image_bytes) + uint64_t(e.chain.mme_image_bytes);
+}
+
+struct CutImages {
+    size_t   kept  = 0u;
+    uint64_t bytes = 0ull;
+};
+
+// The cut segment images `st` keeps, the least recently launched let go while more than kCutImagesCap are kept;
+// `keep` (the image just kept) stays. `left` gets what stays; returns how many were let go.
+uint64_t trim_cut_images_locked(StepExecAuxState& st, const PreparedChainCacheEntry* keep, CutImages& left) {
+    uint64_t dropped = 0ull;
+    for (;;) {
+        left        = CutImages{};
+        auto oldest = st.chain_cache.end();
+        for (auto it = st.chain_cache.begin(); it != st.chain_cache.end(); ++it) {
+            if (!cut_key(it->first)) continue;
+            left.kept += 1u;
+            left.bytes += chain_image_bytes(*it->second);
+            const uint64_t use = it->second->last_use.load(std::memory_order_relaxed);
+            const bool older = oldest == st.chain_cache.end() || use < oldest->second->last_use.load(std::memory_order_relaxed);
+            if (it->second.get() != keep && older) oldest = it;
+        }
+        if (left.kept <= kCutImagesCap || oldest == st.chain_cache.end()) return dropped;
+        st.chain_cache.erase(oldest);
+        ++dropped;
+    }
+}
+
+std::atomic<uint64_t>& cut_image_counter() noexcept {
+    static std::atomic<uint64_t> count{0ull};
+    return count;
+}
+
+// One more cut segment image prepared; at 1, 2, 4, 8 ... stderr gets what the executor keeps of them.
+void note_cut_image(const CutImages& kept) noexcept {
+    const uint64_t n = cut_image_counter().fetch_add(1ull, std::memory_order_relaxed) + 1ull;
+    if (std::has_single_bit(n)) {
+        std::fprintf(stderr, "[STATS] chain cache: cut_images_prepared=%llu kept=%zu image_bytes=%llu cap=%zu\n",
+                     static_cast<unsigned long long>(n), kept.kept, static_cast<unsigned long long>(kept.bytes),
+                     kCutImagesCap);
+    }
+}
+
 void note_chain_host_spills(uint64_t n) noexcept {
     if (n == 0ull) {
         return;
@@ -767,9 +857,9 @@ void note_chain_prepared() {
 }
 
 // The least recently launched chains on `device` nothing holds, of the lowest eviction tier present
-// (chain_evict_tier), a sixteenth of them and at least one, freed now through `port` (a port of the same card: another
+// (chain_evict_tier), a sixteenth of them and at least one, freed now on the card that prepared each (its home: another
 // executor's own port may be detached between its steps); how many.
-uint64_t free_oldest_chains_locked(const void* device, LaunchPort& port) {
+uint64_t free_oldest_chains_locked(const void* device) {
     std::vector<ChainVictim> victims = free_chains_on_locked(device);
     keep_first_tier(victims);
     if (victims.empty()) {
@@ -779,14 +869,104 @@ uint64_t free_oldest_chains_locked(const void* device, LaunchPort& port) {
     std::nth_element(victims.begin(), victims.begin() + static_cast<std::ptrdiff_t>(n - 1u), victims.end(),
                      [](const ChainVictim& a, const ChainVictim& b) { return a.last_use < b.last_use; });
     for (size_t i = 0; i < n; ++i) {
-        const auto it = victims[i].st->chain_cache.find(victims[i].key);
-        it->second->owner = &port;
-        victims[i].st->chain_cache.erase(it);
+        victims[i].st->chain_cache.erase(victims[i].key);
     }
     return n;
 }
 
+// Every executor's kept chains as a card's chain pool budget sees them (core/chain_pool_budget.hpp): one holder for
+// all executors and cards. It offers a chain of the asking budget's card that nothing but its cache holds (no step has
+// it in flight or in hand) and that no launch of the budget's current step touched; drop() checks both again.
+class ExecChainHolder final : public core::ChainHolder {
+public:
+    void list_idle(const core::ChainPoolBudget& budget, uint64_t before_step,
+                   std::vector<core::IdleChain>& out) override {
+        std::shared_lock<std::shared_mutex> lock(aux_state_mutex());
+        for (const auto& [exec, st] : aux_state_map()) {
+            for (const auto& [key, entry] : st.chain_cache) {
+                if (idle(*entry, entry.use_count(), &budget, before_step)) {
+                    out.push_back(core::IdleChain{entry->use_step.load(std::memory_order_relaxed), key, exec, this});
+                }
+            }
+        }
+    }
+    bool drop(const core::IdleChain& c) noexcept override {
+        {
+            std::unique_lock<std::shared_mutex> lock(aux_state_mutex());
+            const auto st = aux_state_map().find(static_cast<const StepExecutor*>(c.scope));
+            if (st == aux_state_map().end()) return false;
+            const auto it = st->second.chain_cache.find(c.key);
+            if (it == st->second.chain_cache.end() || !idle(*it->second, it->second.use_count(), nullptr, ~0ull) ||
+                it->second->use_step.load(std::memory_order_relaxed) != c.last_step) {
+                return false;  // gone, held, or launched again since it was listed
+            }
+            st->second.chain_cache.erase(it);  // the entry frees its chain at its home, whatever its driver's port
+        }
+        note_chain_evictions(1u);
+        return true;
+    }
+
+private:
+    // On `budget`'s card (nullptr: any), held by its cache alone, last launched before `before_step`.
+    static bool idle(const PreparedChainCacheEntry& e, long refs, const core::ChainPoolBudget* budget,
+                     uint64_t before_step) noexcept {
+        return e.budget != nullptr && (budget == nullptr || e.budget == budget) && refs == 1 &&
+               e.use_step.load(std::memory_order_relaxed) < before_step;
+    }
+};
+
+ExecChainHolder& exec_chain_holder() noexcept {
+    static ExecChainHolder holder;
+    return holder;
+}
+
+// The running step's room maker on the card's budget for as long as the step runs: hooks that prepare chains on the
+// card get the room the executor's own prepare gets (drain the step's chains in flight, then free the oldest kept).
+class StepDrainer {
+public:
+    StepDrainer(core::ChainPoolBudget* budget, std::function<bool()> fn)
+        : budget_(budget), token_(budget != nullptr ? budget->add_drainer(std::move(fn)) : 0ull) {}
+    ~StepDrainer() {
+        if (budget_ != nullptr) budget_->remove_drainer(token_);
+    }
+    StepDrainer(const StepDrainer&)            = delete;
+    StepDrainer& operator=(const StepDrainer&) = delete;
+
+private:
+    core::ChainPoolBudget* budget_;
+    uint64_t               token_;
+};
+
 } // namespace
+
+void mix_chain_op_signature(uint64_t& sig, const ::ge::ChainOpSpec& op) noexcept {
+    fnv1a_mix_pod(sig, op.engine_group);
+    fnv1a_mix_pod(sig, op.signal_after);
+    fnv1a_mix_pod(sig, op.tpc_start_engine);
+    fnv1a_mix_pod(sig, op.kind);
+    fnv1a_mix_pod(sig, op.signal_sob_slot);
+    fnv1a_mix_pod(sig, hash_tpc_launch_sig(op.tpc));
+    if (op.mme_tmpl != nullptr) {
+        fnv1a_mix_pod(sig, hash_mme_launch_sig(*op.mme_tmpl, false, op.mme_addr_a, op.mme_addr_b, op.mme_addr_c));
+    }
+    fnv1a_mix_pod(sig, op.mme_addr_cout1);
+    fnv1a_mix_pod(sig, op.wave_op9);
+    fnv1a_mix_pod(sig, op.wait_sob_mask);
+    fnv1a_mix_pod(sig, op.mme_engine_mask);
+    fnv1a_mix_pod(sig, op.dyn_qman_off);
+    fnv1a_mix_pod(sig, op.dyn_qman_size);
+    fnv1a_mix_pod(sig, op.dyn_tpc_qman_off);
+    fnv1a_mix_pod(sig, op.dyn_tpc_qman_size);
+    fnv1a_mix_pod(sig, op.roce_inchain_ar);
+    fnv1a_mix_pod(sig, op.mme_b2b_reads);
+    fnv1a_mix_pod(sig, op.mme_b2b_writes);
+    fnv1a_mix_pod(sig, op.mme_b2b_read_count);
+    fnv1a_mix_pod(sig, op.mme_b2b_write_count);
+    fnv1a_mix_pod(sig, op.mme_b2b_footprint_valid);
+    fnv1a_mix_pod(sig, op.row_balance.lane);
+    fnv1a_mix_pod(sig, op.row_balance.peer_rows);
+    fnv1a_mix_pod(sig, op.row_balance.mode);
+}
 
 // Clean internal extension hooks exported in `namespace banz` for generic 1-file JSON model
 // plugins and integration tests (preserves `step_executor.hpp` ABI unchanged).
@@ -1025,6 +1205,7 @@ StepExecutor::StepExecutor(const CompiledModelGraph& graph,
 }
 
 StepExecutor::~StepExecutor() {
+    for (const std::string& line : variant_runs_.end_lines()) std::fprintf(stderr, "%s\n", line.c_str());
     if (live_port() != nullptr) {
         clear_prepared_cache();
     } else {
@@ -1032,6 +1213,11 @@ StepExecutor::~StepExecutor() {
     }
     std::unique_lock<std::shared_mutex> lock(aux_state_mutex());
     aux_state_map().erase(this);
+}
+
+void StepExecutor::set_tpc_variant_table(const ::ge::TpcVariantTable& table) {
+    variant_runs_       = variant_book(table, config_.rank);
+    variant_runs_ready_ = true;
 }
 
 void StepExecutor::clear_prepared_cache() const noexcept {
@@ -1075,7 +1261,8 @@ void StepExecutor::sync_abort_binding() const noexcept {
 
 // What was prepared outlives a detach (nullptr) and comes back with the card that prepared it: the 1214 session sets
 // its card around every step, and freeing there threw every prepared launch and chain away each step. A different
-// card drops them: freed through the attached card, else forgotten (the card that prepared them may be gone).
+// card drops them: freed through the attached card, else (forget_prepared_cache) each kept chain goes back to the card
+// that prepared it through its home and the prepared launches are dropped (that card may be gone).
 void StepExecutor::set_card(DirectScalCard* card) noexcept {
     if (card != card_) {
         if (card != nullptr && prepared_card_ != nullptr && card != prepared_card_) {
@@ -1101,10 +1288,7 @@ void StepExecutor::forget_prepared_cache() const noexcept {
     std::unique_lock<std::shared_mutex> lock(aux_state_mutex());
     auto& map = aux_state_map();
     if (auto it = map.find(this); it != map.end()) {
-        for (auto& entry : it->second.chain_cache) {
-            entry.second->owner = nullptr;  // never freed through a port whose card is gone
-        }
-        free_aux_chains_locked(it->second);
+        free_aux_chains_locked(it->second);  // each kept chain at its home: the port that prepared it is not asked
     }
 }
 
@@ -1180,12 +1364,116 @@ const StepExecTrace* StepExecutor::plan_ref(const StepRequest& req, StepExecTrac
 }
 
 uint32_t padded_row_bucket(uint32_t rows) noexcept {
-    for (const uint32_t b : kPaddedRowBuckets) {
-        if (rows <= b) {
-            return rows == 0u ? 0u : b;
+    static const BucketProvider kDefault;
+    return kDefault.bucket(rows);
+}
+
+bool BucketProvider::over(std::span<const uint32_t> buckets, BucketProvider& out, std::string* err,
+                          uint32_t exact_draft_rows) {
+    if (buckets.empty()) {
+        return core::parts_fail(err, "BucketProvider: the bucket list is empty");
+    }
+    for (size_t i = 0u; i < buckets.size(); ++i) {
+        if (buckets[i] == 0u || (i > 0u && buckets[i] <= buckets[i - 1u])) {
+            return core::parts_fail(err, "BucketProvider: bucket " + std::to_string(buckets[i]) + " at " +
+                                             std::to_string(i) + " is 0 or not above the bucket before it");
         }
     }
-    return rows;
+    out.buckets_.assign(buckets.begin(), buckets.end());
+    out.exact_draft_rows_ = exact_draft_rows;
+    return true;
+}
+
+uint32_t BucketProvider::bucket(uint32_t rows) const noexcept {
+    const auto it = std::lower_bound(buckets_.begin(), buckets_.end(), rows);
+    return rows == 0u ? 0u : (it == buckets_.end() ? rows : *it);
+}
+
+namespace {
+
+// Why an executor on `world` cards with `cfg` cannot take `sel`'s parts, empty when it can: the layout spans another
+// card count, or its launches cannot chain (a part stands in for its records as chain ops).
+std::string parts_install_refusal(const core::PartsSelection& sel, const StepExecConfig& cfg, uint32_t world) {
+    std::string who = "parts of " + sel.family + " (";
+    for (size_t i = 0u; i < sel.parts.size(); ++i) {
+        who += (i == 0u ? "" : ", ") + sel.parts[i].name;
+    }
+    who += ")";
+    if (sel.layout.world != world) {
+        return who + ": layout " + core::layout_name(sel.layout) + " spans " + std::to_string(sel.layout.world) +
+               " cards, this executor runs on " + std::to_string(world) + " cards";
+    }
+    if (!cfg.use_prepared_launches || cfg.enable_layer_timing) {
+        return who + ": parts need chained launches, but " +
+               (cfg.use_prepared_launches ? "layer timing is on" : "prepared launches are off");
+    }
+    return {};
+}
+
+// The first selected part whose layers reach both sides of `layer` (or the whole step) named, empty when none or no
+// cut: a ranged step stopping before the layer would run that part past it.
+std::string cut_span_refusal(const std::vector<core::SelectedPart>& parts, uint32_t layer) {
+    const int32_t cut = static_cast<int32_t>(layer);
+    for (const core::SelectedPart& p : parts) {
+        const core::PartClaim& c = p.claim;
+        if (layer > 0u && (c.whole_step || (c.layer_begin < cut && c.layer_end > cut))) {
+            return "part " + p.name + " (layers " + std::to_string(c.layer_begin) + " to " +
+                   std::to_string(c.layer_end - 1) + (c.whole_step ? ", the whole step" : "") +
+                   ") runs across the op cut at layer " + std::to_string(layer) +
+                   " (BANZ_PROMPT_LADDER stops a step there): claim layers on one side of it";
+        }
+    }
+    return {};
+}
+
+// The first selected part that runs across any held cut (cut_span_refusal), with every cut held named: the cuts stay
+// until set_op_cut_layer(0), so the refusal says so; empty when none crosses.
+std::string held_cut_refusal(const std::vector<core::SelectedPart>& parts, const std::vector<uint32_t>& cuts) {
+    std::string why;
+    for (size_t i = 0u; why.empty() && i < cuts.size(); ++i) why = cut_span_refusal(parts, cuts[i]);
+    if (why.empty()) return why;
+    std::string held;
+    for (const uint32_t c : cuts) held += (held.empty() ? "" : ", ") + std::to_string(c);
+    return why + "; cuts held at layers " + held + " until set_op_cut_layer(0)";
+}
+
+}  // namespace
+
+bool StepExecutor::set_op_cut_layer(uint32_t layer, std::string* err) {
+    const std::string why =
+        part_claims_ != nullptr ? cut_span_refusal(part_claims_->parts, layer) : std::string{};
+    if (!why.empty()) {
+        return core::parts_fail(err, why);
+    }
+    if (layer == 0u) {
+        op_cut_layers_.clear();
+    } else if (std::find(op_cut_layers_.begin(), op_cut_layers_.end(), layer) == op_cut_layers_.end()) {
+        op_cut_layers_.push_back(layer);
+    }
+    return true;
+}
+
+bool StepExecutor::install_parts(const core::PartsSelection& selection, std::string* err) {
+    std::shared_ptr<const core::InstalledParts> made;
+    if (!selection.parts.empty()) {
+        const uint32_t    world = config_.world_size > 0u ? config_.world_size : graph_.world_size();
+        std::string       why   = parts_install_refusal(selection, config_, world);
+        if (why.empty()) {
+            why = held_cut_refusal(selection.parts, op_cut_layers_);
+            if (!why.empty()) std::fprintf(stderr, "[WARN] parts not installed: %s\n", why.c_str());
+        }
+        if (!why.empty()) {
+            return core::parts_fail(err, why);
+        }
+        made = core::InstalledParts::make(selection, config_.rank, err);
+        if (made == nullptr) {
+            return false;
+        }
+    }
+    parts_       = std::move(made);
+    part_claims_ = parts_ != nullptr ? std::make_shared<const core::PartsSelection>(selection) : nullptr;
+    plan_epoch_ += 1u;  // a segment's chain ops change with its parts
+    return true;
 }
 
 uint64_t fallback_count() noexcept {
@@ -1213,6 +1501,10 @@ uint64_t chain_evictions() noexcept {
 
 uint64_t chain_prepares() noexcept {
     return chain_prepare_counter().load(std::memory_order_relaxed);
+}
+
+uint64_t chain_seg_rebuilds() noexcept {
+    return chain_seg_rebuild_counter().load(std::memory_order_relaxed);
 }
 
 uint64_t chain_host_spill_count() noexcept {
@@ -1690,7 +1982,10 @@ StepExecTrace StepExecutor::compile_records(const StepRequest& req) const {
 
     // The DeepSeek V4.1 1214 lowering is in model.py order, so its records keep node order (a split prefill runs lane
     // A's layer, then lane B's), and its embedding fills each of the hc_mult stream copies, one launch a copy.
-    const bool node_order        = spec.hf_model_type == "deepseek_v41_text";
+    // A job lowered alone (LayerJob) names its launches in order too.
+    // The row decoder's nodes are in model order too.
+    const bool node_order        = spec.hf_model_type == "deepseek_v41_text" || spec.row_decoder() ||
+                            graph_.options().layer_job != ::ge::LayerJob::kWhole;
     const auto push_hc_embedding = [&](uint8_t lane, uint32_t lane_rows) {
         for (uint32_t c = 0u; c < hc_mult; ++c) {
             trace.ops.push_back(make_tpc(-1, lane, 0u, 0u, lane_rows, "embedding_lookup/hc" + std::to_string(c),
@@ -1712,6 +2007,18 @@ StepExecTrace StepExecutor::compile_records(const StepRequest& req) const {
             trace.ops.push_back(make_tpc(-1, 0u, 0u, 0u, total_rows, "embedding_lookup", "embedding_lookup_bf16",
                                          total_rows * std::max(1u, div_ceil_u32(H, 1024u)), emb_bytes,
                                          static_cast<double>(total_rows) * H, 0.5));
+        }
+
+        for (const auto& op : graph_.prologue_ops()) { // the norm of the token rows, a lane at a time
+            const auto* np = std::get_if<::ge::OpNormPayload>(&op.payload);
+            if (np == nullptr) continue;
+            const bool lanes = node_order && dual_ab;
+            for (uint8_t lane = 0u; lane < (lanes ? 2u : 1u); ++lane) {
+                const uint32_t n = !lanes ? total_rows : (lane == 0u ? trace.lane_a_rows : trace.lane_b_rows);
+                trace.ops.push_back(make_tpc(-1, lane, 0u, 0u, n, op.name, np->kernel_name, n,
+                                             static_cast<uint64_t>(n) * H * sizeof(uint16_t) * 2ull,
+                                             static_cast<double>(n) * H * 4.0, 0.7));
+            }
         }
 
         const uint32_t first_layer = all_layers[0].logical_layer_id;
@@ -1812,7 +2119,7 @@ StepExecTrace StepExecutor::compile_records(const StepRequest& req) const {
                 case ::ge::LayerOpKind::OpNorm: {
                     const auto& np = std::get<::ge::OpNormPayload>(node.payload);
                     const uint64_t norm_act = static_cast<uint64_t>(rows) * np.hidden_size * sizeof(uint16_t);
-                    const uint64_t bytes = norm_act * (np.fused_residual_add ? 3ull : 2ull);
+                    const uint64_t bytes = norm_act * (np.post_norm_layer >= 0 ? 4ull : np.fused_residual_add ? 3ull : 2ull);
                     const double flops = static_cast<double>(rows) * np.hidden_size * 4.0;
                     auto rec = make_tpc(L,
                                         lane,
@@ -2256,6 +2563,10 @@ StepExecTrace StepExecutor::compile_records(const StepRequest& req) const {
             const auto& mp = std::get<::ge::OpMmeGemmPayload>(node.payload);
             trace.ops.push_back(make_mme(
                 -2, 0u, 0u, 0u, node.name, mp.shape, lm_rows, false, false));
+        } else if (node.kind == ::ge::LayerOpKind::OpActQuant) {
+            const TpcPassCost c = tpc_pass_cost(node, lm_rows);
+            trace.ops.push_back(make_tpc(-2, 0u, 0u, 0u, lm_rows, node.name, c.kernel, c.work_units, c.hbm_bytes,
+                                         c.flops, 0.6));
         } else if (node.kind == ::ge::LayerOpKind::OpSampleOrUnmask) {
             const auto& sp = std::get<::ge::OpSampleOrUnmaskPayload>(node.payload);
             const uint64_t logits_bytes =
@@ -2513,8 +2824,9 @@ constexpr size_t kMaxAsyncChains = 32u;
 // Pre-flight of one live plan: every referenced TPC kernel loaded, MME template cached, buffer VA set, SRAM guard kept
 // and collective bound. A missing kernel or shape is reported once.
 struct StepExecutor::LiveReadiness {
-    LiveReadiness(const StepExecutor& e, const LiveStepBuffers& b, std::vector<std::string>& out) noexcept
-        : ex(e), bufs(b), errors(out) {}
+    LiveReadiness(const StepExecutor& e, const LiveStepBuffers& b, const StepOpHooks& h,
+                  std::vector<std::string>& out) noexcept
+        : ex(e), bufs(b), hooks(h), errors(out) {}
 
     void check_step();
     void check_op(const OpDispatchRecord& op);
@@ -2522,11 +2834,12 @@ struct StepExecutor::LiveReadiness {
     void check_mme(const OpDispatchRecord& op);
     void check_edma(const OpDispatchRecord& op);
     bool is_skipped(const OpDispatchRecord& op) const {
-        return bufs.op_hooks.skip && bufs.op_hooks.skip(op);
+        return hooks.skip && hooks.skip(op);
     }
 
     const StepExecutor&             ex;
     const LiveStepBuffers&          bufs;
+    const StepOpHooks&              hooks;  // bufs.op_hooks, or those the installed parts composed over them
     std::vector<std::string>&       errors;
     std::unordered_set<std::string> missing_kernels;
     std::unordered_set<std::string> unbound_kernels;
@@ -2551,10 +2864,10 @@ void StepExecutor::LiveReadiness::check_step() {
 }
 
 void StepExecutor::LiveReadiness::check_op(const OpDispatchRecord& op) {
-    if (bufs.op_hooks.replace_pred && bufs.op_hooks.replace_fn && bufs.op_hooks.replace_pred(op)) {
+    if (hooks.replace_pred && hooks.replace_fn && hooks.replace_pred(op)) {
         return;
     }
-    if (bufs.op_hooks.expand_pred && bufs.op_hooks.expand_fn && bufs.op_hooks.expand_pred(op)) {
+    if (hooks.expand_pred && hooks.expand_fn && hooks.expand_pred(op)) {
         return;
     }
     switch (op.op_kind) {
@@ -2582,7 +2895,7 @@ void StepExecutor::LiveReadiness::check_op(const OpDispatchRecord& op) {
 }
 
 void StepExecutor::LiveReadiness::check_tpc(const OpDispatchRecord& op) {
-    const ::ge::TpcKernelSlot* slot = ex.tpc_registry_.find(op.tpc_kernel_name);
+    const ::ge::TpcKernelSlot* slot = core::key_search::list_slot(ex.tpc_registry_, op.tpc_kernel_name);
     if ((slot == nullptr || !slot->loaded || slot->hbm_va == 0ull) && !is_skipped(op) &&
         missing_kernels.insert(op.tpc_kernel_name).second) {
         errors.push_back("Missing or unloaded TPC kernel: " + op.tpc_kernel_name);
@@ -2636,12 +2949,17 @@ void StepExecutor::LiveReadiness::check_edma(const OpDispatchRecord& op) {
 bool StepExecutor::validate_live_readiness(const StepExecTrace& plan,
                                            const LiveStepBuffers& bufs,
                                            std::vector<std::string>& out_errors) const {
+    return validate_live_readiness(plan, bufs, bufs.op_hooks, out_errors);
+}
+
+bool StepExecutor::validate_live_readiness(const StepExecTrace& plan, const LiveStepBuffers& bufs,
+                                           const StepOpHooks& hooks, std::vector<std::string>& out_errors) const {
     out_errors.clear();
     if (!plan.ok) {
         out_errors.push_back("Plan is invalid (compile_step_plan failed)");
         return false;
     }
-    LiveReadiness check(*this, bufs, out_errors);
+    LiveReadiness check(*this, bufs, hooks, out_errors);
     check.check_step();
     for (const auto& op : plan.ops) {
         check.check_op(op);
@@ -2657,7 +2975,7 @@ bool StepExecutor::validate_live_readiness(const StepExecTrace& plan,
 struct StepExecutor::LiveDispatch {
     LiveDispatch(const StepExecutor& e, const StepRequest& r, const LiveStepBuffers& b, LaunchPort& p,
                  StepExecTrace& t, bool copy) noexcept
-        : ex(e), req(r), bufs(b), port(p), trace(t), copy_ops(copy) {}
+        : ex(e), req(r), bufs(b), port(p), trace(t), copy_ops(copy), hooks(&b.op_hooks) {}
 
     bool     plan();
     bool     run();
@@ -2665,11 +2983,15 @@ struct StepExecutor::LiveDispatch {
     uint64_t sync_flush_count() const noexcept { return sync_flushes; }
     uint64_t async_flush_count() const noexcept { return async_flushes; }
     uint64_t chain_host_spill_count() const noexcept { return step_chain_host_spills; }
+    size_t   ops_in_range() const noexcept { return range_end() - range_begin(); }  // after plan()
+    size_t   plan_ops() const noexcept { return ops().size(); }                     // after plan()
 
 private:
     const std::vector<OpDispatchRecord>& ops() const noexcept { return src->ops; }
     bool       fail(std::string msg);
     bool       take_plan();
+    bool       compose_parts();
+    bool       parts_chained(bool want_chain);
     bool       preflight();
     ReadyStamp ready_stamp() const noexcept;
     uint64_t   bufs_signature() const noexcept;
@@ -2680,9 +3002,14 @@ private:
     bool       replace_is_async_op(size_t op_pos) const;
     bool       next_is_async_replace(size_t pos) const;
     bool       expanded(size_t op_pos) const;
+    bool       leads(size_t op_pos) const;
+    bool       leads_chained();
+    bool       add_leads(const OpDispatchRecord& op, std::vector<::ge::ChainOpSpec>& chain_ops, uint64_t& seg_sig);
     bool       async_collective(size_t op_pos) const;
     size_t     skip_span(size_t op_pos) const;
     uint32_t   block_len(size_t op_pos) const;
+    size_t     range_begin() const noexcept;
+    size_t     range_end() const noexcept;
     bool       syncs(size_t op_pos) const;
     bool       async_afters(size_t op_pos) const;
     bool       after_op(size_t op_pos);
@@ -2709,9 +3036,14 @@ private:
                                                           uint64_t epoch);
     std::shared_ptr<PreparedChainCacheEntry> prepare_entry(const std::vector<::ge::ChainOpSpec>& ops, size_t op_pos,
                                                            uint64_t seg_sig);
+    ::ge::ChainBuildOptions chain_build_options(size_t op_pos) const;
+    bool     launch_uncached(const std::vector<::ge::ChainOpSpec>& ops, size_t op_pos);
     bool     make_chain_room(const void* device);
     void     keep_chain(size_t op_pos, size_t seg_len, const std::shared_ptr<PreparedChainCacheEntry>& entry);
     bool     run_op(size_t op_pos);
+    void     note_variant_runs(size_t begin, size_t end);
+    bool     note_list_form(const OpDispatchRecord& op);
+    void     count_variant_runs();
     bool     issue(const OpDispatchRecord& op, double& op_us);
     bool     issue_tpc(const OpDispatchRecord& op, double& op_us);
     bool     issue_mme(const OpDispatchRecord& op, double& op_us);
@@ -2734,6 +3066,9 @@ private:
     LaunchPort&            port;
     StepExecTrace&         trace;
     const bool             copy_ops;                // execute_live_step: the trace keeps a copy of the records
+    const StepOpHooks*     hooks;                   // the step's hooks: bufs.op_hooks, or part_hooks (compose_parts)
+    StepOpHooks            part_hooks;              // bufs.op_hooks with the installed parts over this step's plan
+    std::string            part_running;            // the first part that runs in this step, empty when none
     StepExecTrace          scratch;                 // the compiled plan when none is kept
     const StepExecTrace*   src            = nullptr;  // the records dispatched: a kept plan, scratch or the trace
     ReadyStamp*            stamp          = nullptr;  // the kept plan's pre-flight stamp, nullptr when not kept
@@ -2746,8 +3081,10 @@ private:
     bool                   family_timing  = false;
     std::vector<std::shared_ptr<PreparedChainCacheEntry>> in_flight;       // async chains not yet waited on, kept alive
     std::vector<std::shared_ptr<PreparedChainCacheEntry>> pending_chains;  // queued for packed-CCB batch submit
+    std::vector<std::pair<size_t, size_t>> variant_ranges;  // op ranges issued this step, counted after its last drain
     bool                   hook_async_launched  = false;  // async hook submitted async chains directly on compute0
     bool                   replace_async_active = false;  // zero-drain async replace ran since last drain
+    bool                   room_short = false;  // prepare_entry found no chain room under the card's budget
     uint8_t                prev_group     = 0xFFu;  // engine group of the chain op before the one being built
     ::ge::ChainBarrierMode group_wait     = ::ge::ChainBarrierMode::kNone;  // wait of the barrier group's lead op
     uint64_t               chain_launches         = 0ull;
@@ -2772,7 +3109,7 @@ bool StepExecutor::LiveDispatch::fail(std::string msg) {
 // Steps 3 to 5 of a live step: the compiled plan and its pre-flight, the port's abort binding at the step's epoch
 //, eviction of cached launches and chains on a kernel epoch bump, the levers and the chain switch.
 bool StepExecutor::LiveDispatch::plan() {
-    if (!take_plan() || !preflight()) {
+    if (!take_plan() || !compose_parts() || !preflight()) {
         return false;
     }
     if (ex.abort_coord_ != nullptr) {
@@ -2803,14 +3140,31 @@ bool StepExecutor::LiveDispatch::plan() {
     } else {
         note_slow_paths();
     }
+    if (!parts_chained(want_chain)) {
+        return false;
+    }
     pick_bindings();
     return true;
+}
+
+// A part stands in for its records as chain ops: a step that runs without chains while one runs ends naming it
+// and why, never leaving the part's records to the general path.
+bool StepExecutor::LiveDispatch::parts_chained(bool want_chain) {
+    if (part_running.empty() || use_chain) {
+        return true;
+    }
+    const char* why = !ex.config_.use_prepared_launches ? "prepared launches are off"
+                    : ex.config_.enable_layer_timing    ? "layer timing is on"
+                    : !port.has_qman_chain_sync()       ? "the port has no chain sync"
+                    : !want_chain ? "chains are not asked (chained_step_ecb, set_chained_launches)"
+                                  : "this step is timed op by op (family timing)";
+    return fail("StepExecutor: parts: part " + part_running + " needs chained launches, but " + why);
 }
 
 // The step's plan: the kept one read in place (copied into the trace only for execute_live_step), else compiled.
 bool StepExecutor::LiveDispatch::take_plan() {
     src            = ex.plan_ref(req, scratch, &stamp);
-    row_bucket     = padded_row_bucket(req.decode_rows);
+    row_bucket     = ex.buckets_.step_bucket(req.decode_rows, req.num_draft_k > 0u);
     plan_key       = step_request_key(req);
     registry_epoch = ex.tpc_registry_.reload_epoch();
     if (copy_ops) {
@@ -2825,6 +3179,26 @@ bool StepExecutor::LiveDispatch::take_plan() {
     return trace.ok;
 }
 
+// The installed parts over this step's plan (install_parts): the step then reads part_hooks in place of bufs.op_hooks.
+// None installed: the hooks as given, nothing else changes.
+bool StepExecutor::LiveDispatch::compose_parts() {
+    if (ex.parts_ == nullptr) {
+        return true;
+    }
+    core::StepShape shape;
+    shape.rows           = row_bucket;
+    shape.prefill_tokens = req.prefill_chunk_tokens;
+    shape.chats          = req.max_concurrent_seqs;
+    shape.draft_k        = req.num_draft_k;
+    shape.layout         = ex.parts_->layout();
+    std::string why;
+    if (!ex.parts_->compose(shape, ops(), bufs.op_hooks, part_hooks, &why, &part_running)) {
+        return fail("StepExecutor: parts: " + why);
+    }
+    hooks = &part_hooks;
+    return true;
+}
+
 // The plan's pre-flight (validate_live_readiness), skipped when its kept plan passed it under the same stamp.
 bool StepExecutor::LiveDispatch::preflight() {
     const ReadyStamp now = ready_stamp();
@@ -2832,7 +3206,7 @@ bool StepExecutor::LiveDispatch::preflight() {
         return true;
     }
     std::vector<std::string> preflight_errors;
-    if (!ex.validate_live_readiness(*src, bufs, preflight_errors)) {
+    if (!ex.validate_live_readiness(*src, bufs, *hooks, preflight_errors)) {
         trace.ok = false;
         trace.errors.insert(trace.errors.end(), preflight_errors.begin(), preflight_errors.end());
         return false;
@@ -2869,8 +3243,8 @@ uint64_t StepExecutor::LiveDispatch::bufs_signature() const noexcept {
     const uint8_t set = static_cast<uint8_t>((bufs.tpc_params_cb ? 1u : 0u) | (bufs.collective_cb ? 2u : 0u) |
                                              (ex.hybrid_ar_.has_live_hccl() ? 4u : 0u) |
                                              (bufs.tpc_params_exact_grid ? 8u : 0u) |
-                                             ((bufs.op_hooks.expand_pred && bufs.op_hooks.expand_fn) ? 16u : 0u) |
-                                             ((bufs.op_hooks.replace_pred && bufs.op_hooks.replace_fn) ? 32u : 0u));
+                                             ((hooks->expand_pred && hooks->expand_fn) ? 16u : 0u) |
+                                             ((hooks->replace_pred && hooks->replace_fn) ? 32u : 0u));
     fnv1a_mix_pod(h, set);
     return h;
 }
@@ -2883,7 +3257,7 @@ void StepExecutor::LiveDispatch::note_slow_paths() const {
     } else if (levers.chained_step_ecb && !ex.config_.enable_layer_timing && !port.has_qman_chain_sync()) {
         note_fallback("no_chain_sync", "the levers ask for chained launches but the port has no QMAN chain sync");
     }
-    if (req.decode_rows > kPaddedRowBuckets.back()) {
+    if (req.decode_rows > ex.buckets_.largest()) {
         note_fallback("row_bucket", std::to_string(req.decode_rows) + " decode rows are past the largest padded bucket");
     }
 }
@@ -2893,8 +3267,13 @@ void StepExecutor::LiveDispatch::note_slow_paths() const {
 // they sync on. Async chains in flight are drained before a lone op, a sync point and the step's end, and waited on
 // when the step ends early.
 bool StepExecutor::LiveDispatch::run() {
-    const auto step_t0 = std::chrono::steady_clock::now();
+    core::head_mark("exec_plan");  // BANZ_PROF_HEAD=1: the executor's plan step ends
+    const auto        step_t0 = std::chrono::steady_clock::now();
+    const StepDrainer room(port.chain_pool_budget(), [this] { return make_chain_room(port_device(port)); });
     if (bufs.tpc_bind_key == 0ull && !bind_all()) {
+        return false;
+    }
+    if (hooks->lead_pred && !leads_chained()) {
         return false;
     }
     if (family_timing) {
@@ -2908,7 +3287,7 @@ bool StepExecutor::LiveDispatch::run() {
     double us_chain = 0, us_lone = 0, us_drain = 0, us_after = 0;
     std::unordered_map<std::string, std::pair<uint64_t, double>> lone_map;
     auto now_us = [](auto a, auto b) { return std::chrono::duration<double, std::micro>(b - a).count(); };
-    for (size_t op_pos = 0u; op_pos < ops().size(); ++op_pos) {
+    for (size_t op_pos = range_begin(); op_pos < range_end(); ++op_pos) {
         if (aborted_before(ops()[op_pos])) {
             return abandon();
         }
@@ -2917,8 +3296,9 @@ bool StepExecutor::LiveDispatch::run() {
             op_pos += skip - 1u;
             continue;
         }
+        core::last_words::note_op(ops()[op_pos].op_name, req.step_id);
         const bool use_expand = use_chain && expanded(op_pos);
-        if (!use_expand && (replaced(op_pos) || (expanded(op_pos) && bufs.op_hooks.replace_fn))) {
+        if (!use_expand && (replaced(op_pos) || (expanded(op_pos) && hooks->replace_fn))) {
             const bool is_async_rep = replace_is_async_op(op_pos);
             const bool async_rep    = zero_drain_replace && is_async_rep;
             if (cb_stats) {
@@ -2932,7 +3312,7 @@ bool StepExecutor::LiveDispatch::run() {
                 if (!okd) {
                     return abandon();
                 }
-                if (!bufs.op_hooks.replace_fn(ops()[op_pos], &err)) {
+                if (!hooks->replace_fn(ops()[op_pos], &err)) {
                     fail("op hook replace failed on " + ops()[op_pos].op_name + ": " + err);
                     return abandon();
                 }
@@ -2948,7 +3328,7 @@ bool StepExecutor::LiveDispatch::run() {
                 if (!okd) {
                     return abandon();
                 }
-                if (!bufs.op_hooks.replace_fn(ops()[op_pos], &err)) {
+                if (!hooks->replace_fn(ops()[op_pos], &err)) {
                     fail("op hook replace failed on " + ops()[op_pos].op_name + ": " + err);
                     return abandon();
                 }
@@ -2973,6 +3353,7 @@ bool StepExecutor::LiveDispatch::run() {
             ++n_ops_run;
             continue;
         }
+        const size_t seg_first = op_pos;
         const size_t seg_end = chain_end(op_pos);
         bool ran = false;
         if (seg_end == op_pos) {
@@ -3029,6 +3410,7 @@ bool StepExecutor::LiveDispatch::run() {
         const bool do_sync  = syncs(op_pos);
         const bool do_async = !do_sync && async_afters(op_pos);
         if (!ran) return abandon();
+        note_variant_runs(seg_first, op_pos + 1u);
         if (do_sync) {
             if (cb_stats) {
                 auto t0 = std::chrono::steady_clock::now();
@@ -3080,6 +3462,7 @@ bool StepExecutor::LiveDispatch::run() {
     } else if (!drain()) {
         return abandon();
     }
+    count_variant_runs();
     finish(step_t0);
     return true;
 }
@@ -3092,7 +3475,7 @@ bool StepExecutor::LiveDispatch::run_family_timed(std::chrono::steady_clock::tim
     std::unordered_map<std::string, FamilyTiming> families;
     families.reserve(32u);
     uint64_t op_count = 0ull;
-    for (size_t op_pos = 0u; op_pos < ops().size(); ++op_pos) {
+    for (size_t op_pos = range_begin(); op_pos < range_end(); ++op_pos) {
         if (aborted_before(ops()[op_pos])) {
             return abandon();
         }
@@ -3100,7 +3483,8 @@ bool StepExecutor::LiveDispatch::run_family_timed(std::chrono::steady_clock::tim
             op_pos += skip - 1u;
             continue;
         }
-        if (expanded(op_pos) && !bufs.op_hooks.replace_fn) {
+        core::last_words::note_op(ops()[op_pos].op_name, req.step_id);
+        if (expanded(op_pos) && !hooks->replace_fn) {
             const auto op_t0 = std::chrono::steady_clock::now();
             const bool ran   = drain() && run_chain(op_pos, op_pos + 1u) && drain();
             const double elapsed_us =
@@ -3115,9 +3499,9 @@ bool StepExecutor::LiveDispatch::run_family_timed(std::chrono::steady_clock::tim
             }
             continue;
         }
-        if (replaced(op_pos) || (expanded(op_pos) && bufs.op_hooks.replace_fn)) {
+        if (replaced(op_pos) || (expanded(op_pos) && hooks->replace_fn)) {
             const auto op_t0 = std::chrono::steady_clock::now();
-            bool ran = drain() && bufs.op_hooks.replace_fn(ops()[op_pos], &err);
+            bool ran = drain() && hooks->replace_fn(ops()[op_pos], &err);
             if (ran && port.has_async_chain()) {
                 hook_async_launched = true;
                 ran = drain();
@@ -3139,7 +3523,7 @@ bool StepExecutor::LiveDispatch::run_family_timed(std::chrono::steady_clock::tim
         const bool ran    = drain() && run_op(op_pos);
         const bool synced = ran && (!syncs(op_pos) || drain());
         const bool after  = synced && after_op(op_pos);
-        if (after && port.has_async_chain() && (async_afters(op_pos) || bufs.op_hooks.after)) {
+        if (after && port.has_async_chain() && (async_afters(op_pos) || hooks->after)) {
             hook_async_launched = true;
             if (!drain()) {
                 return abandon();
@@ -3158,10 +3542,12 @@ bool StepExecutor::LiveDispatch::run_family_timed(std::chrono::steady_clock::tim
         if (!ran || !after) {
             return abandon();
         }
+        note_variant_runs(op_pos, op_pos + 1u);
     }
     if (!drain()) {
         return abandon();
     }
+    count_variant_runs();
     const auto step_t1 = std::chrono::steady_clock::now();
     finish(step_t0);
     std::vector<std::pair<std::string, FamilyTiming>> sorted(families.begin(), families.end());
@@ -3169,7 +3555,7 @@ bool StepExecutor::LiveDispatch::run_family_timed(std::chrono::steady_clock::tim
         return a.second.total_us != b.second.total_us ? a.second.total_us > b.second.total_us : a.first < b.first;
     });
     const uint32_t fam_rows   = req.decode_rows + req.prefill_chunk_tokens;
-    const uint32_t fam_bucket = padded_row_bucket(fam_rows);
+    const uint32_t fam_bucket = ex.buckets_.bucket(fam_rows);
     if (ex.config_.rank == 0u) {
         const size_t limit = std::min<size_t>(30u, sorted.size());
         for (size_t i = 0u; i < limit; ++i) {
@@ -3231,6 +3617,7 @@ bool StepExecutor::LiveDispatch::drain() {
 // The step ends early: its async chains are still waited on before their entries go, the first error kept first.
 bool StepExecutor::LiveDispatch::abandon() {
     pending_chains.clear();
+    variant_ranges.clear();  // a step that ended early ran nothing to count
     if (!in_flight.empty() || hook_async_launched) {
         std::string wait_err;
         if (!port.wait_chain(&wait_err)) {
@@ -3244,49 +3631,102 @@ bool StepExecutor::LiveDispatch::abandon() {
 }
 
 bool StepExecutor::LiveDispatch::skipped(size_t op_pos) const {
-    return bufs.op_hooks.skip && bufs.op_hooks.skip(ops()[op_pos]);
+    return hooks->skip && hooks->skip(ops()[op_pos]);
 }
 
 bool StepExecutor::LiveDispatch::replaced(size_t op_pos) const {
-    return bufs.op_hooks.replace_pred && bufs.op_hooks.replace_fn && bufs.op_hooks.replace_pred(ops()[op_pos]);
+    return hooks->replace_pred && hooks->replace_fn && hooks->replace_pred(ops()[op_pos]);
 }
 
 bool StepExecutor::LiveDispatch::replace_is_async_op(size_t op_pos) const {
-    return bufs.op_hooks.replace_is_async ||
-           (bufs.op_hooks.replace_async_pred && bufs.op_hooks.replace_async_pred(ops()[op_pos]));
+    return hooks->replace_is_async ||
+           (hooks->replace_async_pred && hooks->replace_async_pred(ops()[op_pos]));
 }
 
 bool StepExecutor::LiveDispatch::next_is_async_replace(size_t pos) const {
     if (!zero_drain_replace) {
         return false;
     }
-    while (pos < ops().size()) {
+    while (pos < range_end()) {
         if (const size_t skip = skip_span(pos); skip > 0u) {
             pos += skip;
             continue;
         }
         const bool use_exp = use_chain && expanded(pos);
-        return !use_exp && (replaced(pos) || (expanded(pos) && bufs.op_hooks.replace_fn)) &&
+        return !use_exp && (replaced(pos) || (expanded(pos) && hooks->replace_fn)) &&
                replace_is_async_op(pos);
     }
     return false;
 }
 
 bool StepExecutor::LiveDispatch::expanded(size_t op_pos) const {
-    return bufs.op_hooks.expand_pred && bufs.op_hooks.expand_fn && bufs.op_hooks.expand_pred(ops()[op_pos]);
+    return hooks->expand_pred && hooks->expand_fn && hooks->expand_pred(ops()[op_pos]);
+}
+
+bool StepExecutor::LiveDispatch::leads(size_t op_pos) const {
+    return hooks->lead_pred && hooks->lead_fn && hooks->lead_pred(ops()[op_pos]);
+}
+
+// Every record with lead ops (StepOpHooks::lead_pred) runs inside a chain: walked as run() walks the range, a lead
+// record left out by a skip, run by a replace hook, outside chains or not a TPC or MME record fails the step here,
+// before any launch.
+bool StepExecutor::LiveDispatch::leads_chained() {
+    for (size_t pos = range_begin(); pos < range_end(); ++pos) {
+        const size_t skip = skip_span(pos);
+        for (size_t p = pos; p < pos + std::max<size_t>(skip, 1u); ++p) {
+            if (!leads(p)) continue;
+            const char* why = skip > 0u                                 ? "the hooks skip it"
+                              : !use_chain                              ? "chains are off"
+                              : family_timing                           ? "family timing runs ops alone"
+                              : !is_chainable_op_kind(ops()[p].op_kind) ? "not a TPC or MME record"
+                              : (replaced(p) && !expanded(p))           ? "a replace hook runs it"
+                                                                        : nullptr;
+            if (why != nullptr) return fail("lead ops before " + ops()[p].op_name + " cannot join a chain: " + why);
+        }
+        pos += skip > 0u ? skip - 1u : 0u;
+    }
+    return true;
+}
+
+// The lead ops of `op` into the chain being built, in the segment signature, the engine group after them kept.
+bool StepExecutor::LiveDispatch::add_leads(const OpDispatchRecord& op, std::vector<::ge::ChainOpSpec>& chain_ops,
+                                           uint64_t& seg_sig) {
+    const size_t before = chain_ops.size();
+    uint8_t      last   = prev_group;
+    if (!hooks->lead_fn(op, prev_group, chain_ops, last, &err)) {
+        return fail("lead ops before " + op.op_name + " failed: " + err);
+    }
+    fnv1a_mix_pod(seg_sig, chain_ops.size() - before);
+    for (size_t k = before; k < chain_ops.size(); ++k) {
+        mix_chain_op_signature(seg_sig, chain_ops[k]);
+    }
+    prev_group = last;
+    group_wait = ::ge::ChainBarrierMode::kNone;
+    return true;
 }
 
 bool StepExecutor::LiveDispatch::async_collective(size_t op_pos) const {
-    return bufs.op_hooks.async_collective_pred && bufs.op_hooks.async_collective_pred(ops()[op_pos]);
+    return hooks->async_collective_pred && hooks->async_collective_pred(ops()[op_pos]);
 }
 
 // Ops from op_pos to the end of its skip block (StepOpHooks::block), 0 outside one, never past the plan's end.
 uint32_t StepExecutor::LiveDispatch::block_len(size_t op_pos) const {
-    if (!bufs.op_hooks.block) {
+    if (!hooks->block) {
         return 0u;
     }
-    const size_t rest = ops().size() - op_pos;
-    return static_cast<uint32_t>(std::min<size_t>(bufs.op_hooks.block(ops()[op_pos]), rest));
+    const size_t rest = range_end() > op_pos ? range_end() - op_pos : 0u;
+    return static_cast<uint32_t>(std::min<size_t>(hooks->block(ops()[op_pos]), rest));
+}
+
+// The ops this step runs: StepOpHooks::op_range_begin/end of the buffers as given (installed parts keep it), end 0 or
+// past the plan the whole plan. Read from bufs, not hooks: parts compose their own hooks over it.
+size_t StepExecutor::LiveDispatch::range_begin() const noexcept {
+    return std::min(bufs.op_hooks.op_range_begin, range_end());
+}
+
+size_t StepExecutor::LiveDispatch::range_end() const noexcept {
+    const size_t e = bufs.op_hooks.op_range_end;
+    return e == 0u || e > ops().size() ? ops().size() : e;
 }
 
 // Ops the hooks leave out from op_pos: 0 when it runs, its whole block when skipped inside one, else 1.
@@ -3298,20 +3738,20 @@ size_t StepExecutor::LiveDispatch::skip_span(size_t op_pos) const {
 }
 
 bool StepExecutor::LiveDispatch::syncs(size_t op_pos) const {
-    return bufs.op_hooks.sync_after && bufs.op_hooks.sync_after(ops()[op_pos]);
+    return hooks->sync_after && hooks->sync_after(ops()[op_pos]);
 }
 
 bool StepExecutor::LiveDispatch::async_afters(size_t op_pos) const {
-    return bufs.op_hooks.async_after && bufs.op_hooks.async_after(ops()[op_pos]);
+    return hooks->async_after && hooks->async_after(ops()[op_pos]);
 }
 
 // The hooks' callback once the op at `op_pos` (a lone op or a segment's last) has completed (sync_after)
 // or been flushed onto the force-ordered compute0 stream (async_after).
 bool StepExecutor::LiveDispatch::after_op(size_t op_pos) {
-    if (!bufs.op_hooks.after || (!syncs(op_pos) && !async_afters(op_pos))) {
+    if (!hooks->after || (!syncs(op_pos) && !async_afters(op_pos))) {
         return true;
     }
-    return bufs.op_hooks.after(ops()[op_pos], &err)
+    return hooks->after(ops()[op_pos], &err)
                ? true
                : fail("op hook failed after " + ops()[op_pos].op_name + ": " + err);
 }
@@ -3332,13 +3772,13 @@ bool StepExecutor::LiveDispatch::aborted_before(const OpDispatchRecord& op) {
 // runs alone.
 size_t StepExecutor::LiveDispatch::chain_end(size_t op_pos) const {
     const auto replaced_not_expanded = [this](size_t p) { return replaced(p) && !expanded(p); };
-    const bool first_exp             = expanded(op_pos);
+    const bool first_exp             = expanded(op_pos) || leads(op_pos);
     if (!use_chain || (!is_chainable_op_kind(ops()[op_pos].op_kind) && !first_exp) ||
         (syncs(op_pos) && !first_exp) || replaced_not_expanded(op_pos)) {
         return op_pos;
     }
     const uint32_t own     = block_len(op_pos);
-    const size_t   limit   = own > 0u ? op_pos + own : ops().size();
+    const size_t   limit   = own > 0u ? op_pos + own : range_end();
     size_t         seg_end = op_pos + 1u;
     if (!syncs(op_pos) && !async_afters(op_pos)) {
         while (seg_end < limit && (is_chainable_op_kind(ops()[seg_end].op_kind) || expanded(seg_end)) &&
@@ -3402,13 +3842,16 @@ bool StepExecutor::LiveDispatch::run_chain(size_t op_pos, size_t seg_end, bool f
     group_wait = ::ge::ChainBarrierMode::kNone;
     for (size_t j = op_pos; j < seg_end; ++j) {
         const OpDispatchRecord& sop = ops()[j];
+        if (leads(j) && !add_leads(sop, chain_ops, seg_sig)) {
+            return false;
+        }
         if (expanded(j)) {
             ensure_tmpl_room(owned_tmpls, chain_ops, 16u);
             const uintptr_t pre_base = reinterpret_cast<uintptr_t>(owned_tmpls.data());
             const size_t    pre_n    = owned_tmpls.size();
             const size_t    pre_ops  = chain_ops.size();
             uint8_t         last_grp = prev_group;
-            if (!bufs.op_hooks.expand_fn(sop, prev_group, owned_tmpls, chain_ops, seg_sig, last_grp, &err)) {
+            if (!hooks->expand_fn(sop, prev_group, owned_tmpls, chain_ops, seg_sig, last_grp, &err)) {
                 return fail("op hook expand_fn failed on " + sop.op_name + ": " + err);
             }
             relocate_tmpl_ptrs(pre_base, pre_n, owned_tmpls.data(), chain_ops, pre_ops);
@@ -3522,10 +3965,15 @@ bool StepExecutor::LiveDispatch::chain_tpc(const OpDispatchRecord& op, ::ge::Cha
     return true;
 }
 
-// The chain cache key of a segment: padded row bucket and start op_pos (seg_len is validated on the entry
-// so varying sparse-MoE active run lengths replace in place instead of leaking O(N^2) slab entries).
-uint64_t StepExecutor::LiveDispatch::segment_key(size_t op_pos, size_t /*seg_len*/) const noexcept {
-    return (static_cast<uint64_t>(row_bucket & 0xFFFFu) << 48u) | (static_cast<uint64_t>(op_pos) & 0xFFFFFFFFFFFFull);
+// The chain cache key of a segment: padded row bucket, start op_pos and, for the segment a step's op range ends
+// inside the plan (a cut step, BANZ_PROMPT_LADDER), its length: each cut keeps its own image (at most kCutImagesCap,
+// trim_cut_images_locked) instead of replacing the whole step's whenever the cut layer changes. Other segments leave
+// seg_len out (it is validated on the entry) so varying sparse-MoE active run lengths replace in place instead of
+// leaking O(N^2) slab entries.
+uint64_t StepExecutor::LiveDispatch::segment_key(size_t op_pos, size_t seg_len) const noexcept {
+    const size_t   end = range_end();
+    const uint64_t cut = end < ops().size() && op_pos + seg_len == end ? uint64_t(seg_len & 0xFFFFu) : 0ull;
+    return core::chain_segment_key(row_bucket, cut, bufs.step_form | core::key_search::list_form(), op_pos);
 }
 
 // True when `entry` was prepared or last checked in full for this step's port, bind key, plan, registry reload and
@@ -3625,7 +4073,7 @@ bool StepExecutor::LiveDispatch::launch_chain(size_t op_pos, size_t seg_len, uin
     if (entry == nullptr) {
         entry = prepare_entry(chain_ops, op_pos, seg_sig);
         if (entry == nullptr) {
-            return false;
+            return room_short && launch_uncached(chain_ops, op_pos);
         }
         entry->seg_len = static_cast<uint32_t>(seg_len);
         keep_chain(op_pos, seg_len, entry);
@@ -3649,6 +4097,7 @@ std::shared_ptr<PreparedChainCacheEntry> StepExecutor::LiveDispatch::cached_chai
         return nullptr;
     }
     if (it->second->seg_len != seg_len || it->second->signature != seg_sig || !it->second->chain.valid()) {
+        if (it->second->seg_len != seg_len) note_chain_seg_rebuild();
         aux.chain_cache.erase(it);
         return nullptr;
     }
@@ -3659,9 +4108,47 @@ std::shared_ptr<PreparedChainCacheEntry> StepExecutor::LiveDispatch::cached_chai
 
 // A new chain of the segment's ops. When the card has no chain image room left (chain_out_of_room), make_chain_room
 // frees the least recently launched chains and the prepare runs again, until it succeeds or nothing is left to free:
-// then the step fails with the card's error. Prepared outside the cache lock, so other ranks' steps never wait on it.
+// then the step fails with the card's error, or, under the card's chain pool budget, sets room_short (no error) and
+// the segment runs once with no kept image (launch_uncached). Prepared outside the cache lock, so other ranks' steps
+// never wait on it.
 std::shared_ptr<PreparedChainCacheEntry> StepExecutor::LiveDispatch::prepare_entry(
     const std::vector<::ge::ChainOpSpec>& chain_ops, size_t op_pos, uint64_t seg_sig) {
+    const ::ge::ChainBuildOptions build_opts = chain_build_options(op_pos);
+    auto entry       = std::make_shared<PreparedChainCacheEntry>();
+    entry->owner     = &port;
+    entry->home      = port.chain_home();
+    entry->device    = port_device(port);
+    entry->signature = seg_sig;
+    entry->budget    = port.chain_pool_budget();
+    if (entry->budget != nullptr) {
+        entry->budget->add_holder(&exec_chain_holder());
+    }
+    while (!port.prepare_chain(chain_ops, entry->chain, build_opts, &err)) {
+        const std::string why = err;
+        if (chain_out_of_room(why) && make_chain_room(entry->device)) {
+            continue;
+        }
+        room_short = chain_out_of_room(why) && entry->budget != nullptr;
+        if (!room_short) {
+            fail("prepare_chain failed at op " + ops()[op_pos].op_name + ": " + why);
+        }
+        return nullptr;
+    }
+    if (const uint64_t spilled_imgs = count_chain_slab_spills(port, entry->chain); spilled_imgs > 0ull) {
+        entry->spilled_from_slab = true;
+        note_chain_host_spills(spilled_imgs);
+    }
+    return entry;
+}
+
+// The build options of the chain starting at `op_pos`: a whole step part's (StepOpHooks::chain_options_fn) when it
+// sets them, else the executor's own (in-chain SOB reset, the icache lever, delta packing, BANZ_CHAIN_TURBO and
+// BANZ_CHAIN_MME_B2B). The kept chain (every attempt, so they size what the budget places) and the run with no kept
+// image both build with these.
+::ge::ChainBuildOptions StepExecutor::LiveDispatch::chain_build_options(size_t op_pos) const {
+    if (::ge::ChainBuildOptions own{}; hooks->chain_options_fn && hooks->chain_options_fn(ops()[op_pos], own)) {
+        return own;
+    }
     ::ge::ChainBuildOptions build_opts{};
     build_opts.in_chain_sob_reset  = true;
     build_opts.initial_cold_icache = !levers.warm_tpc_icache;
@@ -3682,22 +4169,22 @@ std::shared_ptr<PreparedChainCacheEntry> StepExecutor::LiveDispatch::prepare_ent
     if (mme_b2b) {
         build_opts.enable_mme_b2b_no_eb = true;
     }
-    auto entry       = std::make_shared<PreparedChainCacheEntry>();
-    entry->owner     = &port;
-    entry->device    = port_device(port);
-    entry->signature = seg_sig;
-    while (!port.prepare_chain(chain_ops, entry->chain, build_opts, &err)) {
-        const std::string why = err;
-        if (!chain_out_of_room(why) || !make_chain_room(entry->device)) {
-            fail("prepare_chain failed at op " + ops()[op_pos].op_name + ": " + why);
-            return nullptr;
-        }
+    return build_opts;
+}
+
+// The segment once with no kept image, after the step's chains in flight finished (it runs in their order): the way
+// on when the card's chain pool has no room for it (the budget logged why). Counted as a chain launch.
+bool StepExecutor::LiveDispatch::launch_uncached(const std::vector<::ge::ChainOpSpec>& chain_ops, size_t op_pos) {
+    room_short = false;
+    if (!drain()) {
+        return false;
     }
-    if (const uint64_t spilled_imgs = count_chain_slab_spills(port, entry->chain); spilled_imgs > 0ull) {
-        entry->spilled_from_slab = true;
-        note_chain_host_spills(spilled_imgs);
+    if (!port.launch_temp_chain_sync(chain_ops, chain_build_options(op_pos), &err)) {
+        return fail("chain with no kept image failed at op " + ops()[op_pos].op_name + ": " + err);
     }
-    return entry;
+    chain_launches += 1ull;
+    sync_flushes += 1ull;
+    return true;
 }
 
 // Room for one more chain on `device`: the step's async chains drained first (a chain in flight frees nothing and
@@ -3728,7 +4215,7 @@ bool StepExecutor::LiveDispatch::make_chain_room(const void* device) {
             }
             std::fprintf(stderr, "\n");
         }
-        freed = free_oldest_chains_locked(device, port);
+        freed = free_oldest_chains_locked(device);
     }
     note_chain_evictions(freed);
     return freed > 0ull;
@@ -3738,21 +4225,62 @@ bool StepExecutor::LiveDispatch::make_chain_room(const void* device) {
 // the prepare counted (note_chain_prepared: the [STATS] line with the chains kept).
 void StepExecutor::LiveDispatch::keep_chain(size_t op_pos, size_t seg_len,
                                             const std::shared_ptr<PreparedChainCacheEntry>& entry) {
-    uint64_t dropped = 0ull;
+    uint64_t       dropped = 0ull;
+    CutImages      cut_images{};
+    const uint64_t key = segment_key(op_pos, seg_len);
     {
         std::unique_lock<std::shared_mutex> lock(aux_state_mutex());
         auto&                       aux = aux_state_map()[&ex];
         stamp_chain(*entry);
         touch_chain_locked(*entry);
-        aux.chain_cache.insert_or_assign(segment_key(op_pos, seg_len), entry);
-        dropped = trim_to_cap_locked(aux, cache_cap, entry.get());
+        aux.chain_cache.insert_or_assign(key, entry);
+        if (cut_key(key)) dropped += trim_cut_images_locked(aux, entry.get(), cut_images);
+        dropped += trim_to_cap_locked(aux, cache_cap, entry.get());
     }
     note_chain_evictions(dropped);
     note_chain_prepared();
+    if (cut_key(key)) note_cut_image(cut_images);
 }
 
 // One op outside a chain, then its time into the layer timing when timing is on (the launch's own time, else wall);
 // the op's own elapsed_us only when the trace holds a copy of the records.
+// BANZ_TPC_VARIANTS run proof: each TPC op of [begin, end) that ran as a lone op or in a chain segment (a kept chain
+// image too) counts one launch of its kernel in the executor's book; an expanded op's hook builds its own work and
+// is not counted. An empty book (no variant, or not rank 0) returns at once. The range is only kept here: it counts
+// in count_variant_runs after the step's last drain, so a step that fails later (abandon) counts nothing.
+void StepExecutor::LiveDispatch::note_variant_runs(size_t begin, size_t end) {
+    if (!ex.variant_runs_ready_) {
+        ex.variant_runs_       = variant_book(::ge::tpc_variants(), ex.config_.rank);
+        ex.variant_runs_ready_ = true;
+    }
+    if (ex.variant_runs_.empty() && !core::key_search::list_squeeze_needed()) return;
+    variant_ranges.emplace_back(begin, end);
+}
+
+// BANZ_KEY_LIST_SQUEEZE run proof: true when the launch of `op` ran the squeeze kernel, so no variant of the op's own.
+bool StepExecutor::LiveDispatch::note_list_form(const OpDispatchRecord& op) {
+    if (!core::key_search::is_list_emit(op.tpc_kernel_name)) return false;
+    const bool        squeeze = core::key_search::list_squeeze();
+    const std::string line    = ex.config_.rank == 0u ? ex.list_form_proof_.note(op.rows, squeeze) : std::string();
+    if (!line.empty()) std::fprintf(stderr, "%s\n", line.c_str());
+    return squeeze;
+}
+
+// The kept ranges of a step whose last drain succeeded: each TPC op counts one launch and prints the book's lines.
+void StepExecutor::LiveDispatch::count_variant_runs() {
+    for (const auto& [begin, end] : variant_ranges) {
+        for (size_t j = begin; j < end && j < ops().size(); ++j) {
+            const OpDispatchRecord& op = ops()[j];
+            if ((op.op_kind != StepOpKind::TPC && op.op_kind != StepOpKind::MTP_VERIFY) || expanded(j)) continue;
+            if (note_list_form(op)) continue;
+            const std::string line =
+                ex.variant_runs_.note(ex.variant_runs_.find(op.tpc_kernel_name), op.op_name, op.layer_idx, op.rows);
+            if (!line.empty()) std::fprintf(stderr, "%s\n", line.c_str());
+        }
+    }
+    variant_ranges.clear();
+}
+
 bool StepExecutor::LiveDispatch::run_op(size_t op_pos) {
     const OpDispatchRecord& op    = ops()[op_pos];
     const bool              timed = ex.config_.enable_layer_timing;
@@ -3800,10 +4328,11 @@ void StepExecutor::LiveDispatch::pick_bindings() {
     const uint64_t epoch = port.kernel_epoch();
     const size_t   n     = ops().size();
     if (bufs.tpc_bind_key != 0ull) {
-        if (ex.kept_binds_.find(plan_key) == ex.kept_binds_.end() && ex.kept_binds_.size() >= kMaxReusedPlans) {
+        const uint64_t key = core::key_search::list_bind_key(plan_key);
+        if (ex.kept_binds_.find(key) == ex.kept_binds_.end() && ex.kept_binds_.size() >= kMaxReusedPlans) {
             ex.kept_binds_.clear();
         }
-        binds = &ex.kept_binds_[plan_key];
+        binds = &ex.kept_binds_[key];
     } else {
         binds = &local;
     }
@@ -3870,7 +4399,8 @@ const ::ge::TpcLaunchParams* StepExecutor::LiveDispatch::bound_launch(const OpDi
 // A TPC launch of `op`: the kernel slot's text, VLM size and code hash, the compiled grid, then the tensors and grid
 // of bind_tpc_launch.
 bool StepExecutor::LiveDispatch::tpc_params(const OpDispatchRecord& op, ::ge::TpcLaunchParams& params) {
-    const ::ge::TpcKernelSlot* slot = ex.tpc_registry_.find(op.tpc_kernel_name);
+    const ::ge::TpcKernelSlot* slot = core::key_search::list_slot(ex.tpc_registry_, op.tpc_kernel_name);
+    if (slot == nullptr) return fail("no loaded kernel for " + op.op_name + " (" + core::key_search::kListSqueezeEnv + ")");
     params.kernel_text_hbm_va = slot->hbm_va;
     params.small_vlm          = slot->image.small_vlm;  // honor `.tpc_metadata[4]`
     params.code_hash          = (slot->code_hash != 0ull) ? slot->code_hash : slot->fnv1a_hash;
@@ -4048,8 +4578,14 @@ void StepExecutor::run_live_step(const StepRequest& req, const LiveStepBuffers& 
     }
 
     // 3) to 5): plan, pre-flight, levers, then the Direct-SCAL dispatch loop (chains or one launch per op).
+    // A step on the card's chain pool budget (nullptr: none): chains launched in it are held until the next one.
+    const core::StepScope budget_step(port->chain_pool_budget());
     LiveDispatch dispatch(*this, req, bufs, *port, trace, copy_ops);
+    last_step_ops_      = 0u;
+    last_step_plan_ops_ = 0u;
     if (dispatch.plan()) {
+        last_step_ops_      = dispatch.ops_in_range();
+        last_step_plan_ops_ = dispatch.plan_ops();
         dispatch.run();
     }
     last_tpc_binds_              = dispatch.binder_calls();

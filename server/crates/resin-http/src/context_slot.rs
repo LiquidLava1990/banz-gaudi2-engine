@@ -40,9 +40,23 @@ impl Drop for SlotGuard {
     }
 }
 
+/// The refusal in the words by which each protocol's clients know that a session must be compacted.
+fn too_long(tokens: usize, max: u32, openai: bool) -> Response {
+    let message = if openai {
+        format!("This model's maximum context length is {max} tokens. However, your messages resulted in {tokens} tokens. Please reduce the length of the messages.")
+    } else {
+        format!("prompt is too long: {tokens} tokens > {max} maximum")
+    };
+    refusal(StatusCode::BAD_REQUEST, message, openai)
+}
+
 fn refusal(status: StatusCode, message: String, openai: bool) -> Response {
     let body = if openai {
-        crate::protocol::json_error(message, "invalid_request_error")
+        let mut body = crate::protocol::json_error(message, "invalid_request_error");
+        if status == StatusCode::BAD_REQUEST {
+            body["error"]["code"] = "context_length_exceeded".into();
+        }
+        body
     } else {
         crate::protocol::anthropic_json_error(message, "invalid_request_error")
     };
@@ -60,8 +74,7 @@ pub fn admit(limit: &ContextLimit, slot: &Arc<AtomicBool>, tokens: usize, openai
     }
     let Some(long_max) = limit.long_slot_max.filter(|&m| tokens <= m as usize) else {
         let max = limit.long_slot_max.unwrap_or(limit.max_tokens).max(limit.max_tokens);
-        let message = format!("prompt is {tokens} tokens; this server accepts at most {max} tokens of context");
-        return Err(refusal(StatusCode::BAD_REQUEST, message, openai));
+        return Err(too_long(tokens, max, openai));
     };
     if slot.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire).is_err() {
         let message = format!(

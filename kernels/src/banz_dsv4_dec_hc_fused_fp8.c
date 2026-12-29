@@ -200,20 +200,21 @@ typedef struct {
   float128  xsq;
 } hcf_tile_res_t;
 
-// Update one 128-element slice of all 4 streams in-place, accumulate 4-stream sum-of-squares,
-// and optionally collapse the updated BF16 streams with `next_pre` in registers.
-static inline hcf_tile_res_t hcf_update_tile128(tensor x_streams,
-                                                tensor h_sub,
-                                                tensor h_peers,
-                                                const int col,
-                                                const int r,
-                                                const int bcast_only,
-                                                const int direct_rx_4,
-                                                const int direct_rx_3p,
-                                                const int local_rank,
-                                                const int do_ms,
-                                                const int do_collapse,
-                                                float128 xsq) {
+// One 128-element slice of the 4 streams, BF16.
+typedef struct {
+  bfloat128 s0, s1, s2, s3;
+} hcf_streams_t;
+
+// The updated BF16 values of one 128-element slice of all 4 streams (nothing is stored).
+static inline hcf_streams_t hcf_mix_tile128(tensor x_streams,
+                                            tensor h_sub,
+                                            tensor h_peers,
+                                            const int col,
+                                            const int r,
+                                            const int bcast_only,
+                                            const int direct_rx_4,
+                                            const int direct_rx_3p,
+                                            const int local_rank) {
   const int5 ix0 = {col, 0, r, 0, 0};
   const int5 ix1 = {col, 1, r, 0, 0};
   const int5 ix2 = {col, 2, r, 0, 0};
@@ -291,34 +292,45 @@ static inline hcf_tile_res_t hcf_update_tile128(tensor x_streams,
   }
 
   const float64 q0 = g_hcf_qp_v[0], q1 = g_hcf_qp_v[1], q2 = g_hcf_qp_v[2], q3 = g_hcf_qp_v[3];
-  const bfloat128 xb0 = convert_float128_to_bfloat128(
+  hcf_streams_t x;
+  x.s0 = convert_float128_to_bfloat128(
       (float128){v_f32_mac_b(hv.v1, q0, a0, 0), v_f32_mac_b(hv.v2, q0, b0, 0)}, SW_RHNE);
-  const bfloat128 xb1 = convert_float128_to_bfloat128(
+  x.s1 = convert_float128_to_bfloat128(
       (float128){v_f32_mac_b(hv.v1, q1, a1, 0), v_f32_mac_b(hv.v2, q1, b1, 0)}, SW_RHNE);
-  const bfloat128 xb2 = convert_float128_to_bfloat128(
+  x.s2 = convert_float128_to_bfloat128(
       (float128){v_f32_mac_b(hv.v1, q2, a2, 0), v_f32_mac_b(hv.v2, q2, b2, 0)}, SW_RHNE);
-  const bfloat128 xb3 = convert_float128_to_bfloat128(
+  x.s3 = convert_float128_to_bfloat128(
       (float128){v_f32_mac_b(hv.v1, q3, a3, 0), v_f32_mac_b(hv.v2, q3, b3, 0)}, SW_RHNE);
+  return x;
+}
 
-  v_bf16_st_tnsr(ix0, x_streams, xb0, 0);
-  v_bf16_st_tnsr(ix1, x_streams, xb1, 0);
-  v_bf16_st_tnsr(ix2, x_streams, xb2, 0);
-  v_bf16_st_tnsr(ix3, x_streams, xb3, 0);
+// Stores one slice of the 4 streams, accumulates their sum of squares and optionally collapses them with `next_pre`.
+static inline hcf_tile_res_t hcf_finish_tile128(tensor x_streams,
+                                                const hcf_streams_t x,
+                                                const int col,
+                                                const int r,
+                                                const int do_ms,
+                                                const int do_collapse,
+                                                float128 xsq) {
+  v_bf16_st_tnsr((int5){col, 0, r, 0, 0}, x_streams, x.s0, 0);
+  v_bf16_st_tnsr((int5){col, 1, r, 0, 0}, x_streams, x.s1, 0);
+  v_bf16_st_tnsr((int5){col, 2, r, 0, 0}, x_streams, x.s2, 0);
+  v_bf16_st_tnsr((int5){col, 3, r, 0, 0}, x_streams, x.s3, 0);
 
   if (do_ms) {
-    xsq = v_bf16_mac_acc32_b(xb0, xb0, xsq);
-    xsq = v_bf16_mac_acc32_b(xb1, xb1, xsq);
-    xsq = v_bf16_mac_acc32_b(xb2, xb2, xsq);
-    xsq = v_bf16_mac_acc32_b(xb3, xb3, xsq);
+    xsq = v_bf16_mac_acc32_b(x.s0, x.s0, xsq);
+    xsq = v_bf16_mac_acc32_b(x.s1, x.s1, xsq);
+    xsq = v_bf16_mac_acc32_b(x.s2, x.s2, xsq);
+    xsq = v_bf16_mac_acc32_b(x.s3, x.s3, xsq);
   }
 
   hcf_tile_res_t out;
   out.xsq = xsq;
   if (do_collapse) {
-    const float128 xf0 = v_convert_bf16_to_f32_all_b(xb0);
-    const float128 xf1 = v_convert_bf16_to_f32_all_b(xb1);
-    const float128 xf2 = v_convert_bf16_to_f32_all_b(xb2);
-    const float128 xf3 = v_convert_bf16_to_f32_all_b(xb3);
+    const float128 xf0 = v_convert_bf16_to_f32_all_b(x.s0);
+    const float128 xf1 = v_convert_bf16_to_f32_all_b(x.s1);
+    const float128 xf2 = v_convert_bf16_to_f32_all_b(x.s2);
+    const float128 xf3 = v_convert_bf16_to_f32_all_b(x.s3);
     const float64 p0 = g_hcf_qp_v[4], p1 = g_hcf_qp_v[5], p2 = g_hcf_qp_v[6], p3 = g_hcf_qp_v[7];
     float128 col_f;
     col_f.v1 = HCF_COLLAPSE_HALF(xf0.v1, xf1.v1, xf2.v1, xf3.v1, p0, p1, p2, p3);
@@ -328,6 +340,25 @@ static inline hcf_tile_res_t hcf_update_tile128(tensor x_streams,
     out.collapsed = (bfloat128)(bf16)0.0f;
   }
   return out;
+}
+
+// Update one 128-element slice of all 4 streams in-place, accumulate 4-stream sum-of-squares,
+// and optionally collapse the updated BF16 streams with `next_pre` in registers.
+static inline hcf_tile_res_t hcf_update_tile128(tensor x_streams,
+                                                tensor h_sub,
+                                                tensor h_peers,
+                                                const int col,
+                                                const int r,
+                                                const int bcast_only,
+                                                const int direct_rx_4,
+                                                const int direct_rx_3p,
+                                                const int local_rank,
+                                                const int do_ms,
+                                                const int do_collapse,
+                                                float128 xsq) {
+  const hcf_streams_t x = hcf_mix_tile128(x_streams, h_sub, h_peers, col, r, bcast_only, direct_rx_4, direct_rx_3p,
+                                          local_rank);
+  return hcf_finish_tile128(x_streams, x, col, r, do_ms, do_collapse, xsq);
 }
 
 // Collapse one 128-element slice of 4 streams in Mode 1 (read-only `x_streams`).

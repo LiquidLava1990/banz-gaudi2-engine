@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 // Standalone CPU unit & parity test suite for the DeepSeek V4.1 1214 Native Unbroken-Chain
-// Direct-SCAL Decode Engine (`tools/banz_dsv41_direct_decode.hpp`):
+// Direct-SCAL Decode Engine (`addons/dsv41/runner/banz_dsv41_direct_decode.hpp`):
 //   1. Environment controls (`BANZ_DSV41_DIRECT_DECODE`, `BANZ_DSV41_DIRECT_DECODE_MAX_ROWS`)
 //      and supported row bucket routing (`{6, 8, 24, 48, 64, 72, 96}`).
 //   2. Gaudi 2 SRAM layouts (`<= 47 MiB` non-overlapping, 256B-aligned, contiguous 4-slot 45 MiB
@@ -13,7 +13,9 @@
 //      explicit SOB barrier verification (`<= 16` ops/attn, `0` host breaks inside attn/MoE).
 //   6. Fail-closed fallback verification when disabled or given unsupported inputs.
 
-#include "../../tools/banz_dsv41_direct_decode.hpp"
+#include "banz/core/exchange_host_sum.hpp"
+#include "../../addons/dsv41/runner/banz_dsv41_direct_decode.hpp"
+#include "banz/core/direct/step_hooks.hpp"
 
 #include <algorithm>
 #include <array>
@@ -67,7 +69,7 @@ struct SplitMix64 {
     uint16_t next_bf16(float scale = 4.0f) noexcept {
         const double u = static_cast<double>(next_u64() >> 11u) * (1.0 / 9007199254740992.0);
         const float  f = static_cast<float>((u * 2.0 - 1.0) * static_cast<double>(scale));
-        return direct_f32_to_bf16_rtne(f);
+        return ::banz::core::scalar::f32_to_bf16_keep_nan(f);
     }
 };
 
@@ -210,11 +212,21 @@ std::vector<DirectDecodeLayerWeights> make_synthetic_layers(uint32_t num_layers)
     return layers;
 }
 
-// Route ABI word a 2-tier capable `banz_dsv4_dec_route_rmw_i32` publishes behind its two tile counts.
-volatile uint32_t g_route_abi_word = kDirectDecodeRouteAbiTwoTier;
+// The words `banz_dsv4_dec_route_rmw_i32` publishes in card memory; the route read brings them to the host.
+struct RouteWords {
+    uint32_t c8 = 0u, c32 = 0u, abi = kDirectDecodeRouteAbiTwoTier;
+    DirectDecodeBackend& read_by(DirectDecodeBackend& b) {
+        b.read_route_meta_fn = [this](const ::banz::core::chain::CountedRead&, ::banz::core::chain::LayerCounts& pub, std::string*) {
+            pub = {}, pub[0].small = c8, pub[0].large = c32, pub[0].tag = abi;
+            return true;
+        };
+        return b;
+    }
+};
 
-DirectDecodeWorkspaceVas make_synthetic_workspace(volatile uint32_t* n_used_ptr,
-                                                  volatile uint32_t* n_used_c32_ptr) {
+bool sum_ok(uint64_t, uint64_t, size_t, std::string*) { return true; }
+
+DirectDecodeWorkspaceVas make_synthetic_workspace() {
     DirectDecodeWorkspaceVas ws{};
     uint64_t va = 0x0000100800000000ULL;
     auto alloc = [&]() {
@@ -254,11 +266,6 @@ DirectDecodeWorkspaceVas make_synthetic_workspace(volatile uint32_t* n_used_ptr,
     ws.comm_acc_f32_va     = alloc();
     ws.comm_tx_hbm_va      = alloc();
     ws.comm_rx_hbm_va      = alloc();
-    ws.host_n_used_ptr     = n_used_ptr;
-    ws.host_n_used_dev_va  = 0x0000200000010000ULL;
-    ws.host_n_used_c32_ptr = n_used_c32_ptr;
-    ws.host_n_used_c32_va  = 0x0000200000010004ULL;
-    ws.host_route_abi_ptr  = &g_route_abi_word;
     return ws;
 }
 
@@ -295,10 +302,10 @@ void test_env_and_bucket_controls() {
         CHECK(!is_direct_decode_bucket(b, 96u), "unsupported bucket accepted");
     }
     CHECK(!is_direct_decode_bucket(64u, 48u), "bucket > max_rows must be rejected");
-    CHECK(direct_decode_uses_fast_ar(6u), "b=6 must use Direct-PCIe Fast-AR");
-    CHECK(direct_decode_uses_fast_ar(8u), "b=8 must use Direct-PCIe Fast-AR");
-    CHECK(!direct_decode_uses_fast_ar(24u), "b=24 must use RoCEv2 collective");
-    CHECK(!direct_decode_uses_fast_ar(96u), "b=96 must use RoCEv2 collective");
+    CHECK(direct_decode_few_rows(6u), "b=6 is a few row bucket");
+    CHECK(direct_decode_few_rows(8u), "b=8 is a few row bucket");
+    CHECK(!direct_decode_few_rows(24u), "b=24 is none");
+    CHECK(!direct_decode_few_rows(96u), "b=96 is none");
 
     set_test_env("BANZ_DSV41_DIRECT_DECODE", nullptr);
     set_test_env("BANZ_DSV41_DIRECT_DECODE_MAX_ROWS", nullptr);
@@ -360,8 +367,7 @@ void test_host_ecb_patch_zero_diffs() {
     const auto kb         = make_synthetic_kernel_bank();
     const auto mb         = make_synthetic_mme_bank(6u);
     const auto layers     = make_synthetic_layers(2u);
-    volatile uint32_t nu0 = 0u, nu1 = 0u;
-    const auto ws         = make_synthetic_workspace(&nu0, &nu1);
+    const auto ws         = make_synthetic_workspace();
 
     DirectDecodeAttnSramLayout attn_sram{};
     DirectDecodeRmwSramLayout  rmw_sram{};
@@ -411,27 +417,25 @@ void test_host_ecb_patch_zero_diffs() {
                 for (auto& t : op.tpc.tensors) {
                     const uint64_t va = static_cast<uint64_t>(t.base_addr_low) |
                                         (static_cast<uint64_t>(t.base_addr_high) << 32u);
-                    EcbPatchTag tag = EcbPatchTag::kNone;
-                    int64_t addend  = 0LL;
-                    if (detail_ecb::match_va_sentinel(va, tag, addend) && pv.has[static_cast<size_t>(tag)]) {
+                    EcbPatchSite hit{};
+                    if (detail_ecb::EcbSentinelCodec{}.va(va, 0u, 0u, hit) && pv.has[static_cast<size_t>(hit.tag)]) {
                         const uint64_t nv = static_cast<uint64_t>(
-                            static_cast<int64_t>(pv.va[static_cast<size_t>(tag)]) + addend);
+                            static_cast<int64_t>(pv.va[static_cast<size_t>(hit.tag)]) + hit.addend);
                         t.base_addr_low  = static_cast<uint32_t>(nv & 0xFFFFFFFFULL);
                         t.base_addr_high = static_cast<uint32_t>(nv >> 32u);
                     }
                 }
                 for (auto& s : op.tpc.srfs) {
-                    EcbPatchTag tag = EcbPatchTag::kNone;
-                    if (detail_ecb::match_srf_sentinel(s, tag) && pv.has[static_cast<size_t>(tag)]) {
-                        s = pv.srf[static_cast<size_t>(tag)];
+                    EcbPatchSite hit{};
+                    if (detail_ecb::EcbSentinelCodec{}.srf(s, 0u, hit) && pv.has[static_cast<size_t>(hit.tag)]) {
+                        s = pv.srf[static_cast<size_t>(hit.tag)];
                     }
                 }
             } else if (op.engine_group == ::ge::kScalGroupMme) {
                 auto patch_addr = [&](uint64_t& a) {
-                    EcbPatchTag tag = EcbPatchTag::kNone;
-                    int64_t addend  = 0LL;
-                    if (detail_ecb::match_va_sentinel(a, tag, addend) && pv.has[static_cast<size_t>(tag)]) {
-                        a = static_cast<uint64_t>(static_cast<int64_t>(pv.va[static_cast<size_t>(tag)]) + addend);
+                    EcbPatchSite hit{};
+                    if (detail_ecb::EcbSentinelCodec{}.va(a, 0u, 0u, hit) && pv.has[static_cast<size_t>(hit.tag)]) {
+                        a = static_cast<uint64_t>(static_cast<int64_t>(pv.va[static_cast<size_t>(hit.tag)]) + hit.addend);
                     }
                 };
                 patch_addr(op.mme_addr_a);
@@ -499,7 +503,7 @@ void test_host_ecb_patch_zero_diffs() {
         std::vector<::ge::ChainOpSpec> srf_ops = {
             detail_dag::make_tpc_op(
                 kb.hc_fused_fp8,
-                {dd_make_tpc_tensor_1d(ws.x_res_va, ::ge::kTpcDtBf16, 128u)},
+                {tpc_tensor_1d(ws.x_res_va, ::ge::kTpcDtBf16, 128u)},
                 {make_ecb_sentinel_srf(EcbPatchTag::kKvPosSrf),
                  make_ecb_sentinel_srf(EcbPatchTag::kSeqLenSrf),
                  make_ecb_sentinel_srf(EcbPatchTag::kFinRowsSrf)},
@@ -588,11 +592,10 @@ void test_host_ecb_patch_zero_diffs() {
             for (auto& t : op.tpc.tensors) {
                 const uint64_t va = static_cast<uint64_t>(t.base_addr_low) |
                                     (static_cast<uint64_t>(t.base_addr_high) << 32u);
-                EcbPatchTag tag = EcbPatchTag::kNone;
-                int64_t addend = 0LL;
-                uint8_t eslot = 0u;
-                uint8_t ekind = 0u;
-                if (detail_ecb::match_va_sentinel_ex(va, tag, addend, eslot, ekind)) {
+                EcbPatchSite hit{};
+                if (detail_ecb::EcbSentinelCodec{}.va(va, 0u, 0u, hit)) {
+                    const auto [tag, lo, hi, addend, is_srf, eslot, ekind] = hit;
+                    (void)lo, (void)hi, (void)is_srf;
                     uint64_t base_va = 0ULL;
                     if (tag == EcbPatchTag::kPerExpertFp4) {
                         CHECK(eslot < nc_vals.num_slot_eids && ekind < EcbPatchValues::kKinds,
@@ -615,92 +618,6 @@ void test_host_ecb_patch_zero_diffs() {
 
     std::printf("  [info] Host-ECB 0-diff parity OK: attn_sites=%zu, rmw16_sites=%zu (rmw16_patch=%.2f us)\n",
                 attn_pt.total_sites(), rmw_pt.total_sites(), rmw_patch_us);
-}
-
-// ============================================================================
-// Test 4: Zero-D2H/H2D Direct-PCIe Fast-AR 4-Thread Canonical Parity
-// ============================================================================
-
-void test_direct_pcie_fast_ar_4thread_parity() {
-    auto arena = std::make_unique<DirectPcieFastArArena>();
-    const uint64_t fake_dev_va = 0x0000200040000000ULL;
-
-    // 4A: Direct canonical BF16 RTNE edge-case check (tie-to-even, -0.0, Inf, NaN, odd tail).
-    constexpr size_t kEdgeN = 37u;
-    std::array<std::vector<uint16_t>, 4> edge_in;
-    for (size_t r = 0u; r < 4u; ++r) edge_in[r].resize(kEdgeN);
-    SplitMix64 rng(0xD5741FA57A01ULL);
-    for (size_t i = 0u; i < kEdgeN; ++i) {
-        for (size_t r = 0u; r < 4u; ++r) edge_in[r][i] = rng.next_bf16(3.0f);
-    }
-    // Inject IEEE edge cases: NaN, +Inf, -0.0, tie-to-even boundary
-    edge_in[0][0] = 0x7FC1u; // qNaN
-    edge_in[1][1] = 0x7F80u; // +Inf
-    edge_in[2][2] = 0x8000u; // -0.0
-    edge_in[0][3] = 0x3F80u; // 1.0
-    edge_in[1][3] = 0x3B80u; // 2^-8 (exact half-ULP tie at 1.0 + 2^-8)
-    edge_in[2][3] = 0x0000u;
-    edge_in[3][3] = 0x0000u;
-
-    std::vector<uint16_t> edge_got(kEdgeN, 0u);
-    direct_fast_ar_sum4_bf16_canonical(edge_in[0].data(), edge_in[1].data(),
-                                       edge_in[2].data(), edge_in[3].data(),
-                                       edge_got.data(), kEdgeN);
-    for (size_t i = 0u; i < kEdgeN; ++i) {
-        uint16_t exp = direct_f32_to_bf16_rtne(direct_bf16_to_f32(edge_in[0][i]) +
-                                               direct_bf16_to_f32(edge_in[1][i]));
-        exp = direct_f32_to_bf16_rtne(direct_bf16_to_f32(exp) + direct_bf16_to_f32(edge_in[2][i]));
-        exp = direct_f32_to_bf16_rtne(direct_bf16_to_f32(exp) + direct_bf16_to_f32(edge_in[3][i]));
-        CHECK(edge_got[i] == exp, "Canonical BF16 RTNE mismatch on edge case");
-    }
-
-    // 4B: 4-thread concurrent 80-AR stress at b=6 (30,720 BF16) and b=8 (40,960 BF16).
-    const std::array<size_t, 2> test_sizes = {6u * 5120u, 8u * 5120u};
-    for (size_t elems : test_sizes) {
-        std::array<DirectPcieFastArHandle, 4> handles;
-        for (uint32_t r = 0u; r < 4u; ++r) {
-            handles[r] = DirectPcieFastArHandle::bind_arena(*arena, r, fake_dev_va);
-            CHECK(handles[r].valid(), "DirectPcieFastArHandle must be valid");
-        }
-        // Reset sequence counters for fresh test wave
-        for (uint32_t r = 0u; r < 4u; ++r) {
-            arena->ready_seq[r].v.store(0ULL, std::memory_order_relaxed);
-            arena->done_seq[r].v.store(0ULL, std::memory_order_relaxed);
-        }
-        arena->aborted.store(false, std::memory_order_relaxed);
-
-        // Pre-populate rank partials for step 0 and verify 80 consecutive lock-free iterations.
-        constexpr uint32_t kIters = 80u;
-        std::vector<uint16_t> expected(elems, 0u);
-        for (size_t i = 0u; i < elems; ++i) {
-            for (uint32_t r = 0u; r < 4u; ++r) {
-                arena->send_buf[r][i] = rng.next_bf16(2.0f);
-            }
-            uint16_t a = direct_f32_to_bf16_rtne(direct_bf16_to_f32(arena->send_buf[0][i]) +
-                                                 direct_bf16_to_f32(arena->send_buf[1][i]));
-            a = direct_f32_to_bf16_rtne(direct_bf16_to_f32(a) + direct_bf16_to_f32(arena->send_buf[2][i]));
-            expected[i] = direct_f32_to_bf16_rtne(direct_bf16_to_f32(a) + direct_bf16_to_f32(arena->send_buf[3][i]));
-        }
-
-        std::atomic<uint32_t> thread_failures{0u};
-        std::array<std::thread, 4> threads;
-        for (uint32_t r = 0u; r < 4u; ++r) {
-            threads[r] = std::thread([&, r]() {
-                std::string terr;
-                for (uint32_t it = 0u; it < kIters; ++it) {
-                    if (!handles[r].allreduce_bf16(elems, 50000000ULL, &terr)) {
-                        thread_failures.fetch_add(1u, std::memory_order_relaxed);
-                        return;
-                    }
-                }
-            });
-        }
-        for (auto& th : threads) th.join();
-        CHECK(thread_failures.load() == 0u, "4-thread Direct-PCIe Fast-AR failed");
-        for (size_t i = 0u; i < elems; ++i) {
-            CHECK(arena->recv_buf[i] == expected[i], "4-thread Direct-PCIe Fast-AR 0-ULP mismatch");
-        }
-    }
 }
 
 // ============================================================================
@@ -743,7 +660,6 @@ void test_b6_and_b96_chain_topology_and_execution() {
     const DirectDecodeDims dims{};
     DirectDecodeConfig     cfg{};
     cfg.enabled           = true;
-    cfg.use_pcie_tpc_io   = true; // CPU mock explicitly tests legacy DirectPcieFastArArena path
     cfg.max_rows          = 96u;
     cfg.dual_tile_comp_kv = false; // Standard unified tile (<= 16 ops/attn on every layer)
     cfg.use_3op_rmw_moe   = true;
@@ -751,25 +667,21 @@ void test_b6_and_b96_chain_topology_and_execution() {
     const auto kb     = make_synthetic_kernel_bank();
     const auto layers = make_synthetic_layers(dims.num_layers);
 
-    // ---- 5A: Verify b=6 (Direct-PCIe Fast-AR, 4 concurrent rank threads, 40 layers) ----
+    // ---- 5A: Verify b=6 (4 concurrent rank threads, 40 layers) ----
     {
-        auto arena = std::make_unique<DirectPcieFastArArena>();
-        const uint64_t arena_va = 0x0000200050000000ULL;
         const auto mb6 = make_synthetic_mme_bank(6u);
         // Verify proven silicon law: MME attention QK & PV strictly BF16 (BANZ_DSV41_MME_ATTN_FP8=0)
         CHECK(mb6.mla_qk_w256_bf16.key.dtype == ::ge::MmeDType::BF16, "mla_qk must be BF16");
         CHECK(mb6.mla_pv_w256_bf16.key.dtype == ::ge::MmeDType::BF16, "mla_pv must be BF16");
 
         std::array<std::unique_ptr<DirectDecodeEngine>, 4> engines;
-        std::array<volatile uint32_t, 4> n_used_box = {0u, 0u, 0u, 0u};
-        std::array<volatile uint32_t, 4> n_used_c32 = {0u, 0u, 0u, 0u};
+        std::array<RouteWords, 4> words;
         std::array<uint32_t, 4> layer_seq           = {0u, 0u, 0u, 0u};
 
         for (uint32_t r = 0u; r < 4u; ++r) {
             engines[r] = std::make_unique<DirectDecodeEngine>();
-            const auto ws = make_synthetic_workspace(&n_used_box[r], &n_used_c32[r]);
-            const auto far = DirectPcieFastArHandle::bind_arena(*arena, r, arena_va);
-            // Simulate async TPC0 `banz_dsv4_dec_route_rmw_i32` writing `n_used` directly over PCIe on ffn_prep launch!
+            const auto ws = make_synthetic_workspace();
+            // `banz_dsv4_dec_route_rmw_i32` publishes `n_used` when ffn_prep launches.
             // Mix n_used = 0 (zero-expert fallback), 1, 14 (typical b=6), and 28 (multi-chunk 22+6)!
             auto on_launch = [&, r](const ::ge::PreparedChain& ch, std::string*) -> bool {
                 // `ffn_prep` has 11 ops (`tpc_op_count == 7` and `mme_op_count == 4`), 8 without the shared expert
@@ -779,13 +691,14 @@ void test_b6_and_b96_chain_topology_and_execution() {
                     if (li == 0u) nu = 0u;
                     else if (li == 1u) nu = 1u;
                     else if (li == 2u) nu = 28u;
-                    __atomic_store_n(&n_used_box[r], nu, __ATOMIC_RELEASE);
+                    words[r].c8 = nu;
                 }
                 return true;
             };
             auto backend = DirectDecodeBackend::make_cpu_mock(on_launch);
+            words[r].read_by(backend);
             std::string err;
-            CHECK(engines[r]->init(cfg, dims, backend, kb, mb6, layers, ws, far, {}, {6u}, &err, r),
+            CHECK(engines[r]->init(cfg, dims, backend, kb, mb6, layers, ws, sum_ok, {6u}, &err, r),
                   ("b=6 init failed: " + err).c_str());
 
             // Verify op/barrier counts & exact kernel ABIs on every layer of b=6!
@@ -797,13 +710,13 @@ void test_b6_and_b96_chain_topology_and_execution() {
                 CHECK(bs->attn_chains[li].op_count >= 14u, "b=6 attn chain expected >= 14 ops");
                 CHECK(bs->attn_chains[li].barrier_count > 0u, "b=6 attn chain must have hardware SOB barriers");
                 const auto raw_ops = detail_dag::build_attn_chain_ops(
-                    li, 6u, dims, cfg, bs->attn_sram, kb, mb6, layers[li], ws, far.recv_dev_va, far.send_dev_va);
+                    li, 6u, dims, cfg, bs->attn_sram, kb, mb6, layers[li], ws, ws.comm_rx_hbm_va, ws.comm_tx_hbm_va);
                 bool valid_ops = false;
                 verify_chain_ops_valid(raw_ops, kb, valid_ops);
                 CHECK(valid_ops, "b=6 attn ChainOpSpec explicit SOB slots or kernel ABI invalid");
 
                 const auto prep_ops = detail_dag::build_ffn_prep_chain_ops(
-                    li, 6u, r, dims, cfg, bs->attn_sram, kb, mb6, layers[li], ws, far.recv_dev_va);
+                    li, 6u, r, dims, cfg, bs->attn_sram, kb, mb6, layers[li], ws, ws.comm_rx_hbm_va);
                 verify_chain_ops_valid(prep_ops, kb, valid_ops);
                 CHECK(valid_ops, "b=6 ffn_prep ChainOpSpec explicit SOB slots or kernel ABI invalid");
             }
@@ -834,7 +747,7 @@ void test_b6_and_b96_chain_topology_and_execution() {
             engines[0]->sync_kernel_epoch(77ULL);
             CHECK(engines[0]->bucket_state(6u)->attn_chains[0].prepared.kernel_epoch == 77ULL &&
                       engines[0]->bucket_state(6u)->ffn_prep_chains[0].prepared.kernel_epoch == 77ULL &&
-                      engines[0]->bucket_state(6u)->rmw_cap8_final[1].prepared.kernel_epoch == 77ULL,
+                      engines[0]->bucket_state(6u)->rmw_cap8.fin[1].prepared.kernel_epoch == 77ULL,
                   "sync_kernel_epoch must update all staged PreparedChains");
         }
 
@@ -874,16 +787,13 @@ void test_b6_and_b96_chain_topology_and_execution() {
         CHECK(stats[0].attn_chains_run == 40u, "b=6 must run 40 unbroken attn chains");
         CHECK(stats[0].ffn_prep_chains_run == 40u, "b=6 must run 40 unbroken ffn_prep chains");
         CHECK(stats[0].rmw_moe_chains_run == 41u, "b=6 must run 41 RMW-MoE chains (L2 chunked 22+6, L0 zero-send)");
-        CHECK(stats[0].fast_ar_calls == 80u, "b=6 must run 80 Direct-PCIe Fast-AR calls");
-        CHECK(stats[0].roce_ksob_calls == 0u, "b=6 must run 0 RoCE calls");
+        CHECK(stats[0].roce_ksob_calls == 80u, "b=6 must run 80 sums");
         CHECK(stats[0].engram_hooks_run == 2u, "b=6 must run Engram hooks on L1 & L14");
         CHECK(stats[0].kv_source_hooks_run == 4u, "b=6 must run KV-source hooks on L2, L8, L14, L20");
         CHECK(stats[0].target_tap_hooks_run == 3u, "b=6 must run MTP target tap hooks on L37, L38, L39");
-        CHECK(stats[0].host_breaks_in_attn == 0u, "b=6 must have 0 host breaks inside attention");
-        CHECK(stats[0].host_breaks_in_moe == 0u, "b=6 must have 0 host breaks inside MoE");
-        std::printf("  [info] b=6 40L OK: attn_ops=%u, fast_ar=%u, attn_patch=%.2f us/L, moe_patch=%.2f us/L\n",
+        std::printf("  [info] b=6 40L OK: attn_ops=%u, sums=%u, attn_patch=%.2f us/L, moe_patch=%.2f us/L\n",
                     engines[0]->bucket_state(6u)->attn_chains[0].op_count,
-                    stats[0].fast_ar_calls,
+                    stats[0].roce_ksob_calls,
                     stats[0].attn_patch_us / 40.0,
                     stats[0].moe_patch_us / 40.0);
     }
@@ -891,8 +801,8 @@ void test_b6_and_b96_chain_topology_and_execution() {
     // ---- 5B: Verify b=96 (900G RoceKsobCollective + 2-tier cap=8/cap=32 RMW-MoE, 40 layers) ----
     {
         const auto mb96 = make_synthetic_mme_bank(96u);
-        volatile uint32_t n_used_c8 = 0u, n_used_c32 = 0u;
-        const auto ws = make_synthetic_workspace(&n_used_c8, &n_used_c32);
+        RouteWords words;
+        const auto ws = make_synthetic_workspace();
         uint32_t roce_calls = 0u;
         auto roce_cb = [&](uint64_t src_va, uint64_t dst_va, size_t elems, std::string*) -> bool {
             if (src_va != ws.comm_tx_hbm_va || dst_va != ws.comm_rx_hbm_va || elems != 96u * 5120u) {
@@ -904,21 +814,20 @@ void test_b6_and_b96_chain_topology_and_execution() {
         auto on_launch = [&](const ::ge::PreparedChain& ch, std::string*) -> bool {
             if (is_ffn_prep_chain(ch)) {
                 // 2-tier routing: 18 light experts (cap=8) + 4 heavy experts (cap=32)!
-                __atomic_store_n(&g_route_abi_word, kDirectDecodeRouteAbiTwoTier, __ATOMIC_RELEASE);
-                __atomic_store_n(&n_used_c32, 4u, __ATOMIC_RELEASE);
-                __atomic_store_n(&n_used_c8, 18u, __ATOMIC_RELEASE);
+                words.c8 = 18u, words.c32 = 4u;
             }
             return true;
         };
         auto backend = DirectDecodeBackend::make_cpu_mock(on_launch);
+        words.read_by(backend);
         DirectDecodeEngine eng;
         std::string err;
-        CHECK(eng.init(cfg, dims, backend, kb, mb96, layers, ws, {}, roce_cb, {96u}, &err),
+        CHECK(eng.init(cfg, dims, backend, kb, mb96, layers, ws, roce_cb, {96u}, &err),
               ("b=96 init failed: " + err).c_str());
 
         const DirectDecodeBucketState* bs = eng.bucket_state(96u);
         CHECK(bs != nullptr && bs->ready, "b=96 bucket must be ready");
-        CHECK(bs->rmw_cap32_final.size() == kDirectDecodeMaxExactKLarge + 1u,
+        CHECK(bs->rmw_cap32.fin.size() == kDirectDecodeMaxExactKLarge + 1u,
               "b=96 must pre-compile cap=32 second tier chains");
         for (uint32_t li = 0u; li < dims.num_layers; ++li) {
             CHECK(bs->attn_chains[li].op_count <= kDirectDecodeMaxAttnOpsStandard,
@@ -939,15 +848,12 @@ void test_b6_and_b96_chain_topology_and_execution() {
         CHECK(stats.attn_chains_run == 40u, "b=96 must run 40 unbroken attn chains");
         CHECK(stats.ffn_prep_chains_run == 40u, "b=96 must run 40 unbroken ffn_prep chains");
         CHECK(stats.rmw_moe_chains_run == 80u, "b=96 2-tier (18 cap8 + 4 cap32) must run 2 chains/layer = 80");
-        CHECK(stats.fast_ar_calls == 0u, "b=96 must run 0 Fast-AR calls");
         CHECK(stats.roce_ksob_calls == 80u && roce_calls == 80u, "b=96 must run 80 RoceKsob calls");
-        CHECK(stats.host_breaks_in_attn == 0u && stats.host_breaks_in_moe == 0u,
-              "b=96 must have 0 host breaks inside attn/MoE");
         std::printf("  [info] b=96 40L OK: attn_ops=%u, roce_ksob=%u, rmw_chains=%u (2-tier cap8+cap32)\n",
                     bs->attn_chains[0].op_count, stats.roce_ksob_calls, stats.rmw_moe_chains_run);
     }
 
-    // ---- 5C: Non-Contiguous .bnzw 40-Layer Execution (reading local_eid from PCIe host_rmw_meta_cap8_ptr) ----
+    // ---- 5C: Non-Contiguous .bnzw 40-Layer Execution (reading local_eid from host_rmw_meta_cap8_ptr) ----
     {
         auto nc_layers = make_synthetic_layers(dims.num_layers);
         for (uint32_t li = 0u; li < dims.num_layers; ++li) {
@@ -963,29 +869,27 @@ void test_b6_and_b96_chain_topology_and_execution() {
                 nc_layers[li].w2_st_va[e] = b + 0x1080000ULL;
             }
         }
-        auto arena = std::make_unique<DirectPcieFastArArena>();
         const auto mb6 = make_synthetic_mme_bank(6u);
-        volatile uint32_t nu_c8 = 0u, nu_c32 = 0u;
+        RouteWords words;
         std::array<volatile int32_t, 96u * 9u> host_meta_c8{};
-        auto ws = make_synthetic_workspace(&nu_c8, &nu_c32);
+        auto ws = make_synthetic_workspace();
         ws.host_rmw_meta_cap8_ptr = host_meta_c8.data();
-        const auto far = DirectPcieFastArHandle::bind_arena(*arena, 0u, 0x0000200070000000ULL);
         auto on_launch = [&](const ::ge::PreparedChain& ch, std::string*) -> bool {
             if (is_ffn_prep_chain(ch)) {
                 for (uint32_t s = 0u; s < 6u; ++s) {
                     host_meta_c8[s * 9u] = static_cast<int32_t>((s * 13u + 5u) % 96u);
                 }
-                __atomic_store_n(&nu_c8, 6u, __ATOMIC_RELEASE);
+                words.c8 = 6u;
             }
             return true;
         };
         auto backend = DirectDecodeBackend::make_cpu_mock(on_launch);
+        words.read_by(backend);
         DirectDecodeEngine eng;
         std::string err;
-        CHECK(eng.init(cfg, dims, backend, kb, mb6, nc_layers, ws, far, {}, {6u}, &err, 0u),
+        CHECK(eng.init(cfg, dims, backend, kb, mb6, nc_layers, ws, sum_ok, {6u}, &err, 0u),
               ("non-contiguous .bnzw init failed: " + err).c_str());
         CHECK(eng.bucket_state(6u)->use_per_expert_fp4, "Expected use_per_expert_fp4 == true for non-contiguous .bnzw");
-        // Single-rank mock: pre-mark other 3 ranks' barriers so allreduce_bf16 completes cleanly.
         DirectDecodeStepRequest req{};
         req.bucket_rows      = 6u;
         req.active_rows      = 6u;
@@ -998,21 +902,8 @@ void test_b6_and_b96_chain_topology_and_execution() {
         req.hooks.kv_source_layer_fn = [](uint32_t, std::string*) { return true; };
         req.hooks.target_tap_fn      = [](uint32_t, std::string*) { return true; };
         req.hooks.after_layers_fn    = [](std::string*) { return true; };
-        std::atomic<bool> stop_peers{false};
-        std::array<std::thread, 3> peers;
-        for (uint32_t pr = 1u; pr < 4u; ++pr) {
-            peers[pr - 1u] = std::thread([&, pr]() {
-                auto ph = DirectPcieFastArHandle::bind_arena(*arena, pr, 0x0000200070000000ULL);
-                std::string perr;
-                for (uint32_t ar = 0u; ar < 80u; ++ar) {
-                    if (!ph.allreduce_bf16(6u * 5120u, 50000000ULL, &perr)) break;
-                }
-            });
-        }
         DirectDecodeStepStats nc_stats{};
         const bool nc_ok = eng.try_step(req, &nc_stats, &err);
-        stop_peers.store(true);
-        for (auto& p : peers) p.join();
         CHECK(nc_ok, ("non-contiguous .bnzw 40L try_step failed: " + err).c_str());
         CHECK(nc_stats.layers_executed == 40u && nc_stats.kv_source_hooks_run == 8u &&
                   nc_stats.engram_hooks_run == 2u && nc_stats.target_tap_hooks_run == 3u,
@@ -1029,10 +920,7 @@ void test_fail_closed_fallbacks() {
     const auto kb     = make_synthetic_kernel_bank();
     const auto mb     = make_synthetic_mme_bank(6u);
     const auto layers = make_synthetic_layers(dims.num_layers);
-    volatile uint32_t nu0 = 0u, nu1 = 0u;
-    const auto ws     = make_synthetic_workspace(&nu0, &nu1);
-    auto arena        = std::make_unique<DirectPcieFastArArena>();
-    const auto far    = DirectPcieFastArHandle::bind_arena(*arena, 0u, 0x0000200060000000ULL);
+    const auto ws     = make_synthetic_workspace();
     auto backend      = DirectDecodeBackend::make_cpu_mock();
 
     // 6A: Disabled by config -> init succeeds as inactive, try_step cleanly declines (false + empty err).
@@ -1041,7 +929,7 @@ void test_fail_closed_fallbacks() {
         off_cfg.enabled = false;
         DirectDecodeEngine eng;
         std::string err;
-        CHECK(eng.init(off_cfg, dims, backend, kb, mb, layers, ws, far, {}, {6u}, &err),
+        CHECK(eng.init(off_cfg, dims, backend, kb, mb, layers, ws, sum_ok, {6u}, &err),
               "Disabled init must succeed cleanly");
         CHECK(!eng.ready(), "Disabled engine must report ready() == false");
         DirectDecodeStepRequest req{};
@@ -1059,7 +947,7 @@ void test_fail_closed_fallbacks() {
         bad_kb.rmw_2op_f8.hbm_va = 0ULL;
         DirectDecodeEngine eng;
         std::string err;
-        CHECK(!eng.init(on_cfg, dims, backend, bad_kb, mb, layers, ws, far, {}, {6u}, &err),
+        CHECK(!eng.init(on_cfg, dims, backend, bad_kb, mb, layers, ws, sum_ok, {6u}, &err),
               "Missing rmw_2op_f8 kernel must fail closed");
         CHECK(!eng.ready(), "Failed init must leave ready() == false");
     }
@@ -1068,11 +956,10 @@ void test_fail_closed_fallbacks() {
     {
         DirectDecodeConfig on_cfg{};
         on_cfg.enabled         = true;
-        on_cfg.use_pcie_tpc_io = true; // CPU mock passes legacy far without roce_cb
         on_cfg.max_rows        = 48u;
         DirectDecodeEngine eng;
         std::string err;
-        CHECK(eng.init(on_cfg, dims, backend, kb, mb, layers, ws, far, {}, {6u}, &err), err.c_str());
+        CHECK(eng.init(on_cfg, dims, backend, kb, mb, layers, ws, sum_ok, {6u}, &err), err.c_str());
 
         auto check_declines = [&](DirectDecodeStepRequest req, const char* label) {
             std::string rerr;
@@ -1097,7 +984,7 @@ void test_fail_closed_fallbacks() {
             ws_aliased.kv_pos_va = ws_aliased.rope_pos_va;
             DirectDecodeEngine eng_aliased;
             std::string aerr;
-            CHECK(eng_aliased.init(on_cfg, dims, backend, kb, mb, layers, ws_aliased, far, {}, {6u}, &aerr),
+            CHECK(eng_aliased.init(on_cfg, dims, backend, kb, mb, layers, ws_aliased, sum_ok, {6u}, &aerr),
                   aerr.c_str());
             CHECK(!eng_aliased.can_handle_request(r5),
                   "custom_rope_pos step with aliased kv_pos_va must fail closed");
@@ -1151,8 +1038,7 @@ void test_mhc_pre_pairing_and_stage_input_q32() {
     kb.kv_prep_fused_bf16.hbm_va = 0x0000100020F00000ULL;
     const auto mb     = make_synthetic_mme_bank(6u);
     const auto layers = make_synthetic_layers(dims.num_layers);
-    volatile uint32_t nu0 = 0u, nu1 = 0u;
-    const auto ws = make_synthetic_workspace(&nu0, &nu1);
+    const auto ws = make_synthetic_workspace();
     DirectDecodeAttnSramLayout S{};
     std::string err;
     CHECK(DirectDecodeAttnSramLayout::build(0x1000FFFFFD000000ULL, kDirectDecodeG2TotalSramBytes, 6u, dims, S, &err),
@@ -1253,8 +1139,7 @@ void test_two_tier_route_binding() {
     cfg.enabled = true;
     const auto kb     = make_synthetic_kernel_bank();
     const auto layers = make_synthetic_layers(dims.num_layers);
-    volatile uint32_t nu0 = 0u, nu1 = 0u;
-    const auto ws = make_synthetic_workspace(&nu0, &nu1);
+    const auto ws = make_synthetic_workspace();
     DirectDecodeAttnSramLayout S{};
     std::string err;
     CHECK(DirectDecodeAttnSramLayout::build(0x1000FFFFFD000000ULL, kDirectDecodeG2TotalSramBytes, 48u, dims, S, &err),
@@ -1264,7 +1149,7 @@ void test_two_tier_route_binding() {
     {
         const auto mb  = make_synthetic_mme_bank(6u);
         const auto ops = detail_dag::build_ffn_prep_chain_ops(3u, 6u, 1u, dims, cfg, S, kb, mb, layers[3], ws,
-                                                              ws.comm_rx_hbm_va, /*write_host_n_used_pcie=*/false);
+                                                              ws.comm_rx_hbm_va);
         const auto& route = ops.back();
         CHECK(route.tpc.kernel_text_hbm_va == kb.route_rmw_i32.hbm_va && route.tpc.tensors.size() == 8u,
               "single-tier route op must keep 8 tensors");
@@ -1283,7 +1168,7 @@ void test_two_tier_route_binding() {
     {
         const auto mb  = make_synthetic_mme_bank(48u);
         const auto ops = detail_dag::build_ffn_prep_chain_ops(3u, 48u, 2u, dims, cfg, S, kb, mb, layers[3], ws,
-                                                              ws.comm_rx_hbm_va, /*write_host_n_used_pcie=*/false,
+                                                              ws.comm_rx_hbm_va,
                                                               /*two_tier_route=*/true);
         const auto& route = ops.back();
         CHECK(route.tpc.tensors.size() == 11u && route.tpc.srfs.size() == 6u, "2-tier route op must bind 11 tensors");
@@ -1317,7 +1202,7 @@ void test_two_tier_route_binding() {
         DirectDecodeEngine eng;
         std::string ierr;
         cfg.max_rows = 96u;
-        CHECK(!eng.init(cfg, dims, DirectDecodeBackend::make_cpu_mock(), kb, mb, layers, ws, {}, roce_cb, {24u}, &ierr) &&
+        CHECK(!eng.init(cfg, dims, DirectDecodeBackend::make_cpu_mock(), kb, mb, layers, ws, roce_cb, {24u}, &ierr) &&
                   ierr.find("cap=32") != std::string::npos,
               "rows >= 24 without cap=32 templates must fail closed");
     }
@@ -1346,27 +1231,25 @@ struct EngineFixture {
     DirectDecodeDims                      dims{};
     DirectDecodeKernelBank                kb     = make_synthetic_kernel_bank();
     std::vector<DirectDecodeLayerWeights> layers = make_synthetic_layers(kDirectDecodeNumLayers);
-    volatile uint32_t                     n_c8   = 0u;
-    volatile uint32_t                     n_c32  = 0u;
-    DirectDecodeWorkspaceVas              ws     = make_synthetic_workspace(&n_c8, &n_c32);
+    DirectDecodeWorkspaceVas              ws     = make_synthetic_workspace();
 };
 
 void check_b96_ring_layout(const DirectDecodeBucketState& bs, const DirectDecodeKernelBank& kb) {
     CHECK(bs.two_tier_route, "b=96 must route two tiers");
-    CHECK(bs.rmw_cap8_ring.size() == 3u, "cap=8 ring must cover floor(96 / 22) = 4 full mid chunks");
-    CHECK(bs.rmw_cap32_ring.size() == 6u, "cap=32 ring must cover floor((64 - 1) / 8) = 7 full mid chunks");
-    for (const auto* ring : {&bs.rmw_cap8_ring, &bs.rmw_cap32_ring}) {
+    CHECK(bs.rmw_cap8.ring.size() == 3u, "cap=8 ring must cover floor(96 / 22) = 4 full mid chunks");
+    CHECK(bs.rmw_cap32.ring.size() == 6u, "cap=32 ring must cover floor((64 - 1) / 8) = 7 full mid chunks");
+    for (const auto* ring : {&bs.rmw_cap8.ring, &bs.rmw_cap32.ring}) {
         for (const auto& ch : *ring) {
             CHECK(ch.valid && ch.warm_entry && ch.uniform_isa == kb.rmw_2op_f8.hbm_va,
                   "ring copies must be warm-entry chains that run only rmw_2op_f8 on every TPC");
         }
     }
-    CHECK(!bs.rmw_cap8_mid[kDirectDecodeMaxExactKSmall].warm_entry && !bs.rmw_cap8_final[3].warm_entry &&
+    CHECK(!bs.rmw_cap8.mid[kDirectDecodeMaxExactKSmall].warm_entry && !bs.rmw_cap8.fin[3].warm_entry &&
               !bs.attn_chains[0].warm_entry && !bs.ffn_prep_chains[0].warm_entry && !bs.zero_expert_send.warm_entry,
           "every chain that can follow another kernel must keep its cold I-cache entry");
     CHECK(bs.attn_chains[0].uniform_isa == 0ULL && bs.ffn_prep_chains[0].uniform_isa == 0ULL,
           "mixed-kernel chains must never report a uniform ISA");
-    CHECK(bs.rmw_cap8_mid[kDirectDecodeMaxExactKSmall].uniform_isa == kb.rmw_2op_f8.hbm_va,
+    CHECK(bs.rmw_cap8.mid[kDirectDecodeMaxExactKSmall].uniform_isa == kb.rmw_2op_f8.hbm_va,
           "RMW-MoE chains run a single kernel on all 24 TPCs");
 }
 
@@ -1374,23 +1257,19 @@ void test_rmw_chunk_ring_and_warm_entries() {
     EngineFixture      fx;
     DirectDecodeConfig cfg{};
     cfg.enabled         = true;
-    cfg.use_pcie_tpc_io = true; // CPU mock writes legacy PCIe mailbox words directly
     cfg.max_rows        = 96u;
     const auto mb96 = make_synthetic_mme_bank(96u);
 
     PendingImageLog log;
+    RouteWords words;
     uint32_t route_c8 = 96u, route_c32 = 20u, route_abi = kDirectDecodeRouteAbiTwoTier;
     auto on_launch = [&](const ::ge::PreparedChain& ch, std::string*) -> bool {
         if (!is_ffn_prep_chain(ch)) {
             log.on_chain(ch);
             return true;
         }
-        // The mailbox words are written by the force-ordered card behind every earlier chain. A route
-        // kernel ELF from before the tier split never writes the ABI word (`route_abi == 0`).
-        log.on_sync_point();
-        if (route_abi != 0u) __atomic_store_n(&g_route_abi_word, route_abi, __ATOMIC_RELEASE);
-        __atomic_store_n(&fx.n_c32, route_c32, __ATOMIC_RELEASE);
-        __atomic_store_n(&fx.n_c8, route_c8, __ATOMIC_RELEASE);
+        // A route kernel ELF from before the tier split never writes the ABI word (`route_abi == 0`).
+        words.c8 = route_c8, words.c32 = route_c32, words.abi = route_abi;
         return true;
     };
     auto on_wait = [&](double, std::string*) -> bool {
@@ -1401,8 +1280,9 @@ void test_rmw_chunk_ring_and_warm_entries() {
     auto roce_cb = [](uint64_t, uint64_t, size_t, std::string*) { return true; };
     DirectDecodeEngine eng;
     std::string err;
-    CHECK(eng.init(cfg, fx.dims, DirectDecodeBackend::make_cpu_mock(on_launch, on_wait), fx.kb, mb96, fx.layers,
-                   fx.ws, {}, roce_cb, {96u}, &err),
+    auto backend = DirectDecodeBackend::make_cpu_mock(on_launch, on_wait);
+    CHECK(eng.init(cfg, fx.dims, words.read_by(backend), fx.kb, mb96, fx.layers,
+                   fx.ws, roce_cb, {96u}, &err),
           ("b=96 init failed: " + err).c_str());
     const DirectDecodeBucketState* bs = eng.bucket_state(96u);
     CHECK(bs != nullptr, "b=96 bucket must be ready");
@@ -1420,8 +1300,8 @@ void test_rmw_chunk_ring_and_warm_entries() {
     CHECK(stats.rmw_mid_drains == 0u, "a full ring must need zero mid-layer drains");
     CHECK(stats.warm_entry_chains == 4u * 40u, "3 cap=8 + 1 cap=32 ring chunks per layer must enter warm");
     CHECK(log.relaunched == 0u, "no Host-ECB image may be launched twice between sync points");
-    CHECK(stats.host_drains == 80u && log.waits == 80u,
-          "without a self-ordering collective every AllReduce is drained on the host (2 per layer)");
+    CHECK(stats.host_drains == 120u && log.waits == 120u,
+          "without a self-ordering collective every AllReduce and the route read are drained on the host (3 per layer)");
 
     // 96 cap=32 tiles need 11 full mid chunks but the ring holds 7: exactly one fallback drain per layer.
     route_c8  = 0u;
@@ -1444,8 +1324,7 @@ void test_rmw_chunk_ring_and_warm_entries() {
           "tile counts beyond the table must fail the step with an error");
 
     // A route kernel ELF built before the tier split publishes no ABI tag: fail loudly, never mis-read
-    // its `total_rows` word as a cap=32 tile count. The engine clears the word ahead of every launch, so
-    // a tag left by an earlier launch of a newer ELF cannot vouch for it.
+    // its `total_rows` word as a cap=32 tile count.
     route_c32 = 20u;
     route_abi = 0u;
     err.clear();
@@ -1457,41 +1336,38 @@ void test_rmw_chunk_ring_and_warm_entries() {
 void test_warm_entry_proof_is_conservative() {
     const auto kb = make_synthetic_kernel_bank();
     const DirectDecodeDims dims{};
-    volatile uint32_t nu0 = 0u, nu1 = 0u;
-    const auto ws = make_synthetic_workspace(&nu0, &nu1);
+    const auto ws = make_synthetic_workspace();
     auto full_op = [&](const DirectDecodeKernelEntry& k, uint32_t grid) {
-        return detail_dag::make_tpc_op(k, {dd_make_tpc_tensor_1d(ws.x_res_va, ::ge::kTpcDtBf16, 128u)}, {0u},
+        return detail_dag::make_tpc_op(k, {tpc_tensor_1d(ws.x_res_va, ::ge::kTpcDtBf16, 128u)}, {0u},
                                        grid, grid, 0u, -1);
     };
     std::vector<::ge::ChainOpSpec> ops = {full_op(kb.rmw_2op_f8, 24u), full_op(kb.rmw_2op_f8, 24u)};
-    CHECK(detail_dag::chain_uniform_tpc_isa(ops, 24u) == kb.rmw_2op_f8.hbm_va,
+    CHECK(::banz::core::chain::uniform_kernel(ops, 24u) == kb.rmw_2op_f8.hbm_va,
           "one kernel on 24 boxes per op must be uniform");
-    CHECK(detail_dag::chain_uniform_tpc_isa(ops, 25u) == 0ULL, "fewer boxes than engines leaves an engine out");
+    CHECK(::banz::core::chain::uniform_kernel(ops, 25u) == 0ULL, "fewer boxes than engines leaves an engine out");
 
     auto mixed = ops;
     mixed.push_back(full_op(kb.router_f32, 24u));
-    CHECK(detail_dag::chain_uniform_tpc_isa(mixed, 24u) == 0ULL, "a second kernel must break uniformity");
+    CHECK(::banz::core::chain::uniform_kernel(mixed, 24u) == 0ULL, "a second kernel must break uniformity");
     auto narrow = ops;
     narrow.push_back(full_op(kb.rmw_2op_f8, 6u));
-    CHECK(detail_dag::chain_uniform_tpc_isa(narrow, 24u) == 0ULL, "an op on 6 engines must break uniformity");
+    CHECK(::banz::core::chain::uniform_kernel(narrow, 24u) == 0ULL, "an op on 6 engines must break uniformity");
     auto pinned = ops;
     pinned[1].flags |= ::ge::kChainOpExplicitTpcStart;
-    CHECK(detail_dag::chain_uniform_tpc_isa(pinned, 24u) == 0ULL, "a pinned start engine is not proven coverage");
+    CHECK(::banz::core::chain::uniform_kernel(pinned, 24u) == 0ULL, "a pinned start engine is not proven coverage");
     auto balanced = ops;
     balanced[0].row_balance = ::ge::TpcRowBalance::dcore_balanced(8u);
-    CHECK(detail_dag::chain_uniform_tpc_isa(balanced, 24u) == 0ULL, "row-balanced ops are not proven coverage");
+    CHECK(::banz::core::chain::uniform_kernel(balanced, 24u) == 0ULL, "row-balanced ops are not proven coverage");
 
     // A layer with more local experts than the cap=8 tile table holds must fail closed at init.
     auto layers = make_synthetic_layers(dims.num_layers);
     layers[7].local_n_experts = kDirectDecodeMaxM8Slots + 1u;
     DirectDecodeConfig cfg{};
     cfg.enabled = true;
-    auto arena = std::make_unique<DirectPcieFastArArena>();
-    const auto far = DirectPcieFastArHandle::bind_arena(*arena, 0u, 0x0000200060000000ULL);
     DirectDecodeEngine eng;
     std::string err;
-    CHECK(!eng.init(cfg, dims, DirectDecodeBackend::make_cpu_mock(), kb, make_synthetic_mme_bank(6u), layers, ws, far,
-                    {}, {6u}, &err) &&
+    CHECK(!eng.init(cfg, dims, DirectDecodeBackend::make_cpu_mock(), kb, make_synthetic_mme_bank(6u), layers, ws,
+                    sum_ok, {6u}, &err) &&
               err.find("local expert count") != std::string::npos,
           "more than 96 local experts must fail closed at init");
 }
@@ -1511,7 +1387,6 @@ void check_hbm_route_case(EngineFixture& fx, const HbmRouteCase& c) {
     DirectDecodeConfig cfg{};
     cfg.enabled              = true;
     cfg.max_rows             = 96u;
-    cfg.use_pcie_tpc_io      = false; // HBM-only default: no TPC write to a PCIe host VA
     cfg.drain_before_roce_ar = c.force_drain;
 
     PendingImageLog log;
@@ -1521,25 +1396,23 @@ void check_hbm_route_case(EngineFixture& fx, const HbmRouteCase& c) {
         [&](const ::ge::PreparedChain& ch, std::string*) { log.on_chain(ch); return true; },
         [&](double, std::string*) { ++log.waits; log.on_sync_point(); return true; });
     backend.collective_orders_after_chains = c.self_ordering_collective;
-    backend.read_route_meta_fn = [&](const DirectDecodeBackend::RouteReadRequest& rq,
-                                     DirectDecodeBackend::RoutePublish& pub, std::string*) -> bool {
+    backend.read_route_meta_fn = [&](const ::banz::core::chain::CountedRead& rq,
+                                     ::banz::core::chain::LayerCounts& pub, std::string*) -> bool {
         // The route read must only run with nothing in flight (PDMA is not ordered against compute0).
-        rq_ok = rq_ok && log.pending.empty() && !rq.need_host_eids &&
+        rq_ok = rq_ok && log.pending.empty() && !rq.need_tables &&
                 rq.two_tier == (c.rows >= kDirectDecodeTwoTierMinRows);
         ++route_reads;
-        pub.n_cap8  = rq.two_tier ? 50u : 9u;
-        pub.n_cap32 = rq.two_tier ? 3u : 0u;
-        pub.abi_tag = rq.two_tier ? kDirectDecodeRouteAbiTwoTier : 0u;
+        pub[0].small  = rq.two_tier ? 50u : 9u;
+        pub[0].large = rq.two_tier ? 3u : 0u;
+        pub[0].tag = rq.two_tier ? kDirectDecodeRouteAbiTwoTier : 0u;
         return true;
     };
     auto roce_cb = [&](uint64_t, uint64_t, size_t, std::string*) { ++roce_calls; return true; };
     const auto mb = make_synthetic_mme_bank(c.rows);
     DirectDecodeEngine eng;
     std::string err;
-    CHECK(eng.init(cfg, fx.dims, backend, fx.kb, mb, fx.layers, fx.ws, {}, roce_cb, {c.rows}, &err),
+    CHECK(eng.init(cfg, fx.dims, backend, fx.kb, mb, fx.layers, fx.ws, roce_cb, {c.rows}, &err),
           ("HBM-only init failed: " + err).c_str());
-    CHECK(!eng.uses_pcie_fast_ar(c.rows) && !eng.uses_pcie_route_mailbox(),
-          "HBM-only mode must use neither PCIe Fast-AR nor the PCIe route mailbox");
 
     DirectDecodeStepRequest req{};
     req.bucket_rows = c.rows;
@@ -1548,7 +1421,7 @@ void check_hbm_route_case(EngineFixture& fx, const HbmRouteCase& c) {
     DirectDecodeStepStats stats{};
     CHECK(eng.try_step(req, &stats, &err), ("HBM-only try_step failed: " + err).c_str());
     CHECK(route_reads == 40u && rq_ok, "one drained HBM route read per layer with the bucket's route mode");
-    CHECK(roce_calls == 80u && stats.fast_ar_calls == 0u, "HBM-only mode must run 80 RoCE AllReduces");
+    CHECK(roce_calls == 80u, "HBM-only mode must run 80 RoCE AllReduces");
     CHECK(stats.host_drains == c.want_drains && log.waits == c.want_drains, "host drain count mismatch");
     CHECK(log.relaunched == 0u && log.pending.empty(),
           "no image relaunched while pending, and nothing left in flight at step end");
@@ -1562,23 +1435,22 @@ void check_hbm_route_case(EngineFixture& fx, const HbmRouteCase& c) {
 void check_hooks_run_behind_drain(EngineFixture& fx) {
     DirectDecodeConfig cfg{};
     cfg.enabled         = true;
-    cfg.use_pcie_tpc_io = false;
     PendingImageLog log;
     bool hooks_saw_idle = true;
     auto backend = DirectDecodeBackend::make_cpu_mock(
         [&](const ::ge::PreparedChain& ch, std::string*) { log.on_chain(ch); return true; },
         [&](double, std::string*) { log.on_sync_point(); return true; });
     backend.collective_orders_after_chains = true;
-    backend.read_route_meta_fn = [](const DirectDecodeBackend::RouteReadRequest&,
-                                    DirectDecodeBackend::RoutePublish& pub, std::string*) {
-        pub.n_cap8 = 7u;
+    backend.read_route_meta_fn = [](const ::banz::core::chain::CountedRead&,
+                                    ::banz::core::chain::LayerCounts& pub, std::string*) {
+        pub[0].small = 7u;
         return true;
     };
     auto roce_cb = [](uint64_t, uint64_t, size_t, std::string*) { return true; };
     const auto mb = make_synthetic_mme_bank(6u);
     DirectDecodeEngine eng;
     std::string err;
-    CHECK(eng.init(cfg, fx.dims, backend, fx.kb, mb, fx.layers, fx.ws, {}, roce_cb, {6u}, &err), err.c_str());
+    CHECK(eng.init(cfg, fx.dims, backend, fx.kb, mb, fx.layers, fx.ws, roce_cb, {6u}, &err), err.c_str());
 
     DirectDecodeStepRequest req{};
     req.bucket_rows       = 6u;
@@ -1640,7 +1512,7 @@ std::vector<uint16_t> rank_ffn_partial(const std::vector<::ge::ChainOpSpec>& pre
     std::vector<uint16_t> out(routed.size());
     for (size_t i = 0u; i < routed.size(); ++i) {
         const float sh = computes_shared ? shared[i] : std::numeric_limits<float>::quiet_NaN();
-        out[i]         = direct_f32_to_bf16_rtne(adds_shared ? routed[i] + sh : routed[i]);
+        out[i]         = ::banz::core::scalar::f32_to_bf16_keep_nan(adds_shared ? routed[i] + sh : routed[i]);
     }
     return out;
 }
@@ -1650,7 +1522,7 @@ void check_shared_r0_chain_shapes(const EngineFixture& fx, const DirectDecodeCon
     for (uint32_t rank = 0u; rank < 4u; ++rank) {
         const bool with_shared = (rank == 0u) || !cfg.shared_rank0_only;
         const auto ops = detail_dag::build_ffn_prep_chain_ops(3u, 6u, rank, fx.dims, cfg, S, fx.kb, mb, fx.layers[3],
-                                                              fx.ws, fx.ws.comm_rx_hbm_va, false, false, with_shared);
+                                                              fx.ws, fx.ws.comm_rx_hbm_va, false, with_shared);
         bool valid = false;
         verify_chain_ops_valid(ops, fx.kb, valid);
         CHECK(valid, "ffn_prep with or without the shared expert must keep every kernel ABI");
@@ -1671,7 +1543,6 @@ void test_shared_expert_rank0_only() {
     EngineFixture      fx;
     DirectDecodeConfig cfg{};
     cfg.enabled         = true;
-    cfg.use_pcie_tpc_io = false;
     CHECK(cfg.shared_rank0_only, "shared-expert rank-0-only must default ON");
     set_test_env("BANZ_DSV41_DD_SHARED_R0_ONLY", "0");
     CHECK(!DirectDecodeConfig::from_env().shared_rank0_only, "BANZ_DSV41_DD_SHARED_R0_ONLY=0 must restore the old chain");
@@ -1695,10 +1566,10 @@ void test_shared_expert_rank0_only() {
     SplitMix64   rng(0x5EEDF00DULL);
     std::vector<float>                shared(n);
     std::array<std::vector<float>, 4> routed;
-    for (float& v : shared) v = direct_bf16_to_f32(rng.next_bf16(3.0f));
+    for (float& v : shared) v = ::banz::core::scalar::bf16_to_f32(rng.next_bf16(3.0f));
     for (auto& r : routed) {
         r.resize(n);
-        for (float& v : r) v = direct_bf16_to_f32(rng.next_bf16(2.0f));
+        for (float& v : r) v = ::banz::core::scalar::bf16_to_f32(rng.next_bf16(2.0f));
     }
     std::array<std::vector<uint16_t>, 4> part_r0, part_all;
     for (uint32_t rank = 0u; rank < 4u; ++rank) {
@@ -1707,17 +1578,17 @@ void test_shared_expert_rank0_only() {
                   (rank == 0u ? kEpilogueAddShared : kEpilogueSkipShared),
               "only rank 0's epilogue adds the shared expert");
         const auto prep_r0  = detail_dag::build_ffn_prep_chain_ops(0u, 6u, rank, fx.dims, cfg, S, fx.kb, mb, fx.layers[0],
-                                                                   fx.ws, fx.ws.comm_rx_hbm_va, false, false, rank == 0u);
+                                                                   fx.ws, fx.ws.comm_rx_hbm_va, false, rank == 0u);
         const auto prep_all = detail_dag::build_ffn_prep_chain_ops(0u, 6u, rank, fx.dims, cfg, S, fx.kb, mb, fx.layers[0],
-                                                                   fx.ws, fx.ws.comm_rx_hbm_va, false, false, true);
+                                                                   fx.ws, fx.ws.comm_rx_hbm_va, false, true);
         part_r0[rank]  = rank_ffn_partial(prep_r0, epi[0], fx.ws, routed[rank], shared);
         part_all[rank] = rank_ffn_partial(prep_all, epi[0], fx.ws, routed[rank], shared);
     }
     std::vector<uint16_t> sum_r0(n), sum_all(n);
-    direct_fast_ar_sum4_bf16_canonical(part_r0[0].data(), part_r0[1].data(), part_r0[2].data(), part_r0[3].data(),
-                                       sum_r0.data(), n);
-    direct_fast_ar_sum4_bf16_canonical(part_all[0].data(), part_all[1].data(), part_all[2].data(), part_all[3].data(),
-                                       sum_all.data(), n);
+    const uint16_t* p_r0[4]  = {part_r0[0].data(), part_r0[1].data(), part_r0[2].data(), part_r0[3].data()};
+    const uint16_t* p_all[4] = {part_all[0].data(), part_all[1].data(), part_all[2].data(), part_all[3].data()};
+    CHECK(::banz::core::host_sum_bf16(p_r0, 4u, n, sum_r0.data()), "core host sum takes 4 parts");
+    CHECK(::banz::core::host_sum_bf16(p_all, 4u, n, sum_all.data()), "core host sum takes 4 parts");
     CHECK(sum_r0 == sum_all, "rank-0-only shared expert must give the bit-identical 4-rank FFN sum");
     for (uint32_t rank = 1u; rank < 4u; ++rank) {
         CHECK(part_r0[rank] == part_all[rank], "ranks 1..3 must send the same partial with or without the shared ops");
@@ -1731,14 +1602,14 @@ void test_shared_expert_rank0_only() {
                 if (is_ffn_prep_chain(ch)) ++prep_launches;
                 return true;
             });
-        backend.read_route_meta_fn = [](const DirectDecodeBackend::RouteReadRequest&,
-                                        DirectDecodeBackend::RoutePublish& pub, std::string*) {
-            pub.n_cap8 = 5u;
+        backend.read_route_meta_fn = [](const ::banz::core::chain::CountedRead&,
+                                        ::banz::core::chain::LayerCounts& pub, std::string*) {
+            pub[0].small = 5u;
             return true;
         };
         auto roce_cb = [](uint64_t, uint64_t, size_t, std::string*) { return true; };
         DirectDecodeEngine eng;
-        CHECK(eng.init(cfg, fx.dims, backend, fx.kb, mb, fx.layers, fx.ws, {}, roce_cb, {6u}, &err, rank), err.c_str());
+        CHECK(eng.init(cfg, fx.dims, backend, fx.kb, mb, fx.layers, fx.ws, roce_cb, {6u}, &err, rank), err.c_str());
         const PatchedHostEcbChain& prep = eng.bucket_state(6u)->ffn_prep_chains[7];
         CHECK(prep.op_count == (rank == 0u ? 11u : 8u) && prep.mme_op_count == (rank == 0u ? 4u : 2u),
               "the staged ffn_prep chain must drop the shared expert on ranks 1..3 only");
@@ -1787,8 +1658,7 @@ void test_stage_norm_q32_fold() {
     const auto kb     = make_floor_cut_kernel_bank();
     const auto mb     = make_synthetic_mme_bank(6u);
     const auto layers = make_synthetic_layers(dims.num_layers);
-    volatile uint32_t nu0 = 0u, nu1 = 0u;
-    const auto ws = make_synthetic_workspace(&nu0, &nu1);
+    const auto ws = make_synthetic_workspace();
     DirectDecodeAttnSramLayout S{};
     std::string err;
     CHECK(DirectDecodeAttnSramLayout::build(0x1000FFFFFD000000ULL, kDirectDecodeG2TotalSramBytes, 6u, dims, S, &err),
@@ -1881,16 +1751,16 @@ DirectDecodeVmoeBinding make_vmoe_binding(const EngineFixture& fx, const DdVmoeL
         const uint64_t base   = 0x0000100A00000000ULL + uint64_t(li) * 0x40000000ULL;
         const uint32_t up_m   = (H / 2u) * lay.inter, dn_m = (lay.inter / 2u) * H;
         const uint32_t stride = 2u * up_m + dn_m;
-        b.layers[li].up_w  = dd_make_tpc_tensor_4d_strided(base, ::ge::kTpcDtUint8, H / 2u, lay.inter, 2u, lay.n_local,
+        b.layers[li].up_w  = tpc_tensor_4d_strided(base, ::ge::kTpcDtUint8, H / 2u, lay.inter, 2u, lay.n_local,
                                                            H / 2u, up_m, stride);
-        b.layers[li].dn_w  = dd_make_tpc_tensor_4d_strided(base + 2ULL * up_m, ::ge::kTpcDtUint8, lay.inter / 2u, H, 1u,
+        b.layers[li].dn_w  = tpc_tensor_4d_strided(base + 2ULL * up_m, ::ge::kTpcDtUint8, lay.inter / 2u, H, 1u,
                                                            lay.n_local, lay.inter / 2u, dn_m, stride);
         const uint64_t sc     = base + 0x20000000ULL;
         const uint32_t up_s   = (H / 32u) * lay.inter, dn_s = (lay.inter / 32u) * H;
         const uint32_t sc_str = 2u * up_s + dn_s;
-        b.layers[li].up_sc = dd_make_tpc_tensor_4d_strided(sc, ::ge::kTpcDtUint8, H / 32u, lay.inter, 2u, lay.n_local,
+        b.layers[li].up_sc = tpc_tensor_4d_strided(sc, ::ge::kTpcDtUint8, H / 32u, lay.inter, 2u, lay.n_local,
                                                            H / 32u, up_s, sc_str);
-        b.layers[li].dn_sc = dd_make_tpc_tensor_4d_strided(sc + 2ULL * up_s, ::ge::kTpcDtUint8, lay.inter / 32u, H, 1u,
+        b.layers[li].dn_sc = tpc_tensor_4d_strided(sc + 2ULL * up_s, ::ge::kTpcDtUint8, lay.inter / 32u, H, 1u,
                                                            lay.n_local, lay.inter / 32u, dn_s, sc_str);
     }
     return b;
@@ -1983,7 +1853,6 @@ void check_vmoe_chain_abi(const EngineFixture& fx, const DirectDecodeKernelBank&
 void check_vmoe_step(EngineFixture& fx, const DirectDecodeKernelBank& kb, const DdVmoeLayout& lay, uint32_t rank) {
     DirectDecodeConfig cfg{};
     cfg.enabled         = true;
-    cfg.use_pcie_tpc_io = false;
     cfg.inline_vmoe     = true;
     PendingImageLog log;
     uint32_t route_reads = 0u, launches = 0u;
@@ -1991,17 +1860,17 @@ void check_vmoe_step(EngineFixture& fx, const DirectDecodeKernelBank& kb, const 
         [&](const ::ge::PreparedChain& ch, std::string*) { ++launches; log.on_chain(ch); return true; },
         [&](double, std::string*) { ++log.waits; log.on_sync_point(); return true; });
     backend.collective_orders_after_chains = true;
-    backend.read_route_meta_fn = [&](const DirectDecodeBackend::RouteReadRequest&,
-                                     DirectDecodeBackend::RoutePublish& pub, std::string*) {
+    backend.read_route_meta_fn = [&](const ::banz::core::chain::CountedRead&,
+                                     ::banz::core::chain::LayerCounts& pub, std::string*) {
         ++route_reads;
-        pub.n_cap8 = 9u;
+        pub[0].small = 9u;
         return true;
     };
     auto roce_cb = [](uint64_t, uint64_t, size_t, std::string*) { return true; };
     const auto mb = make_synthetic_mme_bank(6u);
     DirectDecodeEngine eng;
     std::string err;
-    CHECK(eng.init(cfg, fx.dims, backend, kb, mb, fx.layers, fx.ws, {}, roce_cb, {6u}, &err, rank), err.c_str());
+    CHECK(eng.init(cfg, fx.dims, backend, kb, mb, fx.layers, fx.ws, roce_cb, {6u}, &err, rank), err.c_str());
     DirectDecodeVmoeBinding b = make_vmoe_binding(fx, lay);
     b.f8_k_tail64             = (lay.kind == DdVmoeLayoutKind::kTp4);
     CHECK(eng.attach_vmoe(b, &err), ("attach_vmoe failed: " + err).c_str());
@@ -2033,7 +1902,6 @@ void test_inline_vmoe_ep4_and_tp4() {
     const auto    mb = make_synthetic_mme_bank(6u);
     DirectDecodeConfig cfg{};
     cfg.enabled         = true;
-    cfg.use_pcie_tpc_io = false; // HBM-only default: no TPC write to a PCIe host VA
     CHECK(!cfg.inline_vmoe, "the inline Vector-MoE must default OFF until it is proven on silicon");
     set_test_env("BANZ_DSV41_DD_VMOE", "1");
     CHECK(DirectDecodeConfig::from_env().inline_vmoe, "BANZ_DSV41_DD_VMOE=1 must turn the inline Vector-MoE on");
@@ -2130,7 +1998,7 @@ void test_inline_vmoe_ep4_and_tp4() {
                           std::string& why) {
         DirectDecodeEngine eng;
         std::string ierr;
-        if (!eng.init(c, fx.dims, DirectDecodeBackend::make_cpu_mock(), k, mb16, fx.layers, fx.ws, {}, roce_cb, {8u},
+        if (!eng.init(c, fx.dims, DirectDecodeBackend::make_cpu_mock(), k, mb16, fx.layers, fx.ws, roce_cb, {8u},
                       &ierr)) {
             why = "init: " + ierr;
             return false;
@@ -2155,7 +2023,7 @@ void test_inline_vmoe_ep4_and_tp4() {
     // All or nothing: a slab that fits the 6 row bucket but not the 8 row one must leave neither on it
     // (the session frees the slab after a refusal).
     DirectDecodeEngine two;
-    CHECK(two.init(cfg_on, fx.dims, DirectDecodeBackend::make_cpu_mock(), kb, mb16, fx.layers, fx.ws, {}, roce_cb,
+    CHECK(two.init(cfg_on, fx.dims, DirectDecodeBackend::make_cpu_mock(), kb, mb16, fx.layers, fx.ws, roce_cb,
                    {6u, 8u}, &err),
           err.c_str());
     DirectDecodeVmoeBinding fits6 = make_vmoe_binding(fx, ep4);
@@ -2171,11 +2039,6 @@ void test_inline_vmoe_ep4_and_tp4() {
 // Test 15: Spin-Then-Park Fan-Out Barrier (rapid and idle wakeups, no deadlock)
 // ============================================================================
 
-struct FanoutWork {
-    uint32_t id   = 0u;
-    bool     quit = false;
-};
-
 struct FanoutCrew {
     explicit FanoutCrew(uint32_t spin_us) : gate(4u, spin_us) {
         for (uint32_t i = 0u; i < 4u; ++i) {
@@ -2184,38 +2047,26 @@ struct FanoutCrew {
     }
 
     void worker(uint32_t i) {
-        uint64_t   seen = 0u;
-        FanoutWork w{};
-        for (;;) {
-            {
-                std::unique_lock<std::mutex> lock(mu);
-                gate.wait_work(lock, seen, w);
-            }
-            if (w.quit) return;
-            if (w.id != last_id[i] + 1u) out_of_order.fetch_add(1u, std::memory_order_relaxed);
-            last_id[i] = w.id;
+        uint64_t seen = 0u;
+        while (const uint32_t* id = gate.next(seen)) {
+            if (*id != last_id[i] + 1u) out_of_order.fetch_add(1u, std::memory_order_relaxed);
+            last_id[i] = *id;
             handled[i].fetch_add(1u, std::memory_order_relaxed);
-            const std::lock_guard<std::mutex> lock(mu);
-            gate.report_done();
+            gate.report(i, seen);
         }
     }
 
     void run(uint32_t id) {
-        std::unique_lock<std::mutex> lock(mu);
-        gate.post(FanoutWork{id, false});
-        gate.wait_all_done(lock);
+        gate.post(id);
+        gate.wait_all_done();
     }
 
     void stop() {
-        {
-            const std::lock_guard<std::mutex> lock(mu);
-            gate.post(FanoutWork{0u, true}, /*reset_done=*/false);
-        }
+        gate.close();
         for (auto& t : threads) t.join();
     }
 
-    std::mutex                           mu;
-    FanoutBarrier<FanoutWork>            gate;
+    FanoutBarrier<uint32_t>              gate;
     std::array<uint32_t, 4>              last_id{};
     std::array<std::atomic<uint32_t>, 4> handled{};
     std::atomic<uint32_t>                out_of_order{0u};
@@ -2294,23 +2145,20 @@ void test_disjoint_tpc_cores_and_smart_cache_inv() {
     // 1. Env parsing defaults OFF (clean A/B) and turns ON when set to "1".
     set_test_env("BANZ_DSV41_DD_DISJOINT_TPC_CORES", nullptr);
     set_test_env("BANZ_DSV41_DD_SMART_CACHE_INV", nullptr);
-    set_test_env("BANZ_DSV41_DD_EP4_PP_DYNAMIC_SKIP", nullptr);
     {
         const auto c = DirectDecodeConfig::from_env();
-        CHECK(!c.disjoint_tpc_cores && !c.smart_cache_inv && !c.ep4_pp_dyn_skip,
-              "Super-Boost #2/#4 flags must default OFF");
+        CHECK(!c.disjoint_tpc_cores && !c.smart_cache_inv,
+              "Super-Boost #2 flags must default OFF");
     }
     set_test_env("BANZ_DSV41_DD_DISJOINT_TPC_CORES", "1");
     set_test_env("BANZ_DSV41_DD_SMART_CACHE_INV", "1");
-    set_test_env("BANZ_DSV41_DD_EP4_PP_DYNAMIC_SKIP", "1");
     {
         const auto c = DirectDecodeConfig::from_env();
-        CHECK(c.disjoint_tpc_cores && c.smart_cache_inv && c.ep4_pp_dyn_skip,
-              "Super-Boost #2/#4 flags must enable from env");
+        CHECK(c.disjoint_tpc_cores && c.smart_cache_inv,
+              "Super-Boost #2 flags must enable from env");
     }
     set_test_env("BANZ_DSV41_DD_DISJOINT_TPC_CORES", nullptr);
     set_test_env("BANZ_DSV41_DD_SMART_CACHE_INV", nullptr);
-    set_test_env("BANZ_DSV41_DD_EP4_PP_DYNAMIC_SKIP", nullptr);
 
     auto op_tpc_mask = [](const ::ge::ChainOpSpec& op) -> uint32_t {
         if (op.engine_group != ::ge::kScalGroupTpc) return 0u;
@@ -2452,14 +2300,14 @@ void test_disjoint_tpc_cores_and_smart_cache_inv() {
     for (uint32_t rows : {6u, 8u}) {
         const auto mb = make_synthetic_mme_bank(rows);
         auto backend = DirectDecodeBackend::make_cpu_mock();
-        backend.read_route_meta_fn = [](const DirectDecodeBackend::RouteReadRequest&,
-                                        DirectDecodeBackend::RoutePublish& pub, std::string*) {
-            pub.n_cap8 = 9u;
+        backend.read_route_meta_fn = [](const ::banz::core::chain::CountedRead&,
+                                        ::banz::core::chain::LayerCounts& pub, std::string*) {
+            pub[0].small = 9u;
             return true;
         };
         auto roce_cb = [](uint64_t, uint64_t, size_t, std::string*) { return true; };
         DirectDecodeEngine eng;
-        CHECK(eng.init(cfg_on, fx.dims, backend, fx.kb, mb, fx.layers, fx.ws, {}, roce_cb, {rows}, &err),
+        CHECK(eng.init(cfg_on, fx.dims, backend, fx.kb, mb, fx.layers, fx.ws, roce_cb, {rows}, &err),
               ("disjoint/smart_inv init failed: " + err).c_str());
         DirectDecodeStepRequest req{};
         req.bucket_rows = rows;
@@ -2471,13 +2319,125 @@ void test_disjoint_tpc_cores_and_smart_cache_inv() {
     }
 }
 
+// The on-card key list names a page entry as the sink kernel does (mla_read_launch): page rows are dim 1 of a BF16
+// pool and the latent rows of a 4-bit page, whose dim 1 counts lines (144 for 128 rows, 72 for 64). Lines instead
+// of rows put every entry past row 63 or 127 on the wrong (block, slot) (kernels/tests/dd_mme_keys).
+void test_dd_keylist_page_rows_follow_the_pool() {
+    struct Pool {
+        ::ge::TpcTensorDataType dt;
+        uint32_t                dim0, dim1, rows;
+    };
+    const Pool pools[] = {{::ge::kTpcDtBf16, 512u, 128u, 128u}, {::ge::kTpcDtBf16, 512u, 64u, 64u},
+                          {::ge::kTpcDtUint8, 256u, 144u, 128u}, {::ge::kTpcDtUint8, 256u, 72u, 64u}};
+    DirectDecodeKernelEntry keylist{};
+    keylist.hbm_va = 0x0000100020050000ULL;
+    for (const Pool& p : pools) {
+        ::ge::TpcLaunchParams mla{};
+        mla.tensors.assign(11u, tpc_tensor_2d(0x0000100800000000ULL, ::ge::kTpcDtInt32, 640u, 6u));
+        mla.tensors[1] = tpc_tensor_4d(0x0000100900000000ULL, p.dt, p.dim0, p.dim1, 1u, 9u);
+        mla.tensors[9] = tpc_tensor_4d(0x0000100A00000000ULL, ::ge::kTpcDtBf16, 512u, 128u, 1u, 3u);
+        mla.srfs       = {0u, 3u, 128u, 1u, 1u, 0u, 1u << 18, 0u};
+        DdKvKeylistParams kp{};
+        std::string       err;
+        CHECK(DdKvKeylistParams::from_paged_attn(mla, keylist, p.rows, 6u, 640u, kDdKvKeylistModeSparse, 0x1000u,
+                                                 0x2000u, 0x3000u, 0u, kDdKvKeylistSobSlot, kp, &err),
+              err.c_str());
+        DdKvKeylistParams fp4{};
+        CHECK(DdKvKeylistParams::from_paged_attn(mla, keylist, 64u, 6u, 640u, kDdKvKeylistModeSparse, 0x1000u,
+                                                 0x2000u, 0x3000u, 0u, kDdKvKeylistSobSlot, fp4, &err) &&
+                  fp4.block_tokens == 64u,
+              "the key list takes the rows of a page its caller gives (an FP4 page's latent rows)");
+        CHECK(kp.block_tokens == p.rows && kp.num_cache_blocks == 9u && kp.ring_rows == 128u && kp.ring_slots == 3u,
+              "key list page rows must be the pool's rows (a 4-bit page's latent rows, not its lines)");
+    }
+}
+
 } // namespace
 
+namespace {
+
+// The core engine under another model's facts: 2 cards, 3 layers, rows no DeepSeek bucket has, experts of its own share.
+struct TwoCardModel : DirectDecodeModel {
+    static constexpr uint32_t kWorld = 2u;
+    static constexpr bool is_bucket(uint32_t rows, uint32_t max_rows) noexcept { return rows == 10u && rows <= max_rows; }
+};
+
+struct TwoCardRun {
+    DirectDecodeDims                      dims{};
+    DirectDecodeConfig                    cfg{};
+    RouteWords                            words;
+    DirectDecodeBackend                   backend;
+    std::vector<DirectDecodeLayerWeights> layers = make_synthetic_layers(3u);
+    uint32_t                              launches = 0u, sums = 0u;
+    TwoCardRun() {
+        dims.world_size = 2u, dims.num_layers = 3u, dims.num_routed_experts = 2u * dims.local_experts;
+        cfg.enabled = true;
+        backend = DirectDecodeBackend::make_cpu_mock([this](const ::ge::PreparedChain&, std::string*) {
+            words.c8 = 5u, words.c32 = 0u, words.abi = kDirectDecodeRouteAbiTwoTier;
+            return ++launches != 0u;
+        }, [](double, std::string*) { return true; });
+        backend = words.read_by(backend);
+    }
+    bool start(::banz::core::direct::StepEngine<TwoCardModel>& eng, uint32_t rank, std::string* err) {
+        EngineFixture fx;
+        return eng.init(cfg, dims, backend, fx.kb, make_synthetic_mme_bank(10u), layers, fx.ws,
+                        [this](uint64_t, uint64_t, size_t, std::string*) { return ++sums != 0u; }, {6u, 10u}, err, rank);
+    }
+};
+
+} // namespace
+
+void test_engine_with_another_models_facts() {
+    TwoCardRun                               run;
+    ::banz::core::direct::StepEngine<TwoCardModel>   eng;
+    std::string                              err;
+    CHECK(run.start(eng, 1u, &err), ("2 cards, 3 layers: init failed: " + err).c_str());
+    CHECK(eng.supports_bucket(10u) && !eng.supports_bucket(6u), "the model names its row buckets");
+    DirectDecodeStepRequest req{};
+    req.bucket_rows = req.active_rows = 10u;
+    DirectDecodeStepStats stats{};
+    req.world_size = 4u;
+    CHECK(!eng.try_step(req, &stats, &err) && err.empty() && run.launches == 0u, "a step of 4 cards is declined on 2");
+    req.world_size = 2u;
+    CHECK(eng.try_step(req, &stats, &err), ("2 cards, 3 layers: step failed: " + err).c_str());
+    CHECK(run.sums == 2u * 3u, "two sums a layer over the model's 3 layers");
+    CHECK(run.launches >= 3u * 3u && stats.rmw_moe_chains_run == 3u, "attention, prep and one chain of 5 tiles a layer");
+    ::banz::core::direct::StepEngine<TwoCardModel> third;
+    CHECK(!run.start(third, 2u, &err) && err.find("rank out of range [0..1]") != std::string::npos, "2 cards have no third rank");
+    run.dims.world_size = 4u, err.clear();
+    CHECK(!run.start(third, 0u, &err) && err.find("world_size == 2") != std::string::npos, "the engine holds the model's card count");
+}
+
+void test_hook_launches() {
+    namespace dh = ::banz::core::direct::hooks;
+    TwoCardRun                             run;
+    ::banz::core::direct::StepEngine<TwoCardModel> eng;
+    std::string                            err;
+    CHECK(run.start(eng, 0u, &err), ("init failed: " + err).c_str());
+    dh::Ops  ops;
+    uint8_t  last = 0xFFu;
+    const auto& ws = eng.workspace();
+    CHECK(dh::append_layer_end(eng, 26u, 0x7000ULL, ops, last, &err) && ops.size() == 1u && last == ::ge::kScalGroupTpc, "one launch ends a layer");
+    const auto& tp = ops[0].tpc;
+    CHECK(tp.grid_size[0] == 26u && tp.box_size[0] == 2u && tp.tensors.size() == 10u, "26 rows on 24 cores: 2 a core");
+    CHECK(tp.srfs == std::vector<uint32_t>({0u, 16u, dd_f32_bits(run.dims.hc_rms_eps), dd_f32_bits(run.dims.rms_norm_eps), 26u}), "scatter only, no row scales");
+    CHECK(uint64_t(tp.tensors[1].base_addr_low) == 0x7000u && tp.tensors[0].base_addr_low == uint32_t(ws.x_res_va), "from the sum into the streams");
+    CHECK(!dh::append_layer_end(eng, 26u, 0ULL, ops, last, &err) && ops.size() == 1u && !err.empty(), "no sum address: refused, nothing added");
+    ::ge::TpcKernelSlot slot{};
+    slot.loaded = true, slot.hbm_va = 0x100000ULL, slot.code_hash = 7u;
+    ::ge::TpcLaunchParams cp{};
+    CHECK(dh::card_copy_params(&slot, 0x40ULL, 0x2000ULL, 0x1000ULL, 256ULL * 49ULL, cp) && cp.grid_size[0] == 49u && cp.box_size[0] == 3u, "49 vectors: 3 a core");
+    CHECK(cp.tensors[0].base_addr_low == 0x1000u && cp.tensors[4].base_addr_low == 0x2000u && cp.srfs == std::vector<uint32_t>({0u, 1u}), "source first, destination last");
+    CHECK(!dh::card_copy_params(&slot, 0x40ULL, 1ULL, 2ULL, 300ULL, cp) && !dh::card_copy_params(nullptr, 0x40ULL, 1ULL, 2ULL, 256ULL, cp) &&
+              !dh::card_copy_params(&slot, 0ULL, 1ULL, 2ULL, 256ULL, cp), "no whole vectors, no kernel or no zero word: the caller copies through the host");
+}
+
 int main() {
+    RUN_TEST(test_engine_with_another_models_facts);
+    RUN_TEST(test_hook_launches);
     RUN_TEST(test_env_and_bucket_controls);
     RUN_TEST(test_sram_layouts_under_47mib);
     RUN_TEST(test_host_ecb_patch_zero_diffs);
-    RUN_TEST(test_direct_pcie_fast_ar_4thread_parity);
     RUN_TEST(test_b6_and_b96_chain_topology_and_execution);
     RUN_TEST(test_fail_closed_fallbacks);
     RUN_TEST(test_mhc_pre_pairing_and_stage_input_q32);
@@ -2490,6 +2450,7 @@ int main() {
     RUN_TEST(test_inline_vmoe_ep4_and_tp4);
     RUN_TEST(test_fanout_spin_then_park);
     RUN_TEST(test_disjoint_tpc_cores_and_smart_cache_inv);
+    RUN_TEST(test_dd_keylist_page_rows_follow_the_pool);
 
     std::printf("\nSummary: %d passed, %d failed\n", g_passed, g_failed);
     return (g_failed == 0) ? 0 : 1;

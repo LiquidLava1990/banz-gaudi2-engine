@@ -51,9 +51,12 @@ fn print_usage() {
            --idle-slot-offload-secs <s>   Idle session DDR offload threshold secs (v2, default: 0=off)\n  \
            --auto-profile-lookup <path>   Optional bench_results/auto_profile_lookup.json path\n  \
            --max-context-tokens <u32>     Clamp advertised/enforced max context tokens (default: 0=spec ceiling)\n  \
+           --default-top-p <f64>          Top-p of a request that names none (default: 1.0)\n  \
+           --default-top-k <u32>          Top-k of a request that names none (default: 0=none)\n  \
+           --default-max-output-tokens <usize> Output tokens of a request that names no limit (default: 4096)\n  \
            --max-batch <usize>            Override TP-tier max concurrent batch slots (e.g. 32/64 TP1, 16/24 TP4; default: tier preset)\n  \
            --min-free-hbm-gib <f64>       Minimum free HBM reserve GiB before spill/reject (default: 2.0)\n  \
-           --max-repeat-window <usize>    Abort on exact N-tok/4-gram repeat loop (default: 64, 0=off)\n  \
+           --max-repeat-window <usize>    End the answer (length) on exact N-tok/4-gram repeat loop (default: 0=off)\n  \
            --boot-check-prompt-id <u32>   Optional 1-token golden boot check prompt token ID\n  \
            --boot-check-expected-tok <u32> Expected greedy token ID for 1-token boot check\n  \
            --lever <key=val>              Override one speed lever (repeatable)\n  \
@@ -481,6 +484,24 @@ fn parse_cli_args(args: &[String]) -> Result<ParsedCli, String> {
                     .parse::<u32>()
                     .map_err(|_| format!("invalid --max-context-tokens value {val:?}"))?;
                 cfg.max_context_tokens = (tok > 0).then_some(tok);
+                i += 2;
+            }
+            "--default-top-p" => {
+                let val = next_arg(args, i, "--default-top-p", "a number above 0, at most 1")?;
+                let p = val.parse::<f64>().ok().filter(|p| *p > 0.0 && *p <= 1.0);
+                cfg.default_sampling.top_p = p.ok_or_else(|| format!("invalid --default-top-p value {val:?}"))?;
+                i += 2;
+            }
+            "--default-top-k" => {
+                let val = next_arg(args, i, "--default-top-k", "a non-negative number")?;
+                let k = val.parse::<u32>().map_err(|_| format!("invalid --default-top-k value {val:?}"))?;
+                cfg.default_sampling.top_k = (k > 0).then_some(k);
+                i += 2;
+            }
+            "--default-max-output-tokens" => {
+                let val = next_arg(args, i, "--default-max-output-tokens", "a positive number")?;
+                let n = val.parse::<usize>().ok().filter(|n| *n > 0);
+                cfg.default_max_output_tokens = n.ok_or_else(|| format!("invalid --default-max-output-tokens value {val:?}"))?;
                 i += 2;
             }
             "--allow-request-levers" => {
@@ -951,6 +972,15 @@ mod tests {
     }
 
     #[test]
+    fn repeat_guard_is_off_unless_the_start_settings_set_it() {
+        // A guard that alters answers is off in the core; each model's start settings switch it on.
+        assert_eq!(ServerConfig::default().max_repeat_window, 0);
+        assert_eq!(parse_cli_args(&to_strings(&["--serve"])).unwrap().cfg.max_repeat_window, 0);
+        let on = parse_cli_args(&to_strings(&["--serve", "--max-repeat-window", "512"])).unwrap();
+        assert_eq!(on.cfg.max_repeat_window, 512);
+    }
+
+    #[test]
     fn parses_lever_and_reasoning_cli_flags() {
         let parsed = parse_cli_args(&to_strings(&[
             "--serve",
@@ -1114,6 +1144,14 @@ mod tests {
             .unwrap()
             .cfg;
         assert_eq!(explicit_pb.prefill_budget_tokens, Some(512));
+        assert_eq!(default_pb.default_sampling, resin_http::Sampling::default());
+        let own = ["--serve", "--default-top-p", "0.95", "--default-top-k", "64", "--default-max-output-tokens", "32000"];
+        let own = parse_cli_args(&to_strings(&own)).unwrap().cfg;
+        assert_eq!(own.default_sampling, resin_http::Sampling { temperature: 1.0, top_p: 0.95, top_k: Some(64) });
+        assert_eq!(own.default_max_output_tokens, 32_000);
+        for bad in [["--default-top-p", "0"], ["--default-top-p", "1.5"], ["--default-top-k", "-1"], ["--default-max-output-tokens", "0"]] {
+            assert!(parse_cli_args(&to_strings(&["--serve", bad[0], bad[1]])).is_err(), "{bad:?}");
+        }
         // Wave-9: --max-context-tokens clamps when > 0; omitted or 0 resolves to None (spec ceiling).
         assert_eq!(default_pb.max_context_tokens, None);
         assert_eq!(

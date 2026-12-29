@@ -37,6 +37,8 @@ Design properties:
     (`/v1/*`, `/api/*`, `/metrics`), leaving `/health` and `/ready` open unless
     `--auth-protect-health` is passed. Logs a startup warning on non-loopback
     binds (e.g. `0.0.0.0`) when auth is disabled.
+  - Several models behind one address (banz_router_models): a request goes to a copy of the model it names, then
+    to its warm copy, then by load.
   - Local `/health`, `/ready`, and Prometheus 0.0.4 `/metrics` endpoints.
 """
 from __future__ import annotations
@@ -44,6 +46,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import contextlib
+import functools
 import hashlib
 import hmac
 import json
@@ -61,6 +64,7 @@ from typing import Any
 from urllib.parse import urlsplit
 from urllib.parse import parse_qs
 
+import banz_router_models as models
 import banz_router_v110 as v110
 
 DEFAULT_BACKENDS = (
@@ -89,12 +93,13 @@ MAX_HEADER_LINES = 256
 STREAM_READ_BYTES = 65536  # W23-R4 Area 7: 64 KiB raw pass-through read chunk
 MAX_INTERIM_1XX_RESPONSES = 8
 ASYNC_HASH_OFFLOAD_BYTES = 256 * 1024
+_BETWEEN_HASHES_S = 0.001  # open streams move their chunks in this time
 _HEX_BYTES = b"0123456789abcdefABCDEF"
 _HAS_ASYNCIO_TIMEOUT = hasattr(asyncio, "timeout")
 
 ALLOWED_HTTP_METHODS = frozenset({"GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"})
 
-# Public inference routes exposed via :18274 (Opus #44d P2-12: admin /v1/engine/* is blocked 403).
+# Public inference routes exposed via :18274 (Review #44d P2-12: admin /v1/engine/* is blocked 403).
 ALLOWED_PROXY_PATHS = frozenset(
     {
         "/v1/chat/completions",
@@ -103,6 +108,7 @@ ALLOWED_PROXY_PATHS = frozenset(
         "/v1/models",
         "/v1/completions",
         "/v1/responses",
+        "/v1/responses/input_tokens",
     }
 )
 
@@ -118,14 +124,18 @@ PREFIX_ROUTED_PATHS = frozenset(
 )
 
 BILLING_HEADER_PREFIX = "x-anthropic-billing-header"
+# Searched in place: a lower-case copy of a long prompt costs more than hashing it. ASCII case folding, as the
+# copy had it for these two ASCII words.
+_BILLING_FIRST_RE = re.compile(rf"\s*(?a:{BILLING_HEADER_PREFIX})", re.IGNORECASE)
+_REMINDER_OPEN_RE = re.compile(r"<system-reminder", re.IGNORECASE | re.ASCII)
 
-DEFAULT_PREFIX_USER_BYTES = 1024 * 1024  # 1 MiB (Opus #44d-2 P1-3)
+DEFAULT_PREFIX_USER_BYTES = 1024 * 1024  # 1 MiB (Review #44d-2 P1-3)
 DEFAULT_PREFIX_SYSTEM_BYTES = 65536
 DEFAULT_PREFIX_LEADING_SYSTEM_BYTES = 8192  # W23-R3: stable leading system-prefix cap (head-only)
 DEFAULT_PREFIX_TOOLS_BYTES = 16384
 DEFAULT_PREFIX_TAIL_BYTES = 4096
 DEFAULT_SYSTEM_PREFIX_MIN_BYTES = 512  # Wave-7: min normalized system+tools UTF-8 bytes for secondary affinity
-DEFAULT_MAX_BODY_BYTES = 16 * 1024 * 1024  # 16 MiB (Opus #44d-2 P2-N2)
+DEFAULT_MAX_BODY_BYTES = 32 * 1024 * 1024  # what the server behind it takes
 DEFAULT_STICKY_SLACK = 2  # W23-R3: keep multi-turn Auto-Team bursts on warm card
 DEFAULT_SPILL_MAX_BODY_BYTES = 8 * 1024  # 8 KiB (W23-R3: keep <8K-token Auto-Team turns warm)
 # Long session turns (>= 64 KiB body, about 16K tokens) may stay on their warm card up to this many
@@ -138,6 +148,22 @@ DEFAULT_STICKY_LARGE_BODY_BYTES = 64 * 1024
 DEFAULT_PREFIX_TTL_S = 14400.0
 DEFAULT_UNHEALTHY_THRESHOLD = 3  # Audit P1-3: hysteresis against single slow /ready probe
 DEFAULT_RECOVERY_THRESHOLD = 2  # Audit P1-3: require 2 consecutive good probes to recover
+_HASH_CHUNK_CHARS = 65536
+# A later turn repeats the system prompt and the first user turn: the results for this many long pieces are kept.
+# Short ones (tool names, small blocks) cost less to redo than the room they would take from the long ones.
+_PIECES_KEPT = 128
+_PIECE_KEPT_CHARS = 2048
+
+def _keep_long(of_text: Callable[[str], Any]) -> Callable[[str], Any]:
+    """`of_text`, with the results for the last long texts kept."""
+    kept = functools.lru_cache(maxsize=_PIECES_KEPT)(of_text)
+
+    def answer(text: str) -> Any:
+        return kept(text) if len(text) >= _PIECE_KEPT_CHARS else of_text(text)
+
+    answer.cache_clear, answer.cache_info = kept.cache_clear, kept.cache_info  # type: ignore[attr-defined]
+    return answer
+
 
 # W23-R3: volatile system-prompt metadata stripped when computing the tertiary leading-system-prefix hash.
 _SYSTEM_REMINDER_RE = re.compile(
@@ -148,12 +174,13 @@ _SYSTEM_REMINDER_UNCLOSED_RE = re.compile(
     r"<system-reminder\b[^>]*>.*\Z",
     re.IGNORECASE | re.DOTALL,
 )
+# A leading digit lets the engine skip to the digits: `\d(?<!\w\d)` is `\b\d`, and the search is 3 times sooner.
 _ISO_DATETIME_RE = re.compile(
-    r"\b\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?"
+    r"\d(?<!\w\d)\d{3}-\d{2}-\d{2}[T ]\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?"
     r"(?:\s*(?:Z|UTC|GMT|EST|EDT|PST|PDT|CST|CDT|MST|MDT|[+-]\d{2}:?\d{2}))?\b",
     re.IGNORECASE,
 )
-_ISO_DATE_RE = re.compile(r"\b\d{4}-\d{2}-\d{2}\b")
+_ISO_DATE_RE = re.compile(r"\d(?<!\w\d)\d{3}-\d{2}-\d{2}\b")
 _MONTH_NAMES_PAT = (
     r"(?:January|February|March|April|May|June|July|August|September|October|November|December|"
     r"Jan|Feb|Mar|Apr|Jun|Jul|Aug|Sep|Sept|Oct|Nov|Dec)"
@@ -163,39 +190,73 @@ _WEEKDAY_NAMES_PAT = (
     r"Mon|Tue|Wed|Thu|Fri|Sat|Sun)"
 )
 _PROSE_DATE_MDY_RE = re.compile(
-    rf"\b(?:{_WEEKDAY_NAMES_PAT},?\s+)?{_MONTH_NAMES_PAT}\.?\s+\d{{1,2}},?\s+\d{{4}}\b",
+    # The lookahead names the first letters of the weekdays and months: the same matches, found 2.5 times sooner.
+    rf"\b(?=[adfjmnostw])(?:{_WEEKDAY_NAMES_PAT},?\s+)?{_MONTH_NAMES_PAT}\.?\s+\d{{1,2}},?\s+\d{{4}}\b",
     re.IGNORECASE,
 )
 _PROSE_DATE_DMY_RE = re.compile(
-    rf"\b\d{{1,2}}\s+{_MONTH_NAMES_PAT}\.?\s+\d{{4}}\b",
+    rf"\d(?<!\w\d)\d?\s+{_MONTH_NAMES_PAT}\.?\s+\d{{4}}\b",
     re.IGNORECASE,
 )
 _CLOCK_TIME_RE = re.compile(
-    r"\b\d{2}:\d{2}:\d{2}(?:\.\d+)?"
+    r"\d(?<!\w\d)\d:\d{2}:\d{2}(?:\.\d+)?"
     r"(?:\s*(?:Z|UTC|GMT|EST|EDT|PST|PDT|CST|CDT|MST|MDT|[+-]\d{2}:?\d{2}))?\b",
     re.IGNORECASE,
 )
 
 
-def _strip_volatile_system_text(text: str) -> str:
-    """Strip volatile `<system-reminder>` blocks and ISO/per-turn timestamps for tertiary hashing."""
+# Each date pattern with a cheaper one that is found wherever it can match.
+_FOUR_DIGIT_DASH_RE = re.compile(r"\d{4}-")
+_VOLATILE_DATES = (
+    (_ISO_DATETIME_RE, _FOUR_DIGIT_DASH_RE),
+    (_ISO_DATE_RE, _FOUR_DIGIT_DASH_RE),
+    (_PROSE_DATE_MDY_RE, re.compile(r"\d,?\s+\d{4}")),
+    (_PROSE_DATE_DMY_RE, re.compile(r"\s\d{4}")),
+    (_CLOCK_TIME_RE, re.compile(r"\d\d:")),
+)
+# A date match holds only letters, digits, "_", spaces and , . : + - : a cut after any other character splits none.
+_DATE_CUT_RE = re.compile(r"[^\w\s,.:+\-]")
+
+
+@_keep_long
+def _strip_dates(text: str) -> str:
+    for pattern, screen in _VOLATILE_DATES:
+        if screen.search(text):
+            text = pattern.sub(" ", text)
+    return text
+
+
+def _strip_dates_head(text: str, need_chars: int) -> str:
+    """`_strip_dates` of as much of the text's head as gives more than `need_chars` normalized characters."""
+    pieces: list[str] = []
+    start = have = 0
+    while start < len(text) and have <= need_chars:
+        # An eighth more than is missing: collapsed spaces and dropped dates shorten the piece.
+        cut = _DATE_CUT_RE.search(text, start + need_chars - have + need_chars // 8 + 64)
+        end = cut.end() if cut else len(text)
+        pieces.append(_strip_dates(text[start:end]))
+        have += len(" ".join(pieces[-1].split()))
+        start = end
+    return "".join(pieces)
+
+
+def _strip_volatile_system_text(text: str, need_chars: int | None = None) -> str:
+    """Strip volatile `<system-reminder>` blocks and ISO/per-turn timestamps for tertiary hashing.
+
+    With `need_chars` the result may end early, once it holds more normalized characters than that.
+    """
     if not text:
         return text
     out = text
-    if "<system-reminder" in out.lower():
+    if _REMINDER_OPEN_RE.search(out):
         out = _SYSTEM_REMINDER_RE.sub(" ", out)
-        if "<system-reminder" in out.lower():
+        if _REMINDER_OPEN_RE.search(out):
             out = _SYSTEM_REMINDER_UNCLOSED_RE.sub(" ", out)
-    out = _ISO_DATETIME_RE.sub(" ", out)
-    out = _ISO_DATE_RE.sub(" ", out)
-    out = _PROSE_DATE_MDY_RE.sub(" ", out)
-    out = _PROSE_DATE_DMY_RE.sub(" ", out)
-    out = _CLOCK_TIME_RE.sub(" ", out)
-    return out
+    return _strip_dates(out) if need_chars is None else _strip_dates_head(out, need_chars)
 
 
 def _is_ascii_digits(val: str) -> bool:
-    """Strict ASCII decimal digit check (rejects Latin-1 superscripts like '²'; Opus #44d P2-8)."""
+    """Strict ASCII decimal digit check (rejects Latin-1 superscripts like '²'; Review #44d P2-8)."""
     return bool(val) and val.isascii() and val.isdigit()
 
 
@@ -274,6 +335,7 @@ class RouterConfig:
     initial_healthy: bool = False
     api_key: str = field(default="", repr=False)
     auth_protect_health: bool = False
+    model_aliases: dict[str, str] = field(default_factory=dict)  # asked name -> served model
 
     def effective_first_byte_timeout_s(self) -> float:
         return self.read_timeout_s if self.first_byte_timeout_s is None else self.first_byte_timeout_s
@@ -307,7 +369,7 @@ def resolve_api_key(cli_api_key: str | None) -> str:
 def is_request_authorized(req_headers: list[tuple[str, str]], expected_key: str) -> bool:
     """Constant-time API key check matching `Authorization: Bearer <key>` or `x-api-key: <key>`.
 
-    Opus Deep Audit #1 P0-2: matches `banz-f1-server` (`http_server.rs:2879`) semantics:
+    Deep Audit #1 P0-2: matches `banz-f1-server` (`http_server.rs:2879`) semantics:
       - Accepts if EITHER `Authorization: Bearer <key>` (case-insensitive `Bearer` scheme)
         OR `x-api-key: <key>` equals `expected_key` via `hmac.compare_digest`.
       - Rejects duplicate `Authorization` or duplicate `x-api-key` headers (anti-smuggling).
@@ -369,6 +431,8 @@ class BackendState:
     kv_epoch_now: tuple[int, int, int] | None = None  # v1.11: the same, last read from the copy's status
     kv: Any = None  # v1.11: the copy's KvView from its status (None until polled)
     kv_epoch_got_at: float = 0.0  # when the last accepted status reply arrived
+    model_entries: dict[str, dict[str, Any]] = field(default_factory=dict)  # model id -> what the copy tells of it
+    models_until: float = 0.0  # the copy is asked for its models again from this time on
     drain_until: float = 0.0  # no new requests before this time; a lease, so a dead deploy script cannot park a copy
 
     @property
@@ -401,6 +465,7 @@ class BackendState:
             "answer_failures": self.answer_failures,
             "answer_down": self.answer_down,
             "last_answer": self.last_answer,
+            "models": list(self.model_entries),
         }
 
 
@@ -429,10 +494,16 @@ def parse_backend_url(raw_url: str, index: int, *, initial_healthy: bool = False
     )
 
 
+@_keep_long
+def _normalized(part: str) -> bytes:
+    """The words of one chunk with one space between them."""
+    return " ".join(part.split()).encode("utf-8", errors="replace")
+
+
 class _NormalizedSectionHasher:
     """Incremental whitespace-normalizing UTF-8 SHA-256 hasher with strict byte caps.
 
-    Opus #44d-2 P1-3 + NIT 8: budgets strictly in UTF-8 bytes (never mixing character counts
+    Review #44d-2 P1-3 + NIT 8: budgets strictly in UTF-8 bytes (never mixing character counts
     with byte counts), streams across every block of a multi-block content list in O(N) time
     and O(tail_bytes) RAM, and matches `sha256(" ".join(text.strip().split()).encode("utf-8"))`
     when within `max_bytes`. If normalized UTF-8 output exceeds `max_bytes`, also digests the
@@ -494,37 +565,30 @@ class _NormalizedSectionHasher:
     def feed_text(self, text: str) -> None:
         if not text or self.max_bytes <= 0:
             return
-        if self.head_only and self._head_used >= self.max_bytes:
-            return
-        chunk_chars = 65536
-        for start in range(0, len(text), chunk_chars):
-            if self.head_only and self._head_used >= self.max_bytes:
+        for start in range(0, len(text), _HASH_CHUNK_CHARS):
+            if self._head_full():
                 return
-            part = text[start : start + chunk_chars]
-            lead_ws = part[0].isspace()
-            trail_ws = part[-1].isspace()
-            tokens = part.split()
-            if not tokens:
+            part = text[start : start + _HASH_CHUNK_CHARS]
+            words = _normalized(part)
+            if not words:
                 if self._has_any_token:
                     self._pending_space = True
                 continue
-            if self._has_any_token and (self._pending_space or lead_ws):
-                self._feed_bytes(b" ")
-            for idx, tok in enumerate(tokens):
-                if self.head_only and self._head_used >= self.max_bytes:
-                    return
-                if idx > 0:
-                    self._feed_bytes(b" ")
-                self._feed_bytes(tok.encode("utf-8", errors="replace"))
-                self._has_any_token = True
-            self._pending_space = trail_ws
+            lead = b" " if self._has_any_token and (self._pending_space or part[0].isspace()) else b""
+            self._feed_bytes(lead + words if lead else words)
+            self._has_any_token = True
+            self._pending_space = part[-1].isspace()
+
+    def _head_full(self) -> bool:
+        """Nothing more can change the digest of a head-only section."""
+        return self.head_only and self._head_used >= self.max_bytes
 
     def _clean_text(self, text: str) -> str:
         """Drop per-request Claude Code billing headers and (optionally) volatile metadata."""
-        if not text:
-            return text
+        if not text or self._head_full():
+            return ""
         out = text
-        if self.skip_billing_header and BILLING_HEADER_PREFIX in out.lower():
+        if self.skip_billing_header and _BILLING_FIRST_RE.match(out):
             lines = out.splitlines(keepends=True)
             idx = 0
             dropped = False
@@ -534,7 +598,7 @@ class _NormalizedSectionHasher:
             if dropped:
                 out = "".join(lines[idx:])
         if self.strip_volatile and out:
-            out = _strip_volatile_system_text(out)
+            out = _strip_volatile_system_text(out, self.max_bytes)
         return out
 
     def feed_content(self, content: object, _depth: int = 0) -> None:
@@ -627,7 +691,7 @@ def _feed_leading_turn_items(
 ) -> None:
     """Hash all system/developer and leading non-assistant items before the first assistant turn.
 
-    Opus #44d-3 P1-4 + P2-N6: works identically for Chat/Anthropic `messages` lists and
+    Review #44d-3 P1-4 + P2-N6: works identically for Chat/Anthropic `messages` lists and
     Responses API `input` lists (including multi-message leading user boilerplate such as
     environment context followed by the user's real prompt, while staying Turn-N stable once
     the model emits an `assistant` message, `reasoning`, or tool call).
@@ -899,7 +963,7 @@ async def _await_with_timeout(coro: Any, timeout_s: float) -> Any:
 
 
 async def _drain_client(writer: asyncio.StreamWriter, timeout_s: float) -> bool:
-    """Bounded client drain preventing stalled sockets from pinning `inflight` (Opus #44d P2-11).
+    """Bounded client drain preventing stalled sockets from pinning `inflight` (Review #44d P2-11).
 
     W23-R4 Area 7 fast path: skips `await writer.drain()` when the open transport write buffer
     is already empty (`get_write_buffer_size() == 0`), avoiding per-chunk Task/timer churn.
@@ -918,7 +982,7 @@ async def _drain_client(writer: asyncio.StreamWriter, timeout_s: float) -> bool:
         await _await_with_timeout(writer.drain(), timeout_s)
         return True
     except asyncio.TimeoutError:
-        # Opus #44d-2 NIT 6: abort buffered transport immediately so it cannot outlive the slot.
+        # Review #44d-2 NIT 6: abort buffered transport immediately so it cannot outlive the slot.
         if transport is not None:
             with contextlib.suppress(Exception):
                 transport.abort()
@@ -1017,7 +1081,8 @@ class Dp4RouterState:
         self._provisional_system_prefix: OrderedDict[str, dict[int, tuple[int, float]]] = OrderedDict()
         self._provisional_leading_system_prefix: OrderedDict[str, dict[int, tuple[int, float]]] = OrderedDict()
         self._backend_provisional: dict[int, list[ProvisionalAffinity]] = {}
-        self._rr_cursor: int = 0
+        self._cursors: dict[str, int] = {}  # round robin of each model by itself: two models in turn would share steps
+        self._turn: str = ""  # the model whose copies are being chosen from ("" = not chosen by model)
         self.requests_total: int = 0
         self.prefix_hits_total: int = 0
         self.system_prefix_hits_total: int = 0
@@ -1038,6 +1103,14 @@ class Dp4RouterState:
         self.last_acquire_was_provisional: bool = False
         self.last_provisional_affinity: ProvisionalAffinity | None = None
         self.started_at: float = float(clock())
+
+    @property
+    def _rr_cursor(self) -> int:
+        return self._cursors.get(self._turn, 0)
+
+    @_rr_cursor.setter
+    def _rr_cursor(self, index: int) -> None:
+        self._cursors[self._turn] = index
 
     def healthy_count(self) -> int:
         return sum(1 for b in self.backends if b.healthy)
@@ -1254,7 +1327,7 @@ class Dp4RouterState:
     ) -> bool:
         """Record prefix -> backend affinity.
 
-        Opus audit P2-1: When `preserve_existing_healthy=True` (used after a Q4 spill off a busy
+        Review audit P2-1: When `preserve_existing_healthy=True` (used after a Q4 spill off a busy
         warm card onto an idle card), keep an existing live, non-expired, healthy mapping intact
         so a short side request cannot pull a long session's affinity off its warm card.
         Returns `True` if `backend_index` was written, `False` if skipped/preserved.
@@ -1550,6 +1623,7 @@ class Dp4RouterState:
         leading_system_key: str | None = None,
         exclude: set[int] | None = None,
         body_bytes: int = 0,
+        model: str = "",
     ) -> tuple[BackendState, bool] | None:
         """Select a healthy backend using three-tier prefix-aware least-busy scoring and increment `inflight`.
 
@@ -1564,6 +1638,7 @@ class Dp4RouterState:
         Caller MUST pair every non-None return with `release_backend(backend)` (and on HTTP 2xx call
         `confirm_provisional_affinity`, or on pre-200 failure call `rollback_provisional_affinity`).
         """
+        self._turn = model
         self.last_acquire_q4_spill = False
         self.last_acquire_hit_kind = "miss"
         self.last_acquire_was_provisional = False
@@ -1869,7 +1944,7 @@ async def _read_chunked_request_body(
     max_bytes: int,
     timeout_s: float,
 ) -> bytes | tuple[int, str]:
-    """Read HTTP/1.1 chunked request body under one total deadline (Opus #44d-2 P2-N3)."""
+    """Read HTTP/1.1 chunked request body under one total deadline (Review #44d-2 P2-N3)."""
     deadline = time.monotonic() + max(0.05, timeout_s)
 
     def _rem() -> float:
@@ -2012,6 +2087,8 @@ class BanzDp4Router:
     def __init__(self, cfg: RouterConfig) -> None:
         self.cfg = cfg
         self.state = Dp4RouterState(cfg)
+        self.models = models.ModelCatalog(self.state.backends, cfg.model_aliases, max(1, cfg.max_connections))
+        self._models_task: asyncio.Task[None] | None = None  # copies being asked for their models
         self._server: asyncio.AbstractServer | None = None
         self._probe_task: asyncio.Task[None] | None = None
         self._answer_task: asyncio.Task[Any] | None = None  # v1.10 answer-checked health round in flight
@@ -2019,6 +2096,7 @@ class BanzDp4Router:
         self._kv_task: asyncio.Task[Any] | None = None  # v1.11 KV status poll in flight
         self._next_kv_poll = 0.0
         self._kv_alerts = v110.KvAlerts(self.cfg.kv_high_water)
+        self._hash_turn = asyncio.Lock()
         self._stop_event = asyncio.Event()
         self._active_connections: int = 0
         self.bound_port: int = cfg.port
@@ -2044,7 +2122,43 @@ class BanzDp4Router:
                 continue
             if r is True:
                 healthy += 1
+        self._ask_models([r is True for r in results])
+        if initial and self._models_task is not None:
+            await self._models_task
         return healthy
+
+    def _ask_models(self, answered: list[bool]) -> None:
+        """Ask the copies that are due for their models, beside the health rounds and never two rounds at once."""
+        now = time.monotonic()
+        due = self.models.due(answered, now)
+        if due and (self._models_task is None or self._models_task.done()):
+            self._models_task = asyncio.create_task(self._read_models(due, now))
+
+    async def _read_models(self, due: list[BackendState], now: float) -> None:
+        async def one(b: BackendState) -> None:
+            if await models.read_models(b, self.cfg.health_timeout_s, now):
+                self.state.forget_backend_kv(b.index)
+        await asyncio.gather(*(one(b) for b in due), return_exceptions=True)
+
+    async def _choose_model(self, method: str, path: str, headers: list[tuple[str, str]], body: bytes,
+                            writer: asyncio.StreamWriter) -> models.ModelRoute | None:
+        """The copies a request may go to; None when it was answered here."""
+        listing = path == models.MODELS_PATH or path.startswith(models.MODELS_PATH + "/")
+        if not (self.models.several() if listing else method == "POST" and self.models.reads_names()):
+            return models.ModelRoute(body=body)
+        anthropic = path.startswith("/v1/messages") or (listing and any(k.lower() == "anthropic-version" for k, _ in headers))
+        if listing:
+            status, told = self.models.answer(path)
+            raw = models.refusal(anthropic, status, told) if isinstance(told, str) else json.dumps(told).encode()
+            await _write_simple_response(writer, status, b"" if method == "HEAD" else raw, extra_headers=models.retry_headers(status))
+            return None
+        found = await asyncio.to_thread(models.find_model, body) if len(body) > ASYNC_HASH_OFFLOAD_BYTES else models.find_model(body)
+        route = self.models.route(found, body)
+        if not route.status:
+            return route
+        await _write_simple_response(writer, route.status, models.refusal(anthropic, route.status, route.message),
+                                     extra_headers=route.headers())
+        return None
 
     def _maybe_answer_check(self) -> None:
         """v1.10: start one answer-checked health round every `answer_check_interval_s` (0 = off), never two at once."""
@@ -2080,7 +2194,7 @@ class BanzDp4Router:
                 await self.probe_all_once()
                 self._maybe_answer_check()
                 self._maybe_kv_poll()
-            except (asyncio.TimeoutError, ConnectionError, OSError, RuntimeError, ValueError, LookupError) as exc:
+            except Exception as exc:  # a dead health loop would freeze every copy's state for good
                 v110.log_stderr(f"[banz_dp4_router] health round failed, the next one still runs: {exc!r}")
 
     async def start(self, *, run_initial_probe: bool = True) -> None:
@@ -2110,7 +2224,7 @@ class BanzDp4Router:
             self._probe_task = None
         if self._server is not None:
             self._server.close()
-            # Opus #44d P2-14: bound wait_closed() on Python 3.12+ so SIGTERM never hangs.
+            # Review #44d P2-14: bound wait_closed() on Python 3.12+ so SIGTERM never hangs.
             with contextlib.suppress(asyncio.TimeoutError, Exception):
                 await asyncio.wait_for(
                     self._server.wait_closed(),
@@ -2133,7 +2247,8 @@ class BanzDp4Router:
             code, message = 404, f"no copy on port {port[:16]!r}"
         elif not _is_ascii_digits(secs):
             code, message = 400, "secs must be a whole number"
-        elif secs.strip("0") and not self.state.has_eligible_backend(exclude={backend.index}):
+        elif secs.strip("0") and not self.state.has_eligible_backend(
+                exclude={backend.index} | self.models.foreign_to(backend)):
             code, message = 409, "refused: no other copy can take requests"
         if backend is None or code != 200:
             await _write_simple_response(client_writer, code, _error_payload(DRAIN_PATH, code, message))
@@ -2239,7 +2354,7 @@ class BanzDp4Router:
                 )
                 return
 
-            # Opus Deep Audit #1 P0-2: enforce constant-time API key auth BEFORE route probing,
+            # Deep Audit #1 P0-2: enforce constant-time API key auth BEFORE route probing,
             # `100 Continue`, or request-body buffering. Liveness probes `/health` and `/ready`
             # remain open unless `--auth-protect-health` is enabled.
             if self.cfg.api_key and (
@@ -2288,7 +2403,7 @@ class BanzDp4Router:
 
             body = b""
             if transfer_codings:
-                # Opus #44d P2-15: `chunked` must be the exact final coding (and appear only once).
+                # Review #44d P2-15: `chunked` must be the exact final coding (and appear only once).
                 if transfer_codings[-1] != "chunked" or transfer_codings.count("chunked") != 1:
                     await _write_simple_response(
                         client_writer,
@@ -2419,6 +2534,25 @@ class BanzDp4Router:
                     with contextlib.suppress(OSError, RuntimeError):
                         transport.abort()
 
+    async def _prefix_keys(self, body: bytes) -> tuple[str | None, str | None, str | None]:
+        """The body's prefix hashes. Bodies hashed on the loop take turns in the order they came, and the loop
+        runs between two: a burst of long prompts holds the open streams for one hash at a time, not for all."""
+        hashed = functools.partial(
+            extract_all_prefix_hashes,
+            body,
+            self.cfg.prefix_bytes,
+            max_system_bytes=self.cfg.prefix_system_bytes,
+            max_leading_system_bytes=self.cfg.prefix_leading_system_bytes,
+            max_tools_bytes=self.cfg.prefix_tools_bytes,
+            tail_bytes=self.cfg.prefix_tail_bytes,
+        )
+        if len(body) > ASYNC_HASH_OFFLOAD_BYTES:
+            return await asyncio.to_thread(hashed)
+        async with self._hash_turn:
+            keys = hashed()
+            await asyncio.sleep(_BETWEEN_HASHES_S)
+        return keys
+
     async def _proxy_request(
         self,
         *,
@@ -2432,31 +2566,17 @@ class BanzDp4Router:
         client_writer: asyncio.StreamWriter,
     ) -> None:
         self.state.requests_total += 1
+        route = await self._choose_model(method, path_only, req_headers, body, client_writer)
+        if route is None:
+            return
+        body = route.body
         prefix_key: str | None = None
         system_key: str | None = None
         leading_system_key: str | None = None
         norm_path = path_only.rstrip("/") or "/"
         # Audit P2-4: only hash/record prefix affinity on generation paths (never /v1/messages/count_tokens).
         if method == "POST" and body and norm_path in PREFIX_ROUTED_PATHS:
-            if len(body) > ASYNC_HASH_OFFLOAD_BYTES:
-                prefix_key, system_key, leading_system_key = await asyncio.to_thread(
-                    extract_all_prefix_hashes,
-                    body,
-                    self.cfg.prefix_bytes,
-                    max_system_bytes=self.cfg.prefix_system_bytes,
-                    max_leading_system_bytes=self.cfg.prefix_leading_system_bytes,
-                    max_tools_bytes=self.cfg.prefix_tools_bytes,
-                    tail_bytes=self.cfg.prefix_tail_bytes,
-                )
-            else:
-                prefix_key, system_key, leading_system_key = extract_all_prefix_hashes(
-                    body,
-                    self.cfg.prefix_bytes,
-                    max_system_bytes=self.cfg.prefix_system_bytes,
-                    max_leading_system_bytes=self.cfg.prefix_leading_system_bytes,
-                    max_tools_bytes=self.cfg.prefix_tools_bytes,
-                    tail_bytes=self.cfg.prefix_tail_bytes,
-                )
+            prefix_key, system_key, leading_system_key = await self._prefix_keys(body)
             hdr_sess = ""
             for hk, hv in req_headers:
                 if hk.lower() in ("x-prompt-cache-key", "x-session-id") and hv.strip():
@@ -2467,10 +2587,11 @@ class BanzDp4Router:
                 sk_sha.update(b"sesskey\x00")
                 sk_sha.update(hdr_sess.encode("utf-8", errors="ignore"))
                 prefix_key = sk_sha.hexdigest()
+            prefix_key, system_key, leading_system_key = map(route.key, (prefix_key, system_key, leading_system_key))
         peer = client_writer.get_extra_info("peername")
         peer_ip = str(peer[0]) if isinstance(peer, tuple) and peer else ""
 
-        # Opus #44d P2-10: always strip `expect` so upstream never stalls on `100-continue`.
+        # Review #44d P2-10: always strip `expect` so upstream never stalls on `100-continue`.
         skip_req_hdrs = (
             HOP_BY_HOP_HEADERS | connection_tokens | {"host", "content-length", "expect"}
         )
@@ -2482,7 +2603,7 @@ class BanzDp4Router:
         if peer_ip:
             fwd_headers.append(("X-Forwarded-For", _sanitize_header_token(peer_ip)))
 
-        tried: set[int] = set()
+        tried: set[int] = set(route.foreign)
         max_attempts = max(1, min(len(self.state.backends), 1 + max(0, self.cfg.max_retries)))
         last_err = "no healthy DP4 backends available"
         last_status = 503
@@ -2506,6 +2627,7 @@ class BanzDp4Router:
                     leading_system_key=leading_system_key,
                     exclude=tried,
                     body_bytes=len(body),
+                    model=route.model,
                 )
                 if acquired is None:
                     break
@@ -2557,7 +2679,7 @@ class BanzDp4Router:
                         self.state.client_aborts_total += 1
                         return
 
-                    # Opus #44d P2-10: skip interim 1xx responses (e.g. 100 Continue, 102, 103).
+                    # Review #44d P2-10: skip interim 1xx responses (e.g. 100 Continue, 102, 103).
                     # Audit P2-6: bound response header wait with dedicated first_byte_timeout_s.
                     first_byte_to = self.cfg.effective_first_byte_timeout_s()
                     status_line = ""
@@ -2587,7 +2709,7 @@ class BanzDp4Router:
                     else:
                         raise ConnectionError("too many interim 1xx upstream responses")
 
-                    # Opus #44d P2-16: pre-first-byte retry on backend 503 when another healthy card exists.
+                    # Review #44d P2-16: pre-first-byte retry on backend 503 when another healthy card exists.
                     if (
                         up_status == 503
                         and attempt + 1 < max_attempts
@@ -2600,7 +2722,7 @@ class BanzDp4Router:
 
                     if 200 <= up_status < 300:
                         # W23-R3: promote pre-TTFT provisional affinity into confirmed LRU tables
-                        # (Opus audit P2-1: preserve existing healthy warm-card full_hash on Q4 spill).
+                        # (Review audit P2-1: preserve existing healthy warm-card full_hash on Q4 spill).
                         self.state.confirm_provisional_affinity(
                             provisional_res,
                             prefix_key=prefix_key,
@@ -2636,7 +2758,7 @@ class BanzDp4Router:
 
                     skip_resp = (HOP_BY_HOP_HEADERS - {"transfer-encoding"}) | resp_conn_tokens
                     if is_chunked:
-                        # Opus #44d P2-15 (RFC 9112 sec 6.3): never forward both TE and Content-Length.
+                        # Review #44d P2-15 (RFC 9112 sec 6.3): never forward both TE and Content-Length.
                         skip_resp = skip_resp | {"content-length"}
                         resp_content_length = None
                     out_lines = [status_line]
@@ -2658,7 +2780,7 @@ class BanzDp4Router:
                         if not has_cache_ctrl:
                             out_lines.append("Cache-Control: no-cache")
 
-                    # Opus #44d P2-9 & P2-11: isolate client write/drain failures from upstream
+                    # Review #44d P2-9 & P2-11: isolate client write/drain failures from upstream
                     # errors so a disconnected/stalled client NEVER marks a healthy backend down!
                     sent_headers_to_client = True
                     try:
@@ -2732,10 +2854,12 @@ class BanzDp4Router:
                     read.close()
                     self.state.release_backend(backend)
 
+            last_status, retry = route.last_word(last_status)
             await _write_simple_response(
                 client_writer,
                 last_status,
                 _error_payload(path_only, last_status, last_err),
+                extra_headers=retry,
             )
         finally:
             if not client_watch.done():
@@ -2963,6 +3087,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
         default=",".join(DEFAULT_BACKENDS),
         help="Comma-separated backend http://host:port URLs (default: 18284..18287)",
     )
+    ap.add_argument("--settings", default="",
+                    help='JSON file {"aliases": {"asked name": "served model"}}: names clients ask for that no copy serves (default: none)')
     ap.add_argument("--health-path", default="/ready", help="Backend readiness path (default: /ready)")
     ap.add_argument("--health-interval", type=float, default=2.0, help="Probe interval in seconds")
     ap.add_argument("--read-bucket-kib", type=int, default=64,
@@ -3230,6 +3356,11 @@ def main(argv: list[str] | None = None) -> int:
     if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in api_key):
         print("ERROR: --api-key / BANZ_API_KEY must not contain ASCII control characters", file=sys.stderr)
         return 2
+    try:
+        aliases = models.read_settings(args.settings)
+    except (OSError, ValueError) as exc:
+        print(f"ERROR: --settings: {exc}", file=sys.stderr)
+        return 2
     cfg = RouterConfig(
         host=args.host,
         port=args.port,
@@ -3266,6 +3397,7 @@ def main(argv: list[str] | None = None) -> int:
         max_retries=args.max_retries,
         api_key=api_key,
         auth_protect_health=args.auth_protect_health,
+        model_aliases=aliases,
     )
     # Fail closed on malformed backend URLs before starting the loop.
     try:

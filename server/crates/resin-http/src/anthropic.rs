@@ -3,6 +3,7 @@ use std::{collections::BTreeMap, convert::Infallible};
 use async_stream::stream;
 use axum::{
     Json,
+    body::Bytes,
     extract::State,
     http::HeaderMap,
     response::{
@@ -124,10 +125,8 @@ pub(crate) struct MessagesRequest {
     #[serde(default)]
     tools: Vec<Value>,
     max_tokens: Option<usize>,
-    #[serde(default = "default_temperature")]
-    temperature: f64,
-    #[serde(default = "default_top_p")]
-    top_p: f64,
+    temperature: Option<f64>,
+    top_p: Option<f64>,
     top_k: Option<u32>,
     seed: Option<i64>,
     #[serde(default)]
@@ -140,21 +139,15 @@ pub(crate) struct MessagesRequest {
     extra: BTreeMap<String, Value>,
 }
 
-const fn default_temperature() -> f64 {
-    1.0
-}
-
-const fn default_top_p() -> f64 {
-    1.0
-}
-
 pub async fn messages(
     State(state): State<AppState>,
     headers: HeaderMap,
-    Json(body): Json<MessagesRequest>,
+    body: Bytes,
 ) -> RequestResult<Response> {
+    let body: MessagesRequest = crate::body::read(&body).map_err(to_anthropic_error)?;
     let stream = body.stream;
     let mut request = conversation_request(&state, &headers, body).map_err(to_anthropic_error)?;
+    state.check_request(&request).map_err(to_anthropic_error)?;
     state.pass_images(&mut request.messages).await.map_err(to_anthropic_error)?;
     let slot = match state.admit_context(&request, false).await {
         Ok(slot) => slot,
@@ -173,12 +166,14 @@ pub async fn messages(
 pub async fn count_tokens(
     State(state): State<AppState>,
     headers: HeaderMap,
-    Json(mut body): Json<MessagesRequest>,
+    body: Bytes,
 ) -> RequestResult<Response> {
+    let mut body: MessagesRequest = crate::body::read(&body).map_err(to_anthropic_error)?;
     // The count endpoint has no generation budget. Reuse the Messages prompt
     // normalization without requiring the generation-only max_tokens field.
     body.max_tokens = Some(1);
     let request = conversation_request(&state, &headers, body).map_err(to_anthropic_error)?;
+    state.check_request(&request).map_err(to_anthropic_error)?;
     Ok(token_count_response(&state, request, false).await)
 }
 
@@ -198,11 +193,13 @@ fn conversation_request(
     if max_tokens == 0 {
         return Err(invalid_request("max_tokens must be positive"));
     }
-    validate_sampling(body.temperature, body.top_p, body.top_k, body.seed)?;
+    let sampling = state.sampling.or(body.temperature, body.top_p, body.top_k);
+    validate_sampling(sampling.temperature, sampling.top_p, sampling.top_k, body.seed)?;
     if body.stop_sequences.iter().any(String::is_empty) {
         return Err(invalid_request("stop sequences must not be empty"));
     }
     body.extra.remove(FIRST_USER_PREFIX_BYTES_KEY);
+    crate::body::drop_nulls(&mut body.extra);
     let mut messages = Vec::new();
     if let Some(system) = body.system {
         messages.push(json!({"role": "system", "content": content_text(&system)?}));
@@ -250,9 +247,9 @@ fn conversation_request(
         messages,
         tools,
         max_output_tokens: Some(max_tokens),
-        temperature: body.temperature,
-        top_p: body.top_p,
-        top_k: body.top_k,
+        temperature: sampling.temperature,
+        top_p: sampling.top_p,
+        top_k: sampling.top_k,
         seed: body.seed,
         logprobs: false,
         top_logprobs: 0,
@@ -358,6 +355,17 @@ impl UserTurn {
     }
 }
 
+/// Takes the pictures out of a tool's result, each leaving a line that says where it went: the models read pictures in
+/// user turns only.
+fn take_pictures(content: &mut Value) -> RequestResult<Vec<Value>> {
+    let mut pictures = Vec::new();
+    for block in content.as_array_mut().into_iter().flatten().filter(|b| b["type"] == "image") {
+        pictures.push(media_passthrough::image_part(block).map_err(anthropic_invalid_request)?);
+        *block = json!({"type": "text", "text": "[image: shown after the tool results]"});
+    }
+    Ok(pictures)
+}
+
 fn tool_result_message(block: &Value) -> RequestResult<Value> {
     let is_error = block.get("is_error").and_then(Value::as_bool) == Some(true);
     let mut result_text = content_text(block.get("content").unwrap_or(&Value::Null))?;
@@ -383,7 +391,8 @@ fn normalize_user_blocks(role: &str, blocks: Vec<Value>, images: bool) -> Reques
     let mut normalized = Vec::new();
     let mut turn = UserTurn::default();
     let mut saw_text_like_block = false;
-    for block in blocks {
+    let mut shown_after = Vec::new();
+    for mut block in blocks {
         match block.get("type").and_then(Value::as_str) {
             Some("text") => {
                 saw_text_like_block = true;
@@ -407,6 +416,9 @@ fn normalize_user_blocks(role: &str, blocks: Vec<Value>, images: bool) -> Reques
                     normalized.push(json!({"role": role, "content": turn.take_content()}));
                     saw_text_like_block = false;
                 }
+                if images {
+                    shown_after.extend(take_pictures(&mut block["content"])?);
+                }
                 normalized.push(tool_result_message(&block)?);
             }
             Some(block_type) => {
@@ -420,6 +432,10 @@ fn normalize_user_blocks(role: &str, blocks: Vec<Value>, images: bool) -> Reques
                 ));
             }
         }
+    }
+    if !shown_after.is_empty() {
+        turn.flush_text();
+        turn.parts.splice(0..0, shown_after);
     }
     if !turn.is_empty() || (saw_text_like_block && normalized.is_empty()) {
         normalized.push(json!({"role": role, "content": turn.take_content()}));

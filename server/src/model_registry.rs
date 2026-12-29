@@ -369,6 +369,9 @@ pub struct ShardingPolicy {
 pub struct ModelSpec {
     pub model_id: String,
     pub family: String,
+    /// The thinking efforts that differ for this model, weakest first (empty: the spec does not say).
+    #[serde(default)]
+    pub thinking_efforts: Vec<String>,
     pub num_layers: u32,
     pub hidden_size: u32,
     pub vocab_size: u32,
@@ -536,6 +539,8 @@ impl ModelSpec {
             .and_then(Value::as_str)
             .unwrap_or("unknown")
             .to_string();
+        let efforts = root.get("thinking_efforts").and_then(Value::as_array);
+        let thinking_efforts = efforts.into_iter().flatten().filter_map(Value::as_str).map(ToOwned::to_owned).collect();
         let hf_ref = root.get("hf_reference");
         let hf_model_type = hf_ref
             .and_then(|h| h.get("model_type"))
@@ -978,6 +983,7 @@ impl ModelSpec {
         Ok(Self {
             model_id,
             family,
+            thinking_efforts,
             num_layers,
             hidden_size,
             vocab_size,

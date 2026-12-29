@@ -1686,7 +1686,8 @@ pub fn known_kv_dtype_bits_per_elem(raw: &str) -> Option<f64> {
         | "fwht_int4"
         | "int4_symmetric_group32"
         | "int4_symmetric_group256"
-        | "turboquant_fwht" => Some(4.0),
+        | "turboquant_fwht"
+        | "fp4_e2m1_group32" => Some(4.0),
         "bit3_qjl1_425" | "bit3_plus_qjl1" | "bit3qjl1" => Some(4.25),
         "fp8" | "fp8_e4m3" | "fp8_e5m2" | "f8_e4m3" | "int8" => Some(8.0),
         "bf16" | "bfloat16" | "fp16" | "float16" => Some(16.0),
@@ -3480,6 +3481,14 @@ mod tests {
             ApplyOptions::permissive(),
         )
         .unwrap();
+    }
+
+    #[test]
+    fn fp4_chat_memory_passes_the_4_bit_policy_as_in_the_engine() {
+        assert!(check_kv_dtype_policy("fp4_e2m1_group32", true).is_ok());
+        for wide in ["fp8_e4m3", "bf16", "fp4_of_another_form"] {
+            assert!(check_kv_dtype_policy(wide, true).is_err(), "{wide}");
+        }
     }
 
     #[test]

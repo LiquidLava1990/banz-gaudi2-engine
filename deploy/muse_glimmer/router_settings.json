@@ -1,0 +1,8 @@
+{
+  "aliases": {
+    "Muse-Glimmer-1.5-30B": "muse_glimmer_1.5_30b",
+    "muse-glimmer-1.5-30b": "muse_glimmer_1.5_30b",
+    "muse-glimmer-1.5": "muse_glimmer_1.5_30b",
+    "muse-glimmer": "muse_glimmer_1.5_30b"
+  }
+}

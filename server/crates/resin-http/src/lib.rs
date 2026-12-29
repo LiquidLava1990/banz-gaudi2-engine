@@ -1,7 +1,9 @@
 #![forbid(unsafe_code)]
 
 mod anthropic;
+mod body;
 pub mod context_slot;
+pub mod guided;
 pub mod media_passthrough;
 mod metrics;
 mod metrics_encoder;
@@ -47,6 +49,42 @@ pub const EVENT_QUEUE_CAPACITY: usize = 64;
 pub type TokenCounter =
     Arc<dyn Fn(ConversationRequest, oneshot::Sender<Result<usize, String>>) + Send + Sync>;
 
+/// Says why the engine cannot serve a request, before it takes a place in the queue.
+pub type RequestCheckFn = Arc<dyn Fn(&ConversationRequest) -> Result<(), String> + Send + Sync>;
+#[derive(Clone)]
+pub struct RequestCheck(pub RequestCheckFn);
+
+impl std::fmt::Debug for RequestCheck {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("RequestCheck")
+    }
+}
+
+/// What a request that names no sampling gets, by field; the makers of a model say it in their generation config.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Sampling {
+    pub temperature: f64,
+    pub top_p: f64,
+    pub top_k: Option<u32>,
+}
+
+impl Default for Sampling {
+    fn default() -> Self {
+        Self { temperature: 1.0, top_p: 1.0, top_k: None }
+    }
+}
+
+impl Sampling {
+    /// The request's own fields, each missing one from `self`.
+    fn or(self, temperature: Option<f64>, top_p: Option<f64>, top_k: Option<u32>) -> Self {
+        Self {
+            temperature: temperature.unwrap_or(self.temperature),
+            top_p: top_p.unwrap_or(self.top_p),
+            top_k: top_k.or(self.top_k),
+        }
+    }
+}
+
 /// Static configuration for HTTP route handlers.
 #[derive(Clone, Debug)]
 pub struct RouteConfig {
@@ -83,8 +121,20 @@ pub struct RouteConfig {
     /// Other model names accepted as the served model (switchover aliases).
     pub model_aliases: Vec<String>,
 
+    /// What else the `/v1/models` entry tells about the model (family, thinking efforts, cards).
+    pub model_facts: serde_json::Map<String, Value>,
+
     /// Prompt limit with an optional long-context slot; `None` admits every prompt.
     pub context_limit: Option<ContextLimit>,
+
+    /// Answer formats are followed or refused (`guided`); off keeps today's silence about them.
+    pub guided: bool,
+
+    /// What the engine refuses in a request becomes a 400 here; `None` leaves it to the engine's own error.
+    pub request_check: Option<RequestCheck>,
+
+    /// The sampling of a request that names none.
+    pub sampling: Sampling,
 }
 
 impl Default for RouteConfig {
@@ -101,7 +151,11 @@ impl Default for RouteConfig {
             image_passthrough: false,
             image_limits: ImageLimits::default(),
             model_aliases: Vec::new(),
+            model_facts: serde_json::Map::new(),
             context_limit: None,
+            guided: false,
+            request_check: None,
+            sampling: Sampling::default(),
         }
     }
 }
@@ -120,7 +174,11 @@ struct AppState {
     image_passthrough: bool,
     image_limits: ImageLimits,
     model_aliases: Arc<[String]>,
+    model_facts: Arc<serde_json::Map<String, Value>>,
     context_limit: Option<ContextLimit>,
+    guided: bool,
+    request_check: Option<RequestCheck>,
+    sampling: Sampling,
     long_slot: Arc<std::sync::atomic::AtomicBool>,
 }
 
@@ -152,6 +210,15 @@ fn first_reply_number() -> u64 {
 }
 
 impl AppState {
+    /// A request whose answer format cannot be followed, or that the engine cannot serve, is a bad request.
+    fn check_request(&self, request: &ConversationRequest) -> RequestResult<()> {
+        if self.guided {
+            guided::plan_of(&request.tools, &request.extra).map_err(openai::invalid_request)?;
+        }
+        let check = self.request_check.as_ref();
+        check.map_or(Ok(()), |check| (check.0)(request)).map_err(openai::invalid_request)
+    }
+
     /// Passthrough on: fetches and checks every image (400 on any limit); off: nothing to do.
     async fn pass_images(&self, messages: &mut [Value]) -> RequestResult<()> {
         if !self.image_passthrough {
@@ -188,14 +255,6 @@ impl AppState {
             Err(_) => return Err(openai::invalid_request("token counting stopped").into_response()),
         };
         context_slot::admit(limit, &self.long_slot, tokens, openai)
-    }
-
-    fn enqueue(
-        &self,
-        request: ConversationRequest,
-        error_kind: &str,
-    ) -> RequestResult<(ResponseMetadata, mpsc::Receiver<GenerationEvent>)> {
-        self.enqueue_with_slot(request, error_kind, None)
     }
 
     fn enqueue_with_slot(
@@ -256,7 +315,11 @@ pub fn router(
         image_passthrough: routes.image_passthrough,
         image_limits: routes.image_limits,
         model_aliases: routes.model_aliases.into(),
+        model_facts: Arc::new(routes.model_facts),
         context_limit: routes.context_limit,
+        guided: routes.guided,
+        request_check: routes.request_check,
+        sampling: routes.sampling,
         long_slot: Arc::new(std::sync::atomic::AtomicBool::new(false)),
     };
     let mut router = Router::new().route("/health", get(openai::health));
@@ -275,6 +338,7 @@ pub fn router(
     if routes.enable_openai {
         router = router
             .route("/v1/models", get(openai::models))
+            .route("/v1/models/{id}", get(openai::model))
             .route("/v1/chat/completions", post(openai::chat_completions))
             .route("/v1/responses", post(openai::responses))
             .route("/v1/responses/input_tokens", post(openai::input_tokens));

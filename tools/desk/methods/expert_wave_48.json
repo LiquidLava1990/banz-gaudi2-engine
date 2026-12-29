@@ -1,0 +1,53 @@
+{
+ "like": "expert_group",
+ "name": "expert_wave_48",
+ "says": "The same work in a writing step of 48 rows: few rows an expert, so the unpacking is nearly all of it; some experts may lie unpacked in card memory.",
+ "facts": {
+  "rows": [
+   1,
+   1,
+   1,
+   2,
+   3,
+   1,
+   12,
+   3,
+   1,
+   2,
+   5,
+   1,
+   5,
+   1,
+   2,
+   3,
+   1,
+   1,
+   1,
+   6,
+   1,
+   4,
+   2
+  ],
+  "rows_from": "the same recorded counts, decode, 48 rows drawn (D)",
+  "kept_most": 8
+ },
+ "choices": {
+  "rows_most": {
+   "values": [
+    1024
+   ]
+  },
+  "kept": {
+   "values": [
+    0,
+    2,
+    4,
+    6,
+    8
+   ]
+  }
+ },
+ "control": {
+  "rows_most": 1024
+ }
+}

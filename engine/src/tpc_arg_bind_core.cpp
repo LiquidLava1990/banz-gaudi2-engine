@@ -8,11 +8,17 @@
 namespace banz::binders::detail {
 namespace {
 
+// Rows of a norm launch: the step's tokens times the norm rows of one token.
+uint32_t norm_rows(const Rule& r) {
+    const auto* np = r.payload<ge::OpNormPayload>();
+    return r.in.rows * (np ? std::max(1u, np->rows_per_token) : 1u);
+}
+
 // GLM add_rms (banz_glm53_runner.cpp:17366), Qwen residual rmsnorm (banz_qwen4_runner.cpp:24144).
 void norm_common(Rule& r) {
     const auto* np  = r.payload<ge::OpNormPayload>();
     const uint32_t w = np ? np->hidden_size : r.in.hidden;
-    const uint32_t t = r.in.rows;
+    const uint32_t t = norm_rows(r);
     r.t("gamma", tensor_1d(0, kBf16, w));
     r.t("norm_out", tensor_2d(0, kBf16, w, t));
     r.f32("epsilon", np ? np->eps : 1e-6f);
@@ -22,17 +28,32 @@ void norm_common(Rule& r) {
 
 void rule_rms_norm(Rule& r) {
     const auto* np = r.payload<ge::OpNormPayload>();
-    r.t("x", tensor_2d(0, kBf16, np ? np->hidden_size : r.in.hidden, r.in.rows));
+    r.t("x", tensor_2d(0, kBf16, np ? np->hidden_size : r.in.hidden, norm_rows(r)));
     norm_common(r);
 }
 
 void rule_residual_add_rms_norm(Rule& r) {
     const auto* np  = r.payload<ge::OpNormPayload>();
     const uint32_t w = np ? np->hidden_size : r.in.hidden;
-    r.t("x", tensor_2d(0, kBf16, w, r.in.rows));
-    r.t("residual", tensor_2d(0, kBf16, w, r.in.rows));
-    r.t("residual_out", tensor_2d(0, kBf16, w, r.in.rows));
+    r.t("x", tensor_2d(0, kBf16, w, norm_rows(r)));
+    r.t("residual", tensor_2d(0, kBf16, w, norm_rows(r)));
+    r.t("residual_out", tensor_2d(0, kBf16, w, norm_rows(r)));
     norm_common(r);
+}
+
+// A block's post norm, the residual add and the next pre norm in one launch (kernels/src/banz_norm_add_norm_bf16.c).
+void rule_norm_add_norm(Rule& r) {
+    const auto* np = r.payload<ge::OpNormPayload>();
+    if (!np || np->post_norm_layer < 0) return r.fail("needs a norm node that took a post norm (core/step_fusions.hpp)");
+    const uint32_t w = np->hidden_size, t = norm_rows(r);
+    if (!ge::norm_add_norm_takes(w)) return r.fail("row width " + std::to_string(w) + " is not 128 x (1 to 60)");
+    for (const char* rows : {"x", "residual", "residual_out", "norm_out"}) r.t(rows, tensor_2d(0, kBf16, w, t));
+    for (const char* weight : {"post_gamma", "gamma"}) r.t(weight, tensor_1d(0, kBf16, w));
+    r.f32("post_eps", np->post_eps);
+    r.f32("post_offset", np->post_plus_one ? 1.0f : 0.0f);
+    r.f32("eps", np->eps);
+    r.f32("offset", np->gemma_plus_one ? 1.0f : 0.0f);
+    r.space({t, 1u, 1u}, {row_box(t), 1u, 1u});
 }
 
 // GLM emit_embed_expand (banz_glm53_runner.cpp:26566), Qwen MTP embed (banz_qwen4_runner.cpp:18512).
@@ -145,6 +166,7 @@ void rule_int4_kv_dequant(Rule& r) {
 void register_core_rules(std::map<std::string, RuleFn, std::less<>>& t) {
     t["rms_norm_bf16"]              = rule_rms_norm;
     t["residual_add_rms_norm_bf16"] = rule_residual_add_rms_norm;
+    t[ge::kNormAddNormKernel]       = rule_norm_add_norm;
     t["embedding_lookup_bf16"]      = rule_embedding_lookup;
     t["swiglu_bf16"]                = rule_swiglu;
     t["fp8_dequant_bf16"]           = rule_fp8_dequant;

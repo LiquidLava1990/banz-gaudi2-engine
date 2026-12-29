@@ -7,14 +7,28 @@
 #pragma once
 
 #include "banz/abort_coordinator.hpp"
+#include "banz/core/chain_pool_budget.hpp"
 #include "banz/hw_direct_scal.hpp"
 #include "banz/mme_cache.hpp"
 
+#include <atomic>
 #include <cstdint>
+#include <cstdio>
+#include <memory>
 #include <string>
 #include <vector>
 
 namespace banz {
+
+// One line the first time a card port with no card is asked to free (a caller bug: what it holds stays until its card
+// closes). Kept chains never come here: they go back through their ::ge::ChainHome.
+inline void warn_free_without_card(const char* what) noexcept {
+    static std::atomic<bool> said{false};
+    if (!said.exchange(true, std::memory_order_relaxed)) {
+        std::fprintf(stderr, "[WARN] a %s was freed through a card port with no card (detached): nothing was freed, it "
+                             "stays until its card closes\n", what);
+    }
+}
 
 class LaunchPort {
 public:
@@ -35,6 +49,10 @@ public:
     virtual bool launch_chain_sync(const ::ge::PreparedChain& chain, ::ge::LaunchTimingUs* timing,
                                    std::string* err)                                                  = 0;
     virtual void free_prepared_chain(::ge::PreparedChain& chain) noexcept                            = 0;
+    // Where the port's kept chains go back (::ge::ChainHome): a chain's cache frees each there, never through the port,
+    // which may be detached or gone by then. Every port names one (a card port its card's; nullptr only while it has
+    // no card, when it prepares nothing).
+    virtual std::shared_ptr<::ge::ChainHome> chain_home() const noexcept                              = 0;
     // Async chains (one CCB a chain, no host wait) and the one wait that drains them all.
     virtual bool has_async_chain() const noexcept                                                     = 0;
     virtual bool launch_chain_async(const ::ge::PreparedChain& chain, std::string* err)               = 0;
@@ -45,6 +63,17 @@ public:
         return true;
     }
     virtual bool wait_chain(std::string* err)                                                          = 0;
+    // The card's chain pool budget (banz/core/chain_pool_budget.hpp); nullptr when it is off or the port has none.
+    virtual core::ChainPoolBudget* chain_pool_budget() const noexcept { return nullptr; }
+    // Compiles and runs `ops` once with no kept image (no pool allocation): how a step goes on when the pool has no
+    // room for a kept chain. False on a port without it.
+    virtual bool launch_temp_chain_sync(const std::vector<::ge::ChainOpSpec>& ops, const ::ge::ChainBuildOptions& opts,
+                                        std::string* err) {
+        (void)ops;
+        (void)opts;
+        if (err != nullptr) *err = "this port runs no chain without a kept image";
+        return false;
+    }
 
     // Single launches, prepared once and relaunched, or staged per call.
     virtual bool prepare_tpc_launch(const ::ge::TpcLaunchParams& params, ::ge::PreparedLaunch& out,
@@ -88,7 +117,18 @@ public:
                            std::string* err) override {
         return card_->launch_chain_sync(chain, timing, err);
     }
-    void free_prepared_chain(::ge::PreparedChain& chain) noexcept override { card_->free_prepared_chain(chain); }
+    // With no card (set_card(nullptr) between a driver's steps) a free frees nothing: kept chains go back through
+    // chain_home, prepared launches are dropped with their executor's cache.
+    void free_prepared_chain(::ge::PreparedChain& chain) noexcept override {
+        if (card_ != nullptr) {
+            card_->free_prepared_chain(chain);
+        } else if (chain.valid()) {
+            warn_free_without_card("chain");
+        }
+    }
+    std::shared_ptr<::ge::ChainHome> chain_home() const noexcept override {
+        return card_ != nullptr ? card_->chain_home() : nullptr;
+    }
     bool has_async_chain() const noexcept override { return card_->has_async_chain(); }
     bool launch_chain_async(const ::ge::PreparedChain& chain, std::string* err) override {
         return card_->launch_chain_async(chain, err);
@@ -98,6 +138,13 @@ public:
         return card_->launch_chains_batch_async(chains, count, err);
     }
     bool wait_chain(std::string* err) override { return card_->wait_chain(err); }
+    core::ChainPoolBudget* chain_pool_budget() const noexcept override {
+        return card_ != nullptr ? card_->chain_pool_budget() : nullptr;
+    }
+    bool launch_temp_chain_sync(const std::vector<::ge::ChainOpSpec>& ops, const ::ge::ChainBuildOptions& opts,
+                                std::string* err) override {
+        return card_->launch_temp_chain_sync(ops, opts, err);
+    }
 
     bool prepare_tpc_launch(const ::ge::TpcLaunchParams& params, ::ge::PreparedLaunch& out, std::string* err,
                             bool invalidate_icache) override {
@@ -112,7 +159,11 @@ public:
         return card_->launch_prepared_sync(launch, timing, err, expected_code_hash);
     }
     void free_prepared_launch(::ge::PreparedLaunch& launch) noexcept override {
-        card_->free_prepared_launch(launch);
+        if (card_ != nullptr) {
+            card_->free_prepared_launch(launch);
+        } else if (launch.exec_dev_va != 0ULL) {
+            warn_free_without_card("prepared launch");
+        }
     }
     bool launch_tpc_sync(const ::ge::TpcLaunchParams& params, ::ge::LaunchTimingUs* timing,
                          std::string* err) override {

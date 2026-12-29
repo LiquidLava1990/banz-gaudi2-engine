@@ -121,6 +121,35 @@ def test_hold_passes_the_floor_with_room(tmp_path, capfd):
     assert capfd.readouterr().out.startswith("resident %d " % len(data))
 
 
+def test_hold_counts_nothing_for_a_table_another_runner_already_locked(tmp_path, capfd):
+    src, data = make_src(tmp_path, size=MIB)
+    assert er.hold(str(src / er.TABLE), threads=1, once=True, floor=11, available=len(data) + 10,
+                   locked=len(data)) == 0
+    assert capfd.readouterr().out.startswith("resident %d " % len(data))
+
+
+def test_hold_counts_the_part_no_runner_locked_yet(tmp_path):
+    src, data = make_src(tmp_path, size=MIB)
+    with pytest.raises(er.Refused, match="floor"):
+        er.hold(str(src / er.TABLE), threads=1, once=True, floor=11, available=len(data) // 2 + 10,
+                locked=len(data) // 2)
+
+
+def test_hold_counts_more_locked_memory_than_the_table_as_the_table(tmp_path, capfd):
+    src, data = make_src(tmp_path, size=MIB)
+    assert er.hold(str(src / er.TABLE), threads=1, once=True, floor=10, available=10, locked=5 * len(data)) == 0
+    capfd.readouterr()
+
+
+def test_meminfo_field_reads_mlocked(tmp_path):
+    info = tmp_path / "meminfo"
+    info.write_text("MemAvailable:   300 kB\nMlocked:        7 kB\n")
+    assert er.meminfo_field("Mlocked", str(info)) == 7 * 1024
+    assert er.mem_available(str(info)) == 300 * 1024
+    with pytest.raises(er.Refused, match="no Shmem line"):
+        er.meminfo_field("Shmem", str(info))
+
+
 def test_hold_refuses_a_missing_table(tmp_path):
     with pytest.raises(er.Refused, match="missing"):
         er.hold(str(tmp_path / "none.bin"), threads=1, once=True)

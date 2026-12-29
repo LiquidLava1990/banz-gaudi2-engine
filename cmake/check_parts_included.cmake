@@ -1,0 +1,31 @@
+# CTest check (cmake -P): every part file cmake/<part>.cmake is included by the top CMakeLists.txt with one line
+# include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/<part>.cmake), so each part is built and tested in the normal build.
+# A file run as a script (named after -P in CMakeLists.txt or any cmake/*.cmake, as this one) is no part.
+# Usage: cmake -DSRC=<source root> -P cmake/check_parts_included.cmake
+cmake_minimum_required(VERSION 3.22)
+if(NOT DEFINED SRC)
+    message(FATAL_ERROR "check_parts_included: pass -DSRC=<source root>")
+endif()
+file(READ "${SRC}/CMakeLists.txt" top)
+file(GLOB parts RELATIVE "${SRC}/cmake" "${SRC}/cmake/*.cmake")
+set(all "${top}")
+foreach(p IN LISTS parts)
+    file(READ "${SRC}/cmake/${p}" text)
+    string(APPEND all "\n${text}")
+endforeach()
+set(missing "")
+foreach(p IN LISTS parts)
+    string(REGEX MATCH "-P [^ \n)]*cmake/${p}" as_script "${all}")
+    if(as_script)
+        continue()
+    endif()
+    string(FIND "${top}" "include(\${CMAKE_CURRENT_SOURCE_DIR}/cmake/${p})" at)
+    if(at EQUAL -1)
+        list(APPEND missing "${p}")
+    endif()
+endforeach()
+if(missing)
+    message(FATAL_ERROR "check_parts_included: not included by CMakeLists.txt: ${missing}; add "
+                        "include(\${CMAKE_CURRENT_SOURCE_DIR}/cmake/<part>.cmake) with the other parts")
+endif()
+message(STATUS "check_parts_included: all part files included")

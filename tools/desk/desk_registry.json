@@ -1,0 +1,125 @@
+{
+  "schema_version": 1,
+  "desks": [
+    {
+      "id": "desk1_arc",
+      "name": "Unified ARC bytecode & chain dispatch",
+      "kind": "arc_prog",
+      "card_slots": "1 card",
+      "method": "tools/desk/methods/arc_bytecode.json",
+      "floor_engine_match": "ARC Dispatch",
+      "default_baseline_ms": 11.01,
+      "default_floor_ms": 0.14
+    },
+    {
+      "id": "desk2_attn",
+      "name": "Attention, KV, GDN & key search",
+      "kind": "reads",
+      "card_slots": "1 card",
+      "method": "tools/desk/methods/attention_gdn_search.json",
+      "floor_engine_match": "Attention, KV",
+      "default_baseline_ms": 9.83,
+      "default_floor_ms": 1.07,
+      "wave6_7_silicon": {
+        "card": "Card 4",
+        "weigh_v3_1launch_1024x102400_us": 887.23,
+        "base_us": 6217.8,
+        "bw_gbps": 590.9,
+        "speedup_x": 7.01
+      }
+    },
+    {
+      "id": "desk3_moe",
+      "name": "MoE unpack, pack & load skew",
+      "kind": "moe_wave",
+      "card_slots": "4 cards",
+      "method": "tools/desk/methods/moe_skew_multi.json",
+      "floor_engine_match": "MoE Unpack",
+      "default_baseline_ms": 24.1,
+      "default_floor_ms": 18.5
+    },
+    {
+      "id": "desk4_tpc_fusion",
+      "name": "TPC fusion codegen & flag sweep",
+      "kind": "tpc_chain",
+      "card_slots": "1 card",
+      "method": "tools/desk/methods/tpc_fusion_codegen.json",
+      "floor_engine_match": "TPC Norms",
+      "default_baseline_ms": 5.4,
+      "default_floor_ms": 0.54,
+      "wave6_7_silicon": {
+        "cards": "Cards 5 & 6",
+        "sigmoid_mul_rq_speedup_x": "4.26x-10.74x",
+        "scale_norm_rq_exact_fp8_pct": "96.69%-96.93%",
+        "compiler_flag_win": "-O2 30/30 over -O3",
+        "card6_efuse_skew_weigh_v2_pct": 0.38,
+        "card6_efuse_skew_12r_sm_rq_pct": 4.0
+      }
+    },
+    {
+      "id": "desk5_collectives",
+      "name": "Multi-card RoCEv2, overlap & EP8",
+      "kind": "exchange",
+      "card_slots": "4 cards",
+      "method": "tools/desk/methods/collective_overlap.json",
+      "floor_engine_match": "Multi-Card Skew",
+      "default_baseline_ms": 7.93,
+      "default_floor_ms": 5.27,
+      "wave6_7_silicon": {
+        "cards": "Mods 4-7 & Card 4 SRAM",
+        "three_link_threshold_bytes": 65536,
+        "tp4_960kib_sg_before_us": 104.0,
+        "tp4_960kib_sg_after_us": 65.5,
+        "tp4_960kib_sg_net_vs_1hop_us": -30.1,
+        "sram_bf16_reduce_exact": "44/44 0-bit",
+        "sram_bf16_reduce_speedup_x": "1.12x-1.21x",
+        "sram_bf16_reduce_peak_gbps": 511.1
+      }
+    },
+    {
+      "id": "desk6_mme_sram",
+      "name": "Native MME tile & 48 MB SRAM arena",
+      "kind": "mme_tile",
+      "card_slots": "1 card",
+      "method": "tools/desk/methods/mme_sram_tiles.json",
+      "floor_engine_match": "Dense Matrix",
+      "default_baseline_ms": 3.71,
+      "default_floor_ms": 1.17,
+      "wave6_7_silicon": {
+        "card": "Card 4",
+        "dual_output_cout0_sram_cout1_hbm_us": 15.2,
+        "single_output_base_us": 14.14,
+        "dual_output_delta_2mib_us": 1.07,
+        "hbm_coloring_spread_pct": "0.84%-1.39%",
+        "hbm_coloring_best_mib": "1-2"
+      }
+    },
+    {
+      "id": "desk7_pack_kv",
+      "name": "Weight packer & KV quant layouts",
+      "kind": "pack_kv",
+      "card_slots": "0 cards",
+      "method": "tools/desk/methods/pack_kv_layout.json",
+      "floor_engine_match": "",
+      "default_baseline_ms": 8.0,
+      "default_floor_ms": 5.5
+    },
+    {
+      "id": "desk8_serve_bucket",
+      "name": "Serving, drafter & batch bucketing",
+      "kind": "serve_sim",
+      "card_slots": "1 card",
+      "method": "tools/desk/methods/serve_bucket_draft.json",
+      "floor_engine_match": "",
+      "default_baseline_ms": 12.0,
+      "default_floor_ms": 6.5,
+      "wave6_7_silicon": {
+        "card": "Card 7",
+        "foundry_12r_before_ms": 26.741,
+        "foundry_12r_after_ms": 25.891,
+        "foundry_12r_delta_pct": -3.18,
+        "mixed_buckets_192_208_224_240_ms": 98.14
+      }
+    }
+  ]
+}

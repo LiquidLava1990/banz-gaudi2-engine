@@ -834,9 +834,9 @@ int main(int argc, char** argv) {
         tmp_dir = fs::path(argv[1]);
     } else {
 #if defined(_WIN32)
-        tmp_dir = fs::path("C:/AI Test/Gemini Test/Temporary/w23_build/b4/unit_dense_fp8");
+        tmp_dir = fs::path("./build/scratch");
 #else
-        tmp_dir = fs::path("/mnt/data2/Deletable Test/gemini/w23_build/b4/unit_dense_fp8");
+        tmp_dir = fs::path("/opt/banz-work");
 #endif
     }
     std::error_code ec;

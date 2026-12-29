@@ -4,8 +4,8 @@
 // the 4 plans of a rank 1 card are checked against the real files and the shared pieces upload to the CPU stand-in.
 // Use: test_dsv41_upload [PACK_DIR]
 #include "banz/bnzw_loader.hpp"
-#include "banz/dsv41_upload.hpp"
-#include "banz/weight_upload.hpp"
+#include "banz/load/dsv41_upload.hpp"
+#include "banz/load/weight_upload.hpp"
 
 #include <cstdint>
 #include <cstdio>

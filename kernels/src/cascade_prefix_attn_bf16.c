@@ -42,10 +42,10 @@
 //       * 5: Same standalone exact LSE merge with FP32 `(O_prefix, O_suffix)` inputs written
 //            as BF16 `out_o` (FP32 accumulators).
 //     (Modes 2..5 handle empty prefix or empty suffix cleanly with zero `(-inf) - (-inf)` NaN.)
-//   - Host precondition asserts in `tools/banz_mme_attn_dispatch.hpp` validate nibble layout
+//   - Host precondition asserts in `engine/include/banz/core/attention/mme_attn_dispatch.hpp` validate nibble layout
 //     (`kv_is_int4=1` linear vs `kv_is_int4=2` split-halves), 4D `kv_scales`, and `small_vlm=0`.
 //   - For ultra-fast >1 TB/s shared-prefix attention on long prefixes (32K-256K), use the
-//     MME tiled cascade path in `tools/banz_mme_attn_dispatch.hpp` (`Q[B*q_per_kv, D] @ K^T`).
+//     MME tiled cascade path in `engine/include/banz/core/attention/mme_attn_dispatch.hpp` (`Q[B*q_per_kv, D] @ K^T`).
 //
 // Compiled with:
 //   /opt/habanalabs/bin/tpc-clang -march=gaudi2 -O2 -Wall -Wextra -Werror \

@@ -592,6 +592,7 @@ const LayoutRegistry& LayoutRegistry::builtin() {
     static const LayoutRegistry reg = [] {
         LayoutRegistry r;
         for (const auto& row : kGeneratedLayouts) r.add(decode_row(row));
+        if (fused_row_quant_f8_from_env()) add_fused_row_quant_f8(r);
         return r;
     }();
     return reg;

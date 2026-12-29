@@ -1,11 +1,15 @@
 // banz::binders op rules for recurrent mixers (KDA, GDN), the short causal conv, output gates and RoPE tail.
 // Recurrent state, slot and copy-on-write tables are executor-owned, so those tensors are views.
 #include "tpc_arg_bind_rule.hpp"
+#include "banz/tpc_variants.hpp"
 
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <cstdlib>
+#include <cstring>
 #include <cstddef>
+#include <cstdio>
 #include <string>
 #include <utility>
 
@@ -240,6 +244,22 @@ int32_t rope_tail_layout(Rule& r, const TensorArg& in, const TensorArg& out) {
     return derived;
 }
 
+// BANZ_ROPE_TAIL_SKIP_PREFIX=1 (default off, read once): an in-place launch on the identical view carries grouped
+// bit 2 (4), the mark rope_tail_bf16_v2 reads to skip storing the unrotated head prefix back unchanged (loaded through
+// BANZ_TPC_VARIANTS). The live build reads bits 0 and 1 only, so the mark changes nothing there. 0 or 4.
+// Either half alone changes no byte, so a mismatch with the rope_tail_bf16_v2 load is named once a process.
+int32_t rope_tail_in_place_mark(const TensorArg& in, const TensorArg& out) {
+    static const bool on = [] {
+        const char*       v    = std::getenv("BANZ_ROPE_TAIL_SKIP_PREFIX");
+        const bool        set  = v != nullptr && std::strcmp(v, "1") == 0;
+        const std::string note = ge::switch_variant_note("BANZ_ROPE_TAIL_SKIP_PREFIX", set, "rope_tail_bf16",
+                                                         "rope_tail_bf16_v2", ge::tpc_variants());
+        if (!note.empty()) std::fprintf(stderr, "[WARN] %s\n", note.c_str());
+        return set;
+    }();
+    return on && same_view(in, out) ? 4 : 0;
+}
+
 // An OpRope node's rows are the input view's rows: head_dim values with 0 < rope_dim <= head_dim rotated at their
 // end. True without an OpRope node (the attention node's query RoPE). False after a refusal.
 bool rope_node_ok(Rule& r, const ge::OpRopePayload* rp, const TensorArg& in) {
@@ -251,7 +271,7 @@ bool rope_node_ok(Rule& r, const ge::OpRopePayload* rp, const TensorArg& in) {
 // kernels/src/rope_tail_bf16.c:2: input {head_dim, heads_per_group, groups, T} BF16; members (head, row, group).
 // The output view fixes the layout (rope_tail_layout); a grouped fact may only confirm it. An OpRope node (the latent
 // KV row, o's inverse rotation) fixes the direction and the rotated width; the attention node's query RoPE takes
-// them from facts, default forward over 64.
+// them from facts, default forward over 64, or over the wider rotation its rope table names.
 void rule_rope_tail(Rule& r) {
     const TensorArg* in  = r.peek("input");
     const TensorArg* out = r.peek("output");
@@ -268,8 +288,10 @@ void rule_rope_tail(Rule& r) {
     r.view("output");
     r.max_tensors(4u);
     i32_from_node(r, "inverse", rp != nullptr, rp && rp->inverse ? 1 : 0, 0);
-    r.i32_fixed("grouped", grouped);
-    i32_from_node(r, "rope_dim", rp != nullptr, rp ? static_cast<int32_t>(rp->rope_dim) : 0, 64);
+    r.i32_fixed("grouped", grouped | rope_tail_in_place_mark(*in, *out));
+    const auto*   ap    = r.payload<ge::OpAttentionPayload>();
+    const int32_t turns = ap ? static_cast<int32_t>(std::max(64u, ap->rope_table.rotary_dim)) : 64;
+    i32_from_node(r, "rope_dim", rp != nullptr, rp ? static_cast<int32_t>(rp->rope_dim) : 0, turns);
     const uint32_t h  = std::max(1u, in->size[1]);
     const uint32_t nr = std::max(1u, r.in.rows);
     const uint32_t g  = std::max(1u, in->size[2]);
@@ -363,6 +385,73 @@ void rule_dsv4_fp4_fake_quant(Rule& r) {
     fq_space(r, *in);
 }
 
+// kernels/src/banz_swiglu_f8quant_bf16.c: rows of BF16 to FP8 and one FP32 scale a row, a member a row. Mode 0 reads
+// packed gate and up rows of twice the width. t_weight is read by mode 1 only.
+void rule_row_quant(Rule& r) {
+    const auto* qp = r.payload<ge::OpActQuantPayload>();
+    if (qp == nullptr || qp->width == 0u) return r.fail("needs an OpActQuant node with a width");
+    if (qp->mode != ge::kRowQuantSwiglu && qp->mode != ge::kRowQuantPlain) {
+        return r.fail("row quant mode " + std::to_string(qp->mode) + " is not SwiGLU or plain");
+    }
+    const uint32_t rows = r.in.rows, wide = qp->mode == ge::kRowQuantSwiglu ? 2u : 1u;
+    r.t("t_in", tensor_2d(0, kBf16, wide * qp->width, rows));
+    r.t("t_weight", tensor_1d(0, kBf16, 1u));
+    r.t("t_out_f8", tensor_2d(0, kF8, qp->width, rows));
+    r.t("t_scales", tensor_1d(0, kF32, rows));
+    r.i32_fixed("mode", static_cast<int32_t>(qp->mode));
+    r.f32_fixed("param0", 0.0f);  // no clamp
+    r.f32_fixed("param1", 1.0f);  // the sigmoid's steepness
+    r.f32_fixed("param2", 0.0f);
+    r.i32_fixed("num_rows", static_cast<int32_t>(rows));
+    r.space({rows, 1u, 1u}, {row_box(rows), 1u, 1u});
+}
+
+// kernels/src/banz_row_quant_cut_bf16.c: the two passes of rule_row_quant's bytes, a member a chunk of a row.
+void rule_row_quant_cut(Rule& r) {
+    const auto* qp = r.payload<ge::OpActQuantPayload>();
+    if (qp == nullptr || qp->width == 0u || qp->width % 128u != 0u || qp->block == 0u || qp->block % 256u != 0u) {
+        return r.fail("needs an OpActQuant node with a width of whole 128s and chunks of whole 256s");
+    }
+    const uint32_t rows = r.in.rows, chunks = (qp->width + qp->block - 1u) / qp->block;
+    if (chunks > 64u) return r.fail(std::to_string(chunks) + " chunks a row, the scale pass reads 64");
+    r.t("t_in", tensor_2d(0, kBf16, (qp->mode == ge::kRowQuantSwiglu ? 2u : 1u) * qp->width, rows));
+    r.t("t_peaks", tensor_2d(0, kF32, chunks, rows));
+    r.t("t_codes", tensor_2d(0, kF8, qp->width, rows));
+    r.t("t_scales", tensor_1d(0, kF32, rows));
+    r.i32_fixed("form", static_cast<int32_t>(qp->mode));
+    r.i32_fixed("pass", qp->peaks ? 0 : 1);
+    r.i32_fixed("chunk_cols", static_cast<int32_t>(qp->block));
+    r.space2_1wave(chunks, rows);
+}
+
+// kernels/src/banz_row_quant_plain_bf16.c: rule_row_quant's plain rows, a member a row.
+void rule_row_quant_plain(Rule& r) {
+    const auto* qp = r.payload<ge::OpActQuantPayload>();
+    if (qp == nullptr || qp->mode != ge::kRowQuantPlain || qp->width == 0u || qp->width % 128u != 0u) {
+        return r.fail("needs an OpActQuant node of the plain mode with a width of whole 128s");
+    }
+    const uint32_t rows = r.in.rows;
+    r.t("t_in", tensor_2d(0, kBf16, qp->width, rows));
+    r.t("t_codes", tensor_2d(0, kF8, qp->width, rows));
+    r.t("t_scales", tensor_1d(0, kF32, rows));
+    r.space({rows, 1u, 1u}, {row_box(rows), 1u, 1u});
+}
+
+// kernels/src/banz_block_scale_bf16.c, a member a block of 128 outputs and a row.
+void rule_block_scale(Rule& r) {
+    const auto* qp = r.payload<ge::OpActQuantPayload>();
+    if (qp == nullptr || qp->width == 0u || qp->block != 128u || qp->width % 128u != 0u) {
+        return r.fail("needs an OpActQuant node of block 128 and a width of whole blocks");
+    }
+    const uint32_t n = qp->width, rows = r.in.rows;
+    r.t("in", tensor_2d(0, kF32, n, rows));
+    r.t("weight_scales", tensor_1d(0, kF32, n / 128u));
+    r.t("row_scales", tensor_1d(0, kF32, rows));
+    r.t("out", tensor_2d(0, qp->fp32_out ? kF32 : kBf16, n, rows));
+    r.i32_fixed("fp32_out", qp->fp32_out ? 1 : 0);
+    r.space2_1wave(n / 128u, rows);
+}
+
 } // namespace
 
 void register_mixer_rules(std::map<std::string, RuleFn, std::less<>>& t) {
@@ -372,6 +461,10 @@ void register_mixer_rules(std::map<std::string, RuleFn, std::less<>>& t) {
     t["kda_prefill_causal_bf16"] = rule_kda_prefill;
     t["sigmoid_mul_bf16"]        = rule_sigmoid_mul;
     t["rope_tail_bf16"]          = rule_rope_tail;
+    t[ge::kRowQuantKernel]       = rule_row_quant;
+    t[ge::kBlockScaleKernel]     = rule_block_scale;
+    t[ge::kRowQuantCutKernel]    = rule_row_quant_cut;
+    t[ge::kRowQuantPlainKernel]  = rule_row_quant_plain;
     t["fp8_fake_quant_b32_bf16"] = rule_fp8_fake_quant_b32;
     t["banz_dsv4_fp4_fake_quant_bf16"] = rule_dsv4_fp4_fake_quant;
 }

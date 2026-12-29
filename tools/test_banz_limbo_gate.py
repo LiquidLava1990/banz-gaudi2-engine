@@ -199,6 +199,9 @@ def test_rust_modules_classification(tmp_path: Path) -> None:
     _write(repo / "server" / "src" / "bin_unused.rs", "pub fn unused() {}\n")
     # Never declared in lib.rs or main.rs -> ORPHAN_LIMBO
     _write(repo / "server" / "src" / "orphan_mod.rs", "pub fn ghost() {}\n")
+    # An add-on module goes by the name of its #[path] declaration; one nobody declares is an orphan
+    _write(repo / "server" / "src" / "addons" / "m1" / "serve.rs", "pub fn render() {}\n")
+    _write(repo / "server" / "src" / "addons" / "m1" / "stray.rs", "pub fn stray() {}\n")
 
     _write(
         repo / "server" / "src" / "lib.rs",
@@ -211,7 +214,9 @@ def test_rust_modules_classification(tmp_path: Path) -> None:
         "pub use reexported_live::{LiveSym};\n"
         "pub use lib_only_dead::{DeadSym};\n"
         "#[cfg(test)]\n"
-        "mod unit_hook_tests;\n",
+        "mod unit_hook_tests;\n"
+        "#[path = \"addons/m1/serve.rs\"]\n"
+        "pub mod m1_serve;\n",
     )
     _write(
         repo / "server" / "src" / "main.rs",
@@ -224,7 +229,7 @@ def test_rust_modules_classification(tmp_path: Path) -> None:
         repo / "server" / "src" / "http_server.rs",
         "use crate::runner_bridge;\n"
         "use crate::wired_mod;\n"
-        "pub fn serve() { runner_bridge::ping(); wired_mod::go(); }\n"
+        "pub fn serve() { runner_bridge::ping(); wired_mod::go(); crate::m1_serve::render(); }\n"
         "#[cfg(test)]\n"
         "mod tests {\n"
         "    use crate::test_only_ref;\n"
@@ -249,11 +254,14 @@ def test_rust_modules_classification(tmp_path: Path) -> None:
     assert by_name["test_only_ref"]["status"] == "LIB_ONLY_LIMBO"
     assert by_name["bin_unused"]["status"] == "LIB_ONLY_LIMBO"
     assert by_name["orphan_mod"]["status"] == "ORPHAN_LIMBO"
+    assert by_name["m1_serve"]["path"] == "server/src/addons/m1/serve.rs"
+    assert by_name["m1_serve"]["status"] == "WIRED_LIVE"
+    assert by_name["stray"]["status"] == "ORPHAN_LIMBO"
 
     rm = report["summary"]["rust_modules"]
     assert rm["lib_only_limbo"] == 3
-    assert rm["orphan_limbo"] == 1
-    assert rm["unexempted_limbo"] == 4
+    assert rm["orphan_limbo"] == 2
+    assert rm["unexempted_limbo"] == 5
 
 
 # ---------------------------------------------------------------------------

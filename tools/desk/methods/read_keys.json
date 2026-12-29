@@ -1,0 +1,39 @@
+{
+  "name": "read_keys",
+  "says": "Every row of a prompt piece scores the stored keys on its own list and its window; the layers of a key group read one list.",
+  "kind": "reads",
+  "job": {
+    "groups": "L2_P40960:6,L8_P40960:6,L14_P40960:6,L20_P40960:1",
+    "role.gather": "banz_dsv4_kv_gather_bf16", "writes.banz_dsv4_kv_gather_bf16": "k_out",
+    "role.merge": "banz_mme_prefill_flash_sink_v16_bf16", "writes.banz_mme_prefill_flash_sink_v16_bf16": "t2,t3,t4,t6",
+    "role.quad": "banz_mme_dsa_softmax_quad_bf16", "writes.banz_mme_dsa_softmax_quad_bf16": "t2,t3",
+    "role.dealt": "banz_mme_dsa_softmax_deal_vmask_bf16", "writes.banz_mme_dsa_softmax_deal_vmask_bf16": "t2,t3",
+    "against": "block_rows=128,blocks=1,level=chip,window=inside,softmax=dealt",
+    "control.form": "block_rows=128,blocks=1,level=chip,window=inside,softmax=quad",
+    "control.list": "L2_P40960", "control.us": "47.6", "control.percent": "5",
+    "stored_mib_most": "706", "runs": "20"
+  },
+  "choices": {
+    "block_rows":   {"values": [4, 8, 16, 32, 64, 128]},
+    "blocks":       {"values": [1, 2, 4, 8, 16, 32]},
+    "tile_keys":    {"values": [512, 768, 1024]},
+    "level":        {"values": ["card", "chip"]},
+    "window":       {"values": ["first", "last", "inside"]},
+    "softmax":      {"values": ["dealt", "quad"]},
+    "order":        {"values": ["text", "group", "piece"]},
+    "sort":         {"values": ["shared", "middle"], "when": "order != 'text'"},
+    "sample":       {"values": [1, 2, 4, 8, 16, 32, 64], "when": "order != 'text' and sort == 'shared'"},
+    "common":       {"values": [128, 512, 2048], "when": "order != 'text' and sort == 'shared'"},
+    "ahead":        {"values": [1, 2]},
+    "gather_cores": {"values": [0, 4, 8], "when": "level == 'chip'"}
+  },
+  "facts": {"heads": 16, "dim": 512, "chip_mib": 46},
+  "rules": [
+    ["a launch holds at most the 128 rows its kernels' boxes are proven for", "block_rows * blocks <= 128"],
+    ["at least 32 rows a launch, or the launches alone cost more than today", "block_rows * blocks >= 32"],
+    ["shared keys cannot hold a layer's own window", "level != 'card' or window != 'inside'"],
+    ["the plain softmax is proven with all cores only", "softmax == 'dealt' or gather_cores == 0"],
+    ["the banks fit on chip", "((ahead + 1) * (block_rows * blocks * heads * tile_keys * 4 + (blocks * tile_keys * dim * 2 if level == 'chip' else 0)) + block_rows * blocks * heads * (tile_keys * 4 + dim * 8 + 40)) / 1048576 <= chip_mib"]
+  ],
+  "score": {"card_ms": 1.0, "order_ms": 1.0, "plan_ms": 0.125, "says": "the order runs on one core, the plan splits over eight"}
+}

@@ -5,11 +5,11 @@
 // Usage: test_dsv41_indexer REPO (the spec is REPO/models/deepseek_v4_1_flash_1214.json).
 #include "banz/dsv41_driver.hpp"
 #include "banz/dsv41_views.hpp"
+#include "dsv41_step_window.hpp"
 
 #include <algorithm>
 #include <cstdio>
 #include <string>
-#include <tuple>
 #include <vector>
 
 namespace {
@@ -150,56 +150,12 @@ void test_lowering(const std::string& repo) {
     check(idx_off == 0u, "with the indexer off the lowering has no idx op (today's host lists)");
 }
 
-dw::WeightAddrs fake_addrs(const ge::LayerGraph& graph) {
-    dw::WeightAddrs a;
-    uint64_t        va = 0x0000005000000000ull;
-    for (const dw::WeightSlot& s : dw::weight_slots(graph)) {
-        auto& map = s.use == dw::SlotUse::GemmB ? a.op_weight_vas : (s.use == dw::SlotUse::Param ? a.params : a.sources);
-        if (map.emplace(s.key, va).second) va += 0x10000000ull;
-    }
-    return a;
-}
-
-// Fake device addresses: the rope tables, every sink layer's KV in one pool (1 launch row), then the indexer's key
-// pools (4096 compressed rows a kv source), lists and candidate blocks, as the session lays them out.
-dw::StepViews fake_views(const ge::LayerGraph& graph) {
-    dw::StepViews v;
-    uint64_t      va = 0x0000006000000000ull;
-    for (const ge::RopeTableKey& k : dw::rope_keys(graph)) v.rope.push_back({k, 128u, 4096u, va += 0x1000000ull});
-    std::vector<dw::DenseKvVa> kv = dw::sink_layers(graph);
-    dw::KvPoolLayout           pool;
-    std::string                err;
-    if (!dw::kv_pool_layout(kv, 4096u, false, pool, &err)) std::fprintf(stderr, "fake views: %s\n", err.c_str());
-    for (size_t i = 0; i < kv.size() && i < pool.read.size(); ++i) {
-        dw::DenseKvVa& k = kv[i];
-        std::tie(k.ring, k.pool_rows, k.pool_va, k.cache_va) = std::tuple(128u, pool.rows, va, va);
-        std::tie(k.read_blocks, k.write_blocks, k.table_rows) =
-            std::tuple(uint32_t(pool.read[i].size()), uint32_t(pool.write[i].size()), 1u);
-        std::tie(k.block_va, k.meta_va, k.mask_va, k.table_va) = std::tuple(va + 1, va + 2, va + 3, va + 4);
-        v.kv.push_back(k);
-        va += 0x1000000ull;
-    }
-    for (dw::CompressorTailsVa t : dw::compressor_layers(graph)) {
-        std::tie(t.ring, t.slots, t.kv_state_va, t.score_state_va) = std::tuple(18u, 1u, va, va + 0x800000ull);
-        v.tails.push_back(t);
-        va += 0x1000000ull;
-    }
-    for (dw::IndexerVa x : dw::indexer_layers(graph)) {
-        x.blocks = dw::compressed_blocks(4096u, x.ratio);
-        std::tie(x.table_rows, x.list_width, x.keys_va, x.table_va) = std::tuple(1u, 640u, va, va + 0x800000ull);
-        std::tie(x.list_va, x.cand_va) = std::tuple(va + 0x900000ull, uint64_t(0x0000007000000000ull));
-        v.indexer.push_back(x);
-        va += 0x1000000ull;
-    }
-    return v;
-}
-
 void test_plan(const std::string& repo) {
     dw::RankDriver d;
     std::string    err;
     const bool     compiled = d.compile(options(repo, {20u, 24u}, true), &err);
-    const dw::StepViews v   = compiled ? fake_views(d.graph()) : dw::StepViews{};
-    const bool planned = compiled && d.plan(fake_addrs(d.graph()), dw::external_views(v), &err);
+    const dw::StepViews v   = compiled ? banz::testing::fake_step_views(d.graph()) : dw::StepViews{};
+    const bool planned = compiled && d.plan(banz::testing::fake_weight_addrs(d.graph()), dw::external_views(v), &err);
     check(planned, "layers 20 and 24 plan completely with the indexer's views: " + err);
     if (!planned) return;
     const banz::act::ActivationPlan& p = d.activation_plan();
@@ -213,7 +169,7 @@ void test_plan(const std::string& repo) {
     no_idx.indexer.clear();
     dw::RankDriver d2;
     const bool refused = d2.compile(options(repo, {20u, 24u}, true), &err) &&
-                         !d2.plan(fake_addrs(d2.graph()), dw::external_views(no_idx), &err);
+                         !d2.plan(banz::testing::fake_weight_addrs(d2.graph()), dw::external_views(no_idx), &err);
     check(refused && err.find("no indexer views") != std::string::npos, "a plan without indexer views is refused: " +
                                                                            err);
 }

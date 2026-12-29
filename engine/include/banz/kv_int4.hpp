@@ -41,7 +41,7 @@ struct KvPageEntry {
 };
 
 // Explicit physical-slot movement plan returned by `PagedInt4KvPool::alloc_or_touch`
-// so callers can order D2H/H2D PDMA streams safely without slot aliasing races (Opus A P1-8).
+// so callers can order D2H/H2D PDMA streams safely without slot aliasing races (Review A P1-8).
 // When `bounce_required == true` (1-for-1 exchange when both HBM and Host-RAM are full,
 // where `victim_new_host == in_old_host` and `victim_old_hbm == in_new_hbm`), callers MUST
 // stage D2H(victim -> bounce) -> wait -> H2D(in -> HBM) -> wait -> copy(bounce -> host slot).
@@ -61,10 +61,7 @@ struct SwapPlan {
 // (preempt-by-swap: never discards/recomputes 130K contexts when HBM fills).
 class PagedInt4KvPool {
 public:
-    // Canonical logical block key encoding: upper 32 bits = seq_id, lower 32 bits = block_idx.
-    static constexpr uint64_t make_block_key(uint64_t seq_id, uint32_t block_idx) noexcept {
-        return (seq_id << 32) | static_cast<uint64_t>(block_idx);
-    }
+    // Logical block key: upper 32 bits = seq_id, lower 32 bits = block_idx.
     static constexpr uint64_t key_seq_id(uint64_t key) noexcept { return key >> 32; }
     static constexpr uint32_t key_block_idx(uint64_t key) noexcept {
         return static_cast<uint32_t>(key & 0xFFFFFFFFu);
@@ -95,7 +92,7 @@ public:
     // Releases a single logical block from HBM or Host-RAM back to its tier free list.
     bool free_block(uint64_t key) noexcept;
 
-    // Atomic speculative rollback (Opus A P1-8): frees all blocks for `seq_id` with
+    // Atomic speculative rollback (Review A P1-8): frees all blocks for `seq_id` with
     // `block_idx >= keep_blocks` across both HBM and Host-RAM tiers. Fails atomically
     // (returns false, frees 0 blocks, records `out_pinned_conflicts`) if ANY block in
     // range has `pin_count > 0`, never silently leaving stale entries valid.

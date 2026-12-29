@@ -1,4 +1,4 @@
-#include "banz/dsv41_adaptive_zos.hpp"
+#include "banz/core/serve/adaptive_zos.hpp"
 
 #include <cstdint>
 #include <cstdlib>
@@ -6,7 +6,7 @@
 
 namespace {
 
-using namespace banz::dsv41_zos;
+using namespace banz::core::zos;
 
 int g_failures = 0;
 

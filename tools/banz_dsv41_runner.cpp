@@ -7,48 +7,73 @@
 // when --max-seqs > 1 or BANZ_DSV41_PROTO_V2=1). stdout carries JSONL frames only; all logs go to stderr.
 // BANZ_DSV41_NEXTN (unset or 0: off, every step as before) drafts greedy requests with the on-card DSpark stages
 // (CardDrafter) and verifies them on the backbone (SpecDecoder); [STATS] mtp lines report accepted and drafted.
+// BANZ_CORE_DUAL_MICROBATCH (unset or 0: off, every launch as before; 1: 32 and 48 row launches split in two halves on
+// compute0 + compute1 once every rank votes yes) says each rank's state on [INFO] dual_mb lines and [DRYRUN] dual_mb.
+// BANZ_CORE_DSPINE2 (compiled in only with -DBANZ_CORE_DSPINE2=1; at run time only the literal 1 turns it on, anything
+// else leaves every step as before) replaces DSpark with the TP4 block draft sidecar of BANZ_CORE_DSPINE2_DIR: every rank
+// pack is checked whole before any DMA, whole greedy blocks of eight verify through verify_sidecar_batch, and every
+// request ends with one [DSPINE2] counters line.
 
+#include "banz/core/switch_text.hpp"
+#include "banz/core/serve/kv_mirror.hpp"
+#include "banz/core/serve/stand_in.hpp"
+#include "banz/core/page_reserve.hpp"
+#include "banz/core/session/block_drafts.hpp"
+#include "banz/core/session/chat_crew.hpp"
+#include "banz/core/setup_watch.hpp"
+#include "banz/core/stdio/line_io.hpp"
 #include "banz/decode_trace.hpp"
-#include "banz_dsv41_guided_mask.hpp"
+#include "banz/load/pack_table.hpp"
 #include "banz_dsv41_kv_oracle.hpp"
 #include "banz_dsv41_serve.hpp"
+#include "banz_dsv41_entry.hpp"
 #include "banz_dsv41_session.hpp"
 #include "banz_dsv41_vision.hpp"
-#include "banz_engram_residency.hpp"
 
-#include <unistd.h>
+// BANZ_CORE_DSPINE2=1 builds take the whole sidecar package through its one entry header (tools/: port, port_core,
+// backend, target, compile); a build without it stops here, naming what is missing.
+#if defined(BANZ_CORE_DSPINE2) && BANZ_CORE_DSPINE2 == 1
+#define BANZ_DSV41_DSPINE2 1
+#if !__has_include("banz_dsv41_dspine2_port.hpp")
+#error "-DBANZ_CORE_DSPINE2=1 needs tools/banz_dsv41_dspine2_port.hpp and the W47 package beside it (RESULT_DS_OPUS1.md)"
+#endif
+#include "banz_dsv41_dspine2_port.hpp"
+#include "banz_dsv41_dspine2_linear.hpp"
+
+#else
+#define BANZ_DSV41_DSPINE2 0
+#endif
 
 #include <algorithm>
 #include <array>
-#include <atomic>
 #include <chrono>
 #include <cmath>
-#include <concepts>
-#include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
-#include <iostream>
-#include <limits>
+#include <functional>
 #include <memory>
-#include <mutex>
 #include <optional>
 #include <span>
 #include <string>
-#include <thread>
-#include <unordered_set>
+#include <utility>
 #include <vector>
 
 namespace {
 
 namespace dw = banz::dsv41;
-namespace gm = banz::dsv41::guided;
+namespace dc = banz::dsv41::draft_chain;
+namespace db = banz::dsv41::draft_behind;
 namespace sc = banz::dsv41::sched;
 namespace ss = banz::dsv41::session;
 namespace sv = banz::dsv41::serve;
-namespace p3 = banz_glm53_p3;
+namespace ps = banz::dsv41::prefix_stops;
+namespace cst = banz::dsv41::core_start;
+namespace kvm = banz::core::serve::kv_mirror;
+namespace cs = banz::core::sched;
+namespace p3 = ::banz::core::stdio;
 
 struct Flags {
     uint32_t    tp = 0u, kv_tokens = 0u, max_seqs = 1u, max_positions = 0u, prefill_budget = 0u;
@@ -56,6 +81,8 @@ struct Flags {
     bool        indexer_explicit = false;
     std::string modules, pack, spec, elfs, vision, tables, table;
     bool        serve_stdio = false;
+    bool        dry_run     = false;  // --dry-run: settings and each rank's launch plan on stdout, no card
+    std::string stand_in;             // --stand-in FILE: written replies for the cards (core/serve/stand_in.hpp)
 };
 
 // One value flag into `f`; false with the reason for an unknown flag or a bad number.
@@ -74,7 +101,8 @@ bool take_flag(Flags& f, const std::string& name, const std::string& v, std::str
     }
     std::string* s = name == "--modules" ? &f.modules : name == "--pack-dir" ? &f.pack : name == "--model-spec" ? &f.spec
                    : name == "--tpc-dir" ? &f.elfs : name == "--vision-dir" ? &f.vision
-                   : name == "--engram-tables" ? &f.tables : name == "--engram-table" ? &f.table : nullptr;
+                   : name == "--engram-tables" ? &f.tables : name == "--engram-table" ? &f.table
+                   : name == "--stand-in" ? &f.stand_in : nullptr;
     if (s == nullptr) return (err = "unknown flag " + name, false);
     *s = v;
     return true;
@@ -99,14 +127,14 @@ bool check_modules(const Flags& f, std::string& err) {
 bool parse_flags(int argc, char** argv, Flags& f, std::string& err) {
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
-        if (a == "--serve-stdio") {
-            f.serve_stdio = true;
+        if (a == "--serve-stdio" || a == "--dry-run") {
+            (a == "--dry-run" ? f.dry_run : f.serve_stdio) = true;
             continue;
         }
         if (i + 1 >= argc) return (err = a + " needs a value", false);
         if (!take_flag(f, a, argv[++i], err)) return false;
     }
-    if (!f.serve_stdio) return (err = "the 1214 runner serves --serve-stdio only", false);
+    if (!f.serve_stdio && !f.dry_run) return (err = "the 1214 runner serves --serve-stdio only", false);
     if (f.tp == 0u || f.tp > 8u) return (err = "--tp 1 to 8", false);
     if (f.pack.empty() || f.spec.empty() || f.elfs.empty()) {
         return (err = "--pack-dir, --model-spec and --tpc-dir are required", false);
@@ -138,1020 +166,49 @@ bool has_indexer_elfs(const std::string& elf_dir) {
 static_assert(sv::kTailTokens == dw::kEngramMaxNgram - 1u, "a fed tail holds the n-gram look back");
 
 bool device_probe_enabled() noexcept {
-    static const bool on = []() noexcept {
-        const char* v = std::getenv("BANZ_DSV41_DEVICE_PROBE");
-        return v != nullptr && std::strcmp(v, "1") == 0;
-    }();
+    static const bool on = ::banz::core::sw::is_one("BANZ_DSV41_DEVICE_PROBE");
     return on;
 }
 
-#if defined(BANZ_DEVICE_TIMELINE)
-void dump_device_symbols(ss::Rank& r) {
-    if (!device_probe_enabled()) return;
-    std::unordered_set<std::string> seen;
-    for (const banz::OpDispatchRecord& op : r.driver.trace().ops) {
-        if (op.op_kind != banz::StepOpKind::TPC || op.tpc_kernel_name.empty()) continue;
-        if (!seen.insert(op.tpc_kernel_name).second) continue;
-        const ge::TpcKernelSlot* slot = r.driver.registry().find(op.tpc_kernel_name);
-        if (slot == nullptr || !slot->loaded || slot->hbm_va == 0ull) continue;
-        std::fprintf(stderr, "DEVICE_SYMBOL,%u,TPC_%llx,%s\n", r.card.dev().module_id(),
-                     static_cast<unsigned long long>(slot->hbm_va), slot->name.c_str());
+// What the core's crew (banz/core/session/chat_crew.hpp) asks of this model: its rank, and the calls a rank makes of its own.
+struct CrewModel {
+    using Rank   = ss::Rank;
+    using Config = ss::Config;
+    using Driver = dw::RankDriver;
+    using Taps   = dw::MtpTapLog;
+    using Ring   = dw::MtpRing;
+
+    static constexpr const char* kTileEnv         = "BANZ_DSV41_TILE_MIB";
+    static constexpr const char* kEarlyCommitName = "BANZ_DSV41_DRAFT_CHAIN bit 1";
+    static constexpr const char* kBatchSpan       = "dsv41_step_batch";
+    static constexpr const char* kStepSpan        = "dsv41_step";
+    static constexpr double      kReadRowsPerMs   = ps::kRowsPerMs;
+    static constexpr uint32_t    kWindow          = ss::kWindow;
+    static constexpr auto&       kBehind          = db::kBehind;
+
+    static uint32_t spin_us() { return dw::fanout_spin_us(); }
+    static bool     early_commit() { return (dc::bits() & dc::kEarlyCommit) != 0u; }
+    static bool     probe_on() { return device_probe_enabled(); }
+    static bool     open_card(Rank& r, std::string& err) { return ss::open_card(r, err); }
+    static bool     setup(Rank& r, std::string& err) {
+        return ss::setup(r, err) &&
+               r.driver.enable_fast_path(dw::fast_path_from_env(banz::dsv41::cardtool::host_copy(r.card)), &err);
     }
-}
-#endif
-
-struct Work {
-    enum class Order : uint8_t {
-        Step, StepBatch, Reset, Rollback, RollbackBatch, CompactTreeKv, MtpCommit, MtpCommitBatch, MtpDraft,
-        MtpDraftTopK, MtpDraftBatchTopK, HostIo, Quit
-    };
-
-    Order                            order              = Order::Step;
-    uint32_t                         slot               = 0u;
-    int32_t                          position           = 0;
-    int32_t                          token              = 0;
-    bool                             logits             = false;
-    bool                             greedy_only        = false;
-    bool                             topk_only          = false;
-    const std::vector<sv::BatchRow>* rows               = nullptr;
-    uint32_t                         padded_bucket      = 0u;
-    bool                             zero_overhead_sync = false;
-    std::span<const int32_t>         tail{};         // Rollback: the slot's last kept tokens
-    uint64_t                         committed = 0u; // Rollback: the slot's kept positions
-    std::span<const sv::RollbackReq> rollback_reqs{}; // RollbackBatch: multi-slot rollbacks in 1 barrier
-    std::span<const sv::mtp::KvCompactMove> compact_moves{}; // CompactTreeKv: Branch-B KV row compaction moves
-    uint32_t                         count     = 0u;       // MtpCommit: tap rows; MtpDraftTopK: k
-    const uint16_t*                  tap       = nullptr;  // MtpCommit: {count, taps x hidden} BF16
-    const std::vector<int32_t>*      meta      = nullptr;  // MtpDraft: every draft row's seq_meta
-    const std::vector<int32_t>*      list      = nullptr;  // MtpDraft: every draft row's list
-    const std::vector<ss::MtpCommitRow>* commit_rows = nullptr; // MtpCommitBatch: mixed-slot commit rows
-    const std::vector<ss::MtpDraftItem>* draft_items = nullptr; // MtpDraftBatchTopK: mixed-slot draft items
-    const std::vector<sv::BatchRow>*     next_pf_rows = nullptr; // StepBatch: optional cross-tick prefill hint
-};
-
-// A chat slot's DSpark state on the host: the hidden tap rows its backbone steps fed (rank 0 logs them) and its rings'
-// committed rows.
-struct MtpSlot {
-    dw::MtpTapLog taps;
-    dw::MtpRing   ring;
-
-    void reset() {
-        taps.reset();
-        ring.reset();
+    static bool check_pages(Rank& r, std::string& err) { return ss::kv_quant_oracle(r, err); }
+    static bool reset_slot(Rank& r, uint32_t slot, std::string& err) { return ss::reset_slot(r, slot, err); }
+    static bool rollback_slot(Rank& r, uint32_t slot, std::span<const int32_t> tail, uint64_t kept, std::string& err) {
+        return ss::rollback_slot(r, slot, tail, kept, err);
     }
-
-    void truncate_from(int32_t pos) {
-        taps.truncate_from(pos);
-        ring.truncate_from(pos);
-    }
-};
-
-template <typename RankT>
-constexpr bool kHasSessionStepBatch = requires(
-    RankT& r, const std::vector<sv::BatchRow>& rows, uint32_t padded_bucket, bool zero_overhead_sync,
-    std::vector<std::vector<float>>& logits_shards, std::string& err) {
-    { step_batch(r, rows, padded_bucket, zero_overhead_sync, logits_shards, err) } -> std::convertible_to<bool>;
-};
-
-template <typename SessionRowT>
-void assign_session_tree_fields(SessionRowT& dst, const sv::BatchRow& src) noexcept {
-    if constexpr (requires(SessionRowT& b) { b.rope_position; b.tree_meta; }) {
-        dst.rope_position = src.rope_position;
-        dst.tree_meta     = src.tree_meta;
-    }
-}
-
-template <typename RankT>
-constexpr bool kHasSessionPackedMtpDraft = requires(
-    RankT& r, const std::vector<ss::MtpDraftItem>& items, const std::vector<int32_t>& meta,
-    const std::vector<int32_t>& list, uint32_t k, ss::RankMtpTopK& out, std::string& err) {
-    { mtp_draft_batch_topk_packed(r, items, meta, list, k, out, err) } -> std::convertible_to<bool>;
-};
-
-template <typename RankT>
-bool dispatch_mtp_draft_batch_topk(RankT& r, const std::vector<ss::MtpDraftItem>& items,
-                                   const std::vector<int32_t>& meta, const std::vector<int32_t>& list,
-                                   uint32_t k, ss::RankMtpTopK& out, std::string& err) {
-    if constexpr (kHasSessionPackedMtpDraft<RankT>) {
-        return mtp_draft_batch_topk_packed(r, items, meta, list, k, out, err);
-    } else {
-        return ss::mtp_draft_batch_topk(r, items, meta, list, k, out, err);
-    }
-}
-
-template <typename RankT>
-bool dispatch_compact_tree_kv(RankT& r, uint32_t slot, int32_t root_pos,
-                              std::span<const sv::mtp::KvCompactMove> moves, std::string& err) {
-    if constexpr (requires(RankT& rk, uint32_t s, int32_t p, std::span<const sv::mtp::KvCompactMove> m,
-                           std::string& e) {
-                      { compact_tree_kv(rk, s, p, m, e) } -> std::convertible_to<bool>;
-                  }) {
-        return compact_tree_kv(r, slot, root_pos, moves, err);
-    } else {
-        (void)r;
-        (void)slot;
-        (void)root_pos;
-        (void)moves;
-        (void)err;
-        return true;
-    }
-}
-
-// Expected session::step_batch signature in banz::dsv41::session (swap call below if parameter types differ):
-// bool step_batch(Rank&, const std::vector<serve::BatchRow>&, uint32_t, bool,
-//                 std::vector<std::vector<float>>&, std::string&);
-template <typename RankT, typename FallbackFn>
-bool dispatch_session_batch(RankT& r, const std::vector<sv::BatchRow>& rows, uint32_t padded_bucket,
-                            bool zero_overhead_sync, std::vector<std::vector<float>>& rank_shards,
-                            std::vector<ss::RankArgmax>* rank_argmax,
-                            std::vector<ss::RankTopkRow>* rank_topk,
-                            FallbackFn&& run_serial_row, std::string& err,
-                            const std::vector<sv::BatchRow>* next_pf_rows = nullptr) {
-    (void)run_serial_row;
-    rank_shards.resize(rows.size());
-    std::vector<ss::BatchRow> srows;
-    srows.reserve(rows.size());
-    for (const sv::BatchRow& row : rows) {
-        ss::BatchRow sr{row.slot_id, row.position, row.token, row.want_logits, row.want_greedy,
-                        row.want_topk, row.want_tap};
-        sr.embed = row.embed;
-        assign_session_tree_fields(sr, row);
-        srows.push_back(sr);
-    }
-    std::vector<ss::BatchRow> next_srows;
-    if (next_pf_rows != nullptr && !next_pf_rows->empty()) {
-        next_srows.reserve(next_pf_rows->size());
-        for (const sv::BatchRow& row : *next_pf_rows) {
-            ss::BatchRow nsr{row.slot_id, row.position, row.token, row.want_logits, row.want_greedy,
-                             row.want_topk, row.want_tap};
-            nsr.embed = row.embed;
-            next_srows.push_back(nsr);
-        }
-    }
-    return ss::step_batch(r, srows.data(), srows.size(), padded_bucket, zero_overhead_sync,
-                          rank_shards, err, rank_argmax, rank_topk,
-                          next_srows.empty() ? nullptr : next_srows.data(), next_srows.size());
-}
-
-// The ranks on their cards: a thread a rank opens its card, sets up, then serves the request loop's orders (the
-// card accepts launches only from its opening thread). A failed rank aborts the collective and the crew refuses
-// every later order; the runner then exits and the server restarts it.
-class Crew final : public sv::Stepper, public sv::BatchStepper {
-public:
-    Crew(const ss::Config& cfg, size_t vocab, bool batch_step = false)
-        : cfg_(cfg), vocab_(vocab), batch_step_(batch_step), reduce_(cfg.world), shards_(cfg.world),
-          batch_shards_(cfg.world), argmax_1_(cfg.world), batch_argmax_(cfg.world), topk_1_(cfg.world),
-          batch_topk_(cfg.world), mtp_shards_(cfg.world),
-          mtp_topk_(cfg.world),
-          mtp_slots_(cfg.mtp ? std::max(1u, cfg.max_slots) : 0u),
-          slot_masks_(std::max(1u, cfg.max_slots)), gate_(cfg.world, dw::fanout_spin_us()) {}
-    ~Crew() override { stop(); }
-    Crew(const Crew&)            = delete;
-    Crew& operator=(const Crew&) = delete;
-
-    bool start(std::string& err) {
-        for (uint32_t i = 0; i < cfg_.world; ++i) {
-            ranks_.push_back(std::make_unique<ss::Rank>());
-            ranks_.back()->cfg    = &cfg_;
-            ranks_.back()->rank   = i;
-            ranks_.back()->reduce = &reduce_;
-        }
-        for (uint32_t i = 0; i < cfg_.world; ++i) threads_.emplace_back(&Crew::rank_loop, this, i);
-        std::unique_lock<std::mutex> lock(mu_);
-        gate_.wait_all_done(lock);
-        if (failed_) return (err = err_, false);
-        if (cfg_.host_kv_bytes > 0u) {  // the ranks agree: same page, same rings, same share
-            const ss::Rank& r = *ranks_.front();
-            host_.init(cfg_.max_slots, r.host_frames.count(), ss::window_frames(r), r.views.kv.front().ring,
-                       uint64_t(r.page.bytes) * cfg_.world);
-        }
-        return true;
-    }
-
-    bool reset(std::string& err) override { return reset_slot(0u, err); }
-
-    // A new sequence on the slot; under DSpark its tap rows and rings start empty too (the card rings need no write:
-    // no list reads a row the host ring does not hold).
-    bool reset_slot(uint32_t slot_id, std::string& err) override {
-        if (!run(Work{Work::Order::Reset, slot_id, 0, 0, false}, err)) return false;
-        if (slot_id < mtp_slots_.size()) mtp_slots_[slot_id].reset();
-        return true;
-    }
-
-    // DSpark: chat slot `slot`'s host state; nullptr without DSpark or past the slots.
-    MtpSlot* mtp_slot(uint32_t slot) noexcept { return slot < mtp_slots_.size() ? &mtp_slots_[slot] : nullptr; }
-
-    // DSpark: `n` tap rows of slot `slot` from position `first` committed into every rank's rings.
-    bool mtp_commit(uint32_t slot, int32_t first, uint32_t n, const uint16_t* tap, std::string& err) {
-        Work w{Work::Order::MtpCommit, slot, first, 0, false};
-        w.count = n;
-        w.tap   = tap;
-        return run(w, err);
-    }
-
-    // DSpark batched multi-slot commit (up to 64 mixed-slot tap rows in one launch).
-    bool mtp_commit_batch(const std::vector<ss::MtpCommitRow>& rows, std::string& err) {
-        if (rows.empty()) return true;
-        Work w{Work::Order::MtpCommitBatch, 0u, 0, 0, false};
-        w.commit_rows = &rows;
-        return run(w, err);
-    }
-
-    // DSpark: the draft block of slot `slot` at `p` after `anchor` on every rank; leaves each rank's
-    // logits shard in `mtp_shards_` so the caller can read via `mtp_shards_ref()` with zero copy.
-    bool mtp_draft_inplace(uint32_t slot, int32_t p, int32_t anchor, const std::vector<int32_t>& meta,
-                           const std::vector<int32_t>& list, std::string& err) {
-        Work w{Work::Order::MtpDraft, slot, p, anchor, true};
-        w.meta = &meta;
-        w.list = &list;
-        return run(w, err);
-    }
-
-    const std::vector<std::vector<float>>& mtp_shards_ref() const noexcept { return mtp_shards_; }
-
-    // DSpark parallel top-k draft: each rank extracts its local top-k per draft row directly from its pinned
-    // scratch_host_ptr() D2H buffer in parallel, leaving only `5 * k` pairs per rank in `mtp_topk_`.
-    bool mtp_draft_topk_inplace(uint32_t slot, int32_t p, int32_t anchor, const std::vector<int32_t>& meta,
-                                const std::vector<int32_t>& list, uint32_t k, std::string& err) {
-        Work w{Work::Order::MtpDraftTopK, slot, p, anchor, true};
-        w.count = k;
-        w.meta  = &meta;
-        w.list  = &list;
-        return run(w, err);
-    }
-
-    // DSpark batched multi-slot parallel top-k draft (up to 8 slots / 40 rows in one launch).
-    bool mtp_draft_batch_topk_inplace(const std::vector<ss::MtpDraftItem>& items, const std::vector<int32_t>& meta,
-                                      const std::vector<int32_t>& list, uint32_t k, std::string& err) {
-        Work w{Work::Order::MtpDraftBatchTopK, 0u, 0, 0, true};
-        w.count       = k;
-        w.meta        = &meta;
-        w.list        = &list;
-        w.draft_items = &items;
-        return run(w, err);
-    }
-
-    const std::vector<ss::RankMtpTopK>& mtp_topk_ref() const noexcept { return mtp_topk_; }
-
-    // DSpark: the draft block of slot `slot` at `p` after `anchor` on every rank; each rank's logits shard of its draft
-    // rows into `shards` (ss::gather_draft_rows joins them).
-    bool mtp_draft(uint32_t slot, int32_t p, int32_t anchor, const std::vector<int32_t>& meta,
-                   const std::vector<int32_t>& list, std::vector<std::vector<float>>& shards, std::string& err) {
-        if (!mtp_draft_inplace(slot, p, anchor, meta, list, err)) return false;
-        shards = mtp_shards_;
-        return true;
-    }
-
-    size_t vocab() const noexcept { return vocab_; }
-
-    // Per-slot guided vocabulary bitmask hooks (zero overhead when no slot has an active mask).
-    void set_slot_vocab_bitmask(uint32_t slot_id, gm::VocabBitmask mask) {
-        slot_masks_.set(slot_id, std::move(mask));
-    }
-    void set_slot_thinking(uint32_t slot_id, bool in_thinking) noexcept {
-        slot_masks_.set_thinking(slot_id, in_thinking);
-    }
-    void clear_slot_vocab_bitmask(uint32_t slot_id) noexcept {
-        slot_masks_.clear(slot_id);
-    }
-    bool slot_has_active_bitmask(uint32_t slot_id) const noexcept {
-        return slot_masks_.active_for(slot_id, vocab_) != nullptr;
-    }
-
-    bool step(int32_t p, int32_t token, bool want, std::vector<float>& logits, std::string& err) override {
-        return step_slot(0u, p, token, want, logits, err);
-    }
-
-    bool step_slot(uint32_t slot_id, int32_t p, int32_t token, bool want, std::vector<float>& logits,
-                   std::string& err) override {
-        if (!run(Work{Work::Order::Step, slot_id, p, token, want}, err)) return false;
-        if (!want) return true;
-        logits.clear();
-        for (const std::vector<float>& s : shards_) logits.insert(logits.end(), s.begin(), s.end());
-        if (logits.size() != vocab_) {
-            err = "gathered " + std::to_string(logits.size()) + " logits, not the vocab " + std::to_string(vocab_);
-            return false;
-        }
-        if (const gm::VocabBitmask* bm = slot_masks_.active_for(slot_id, vocab_)) {
-            gm::apply_vocab_bitmask_inplace(logits, bm, slot_masks_.in_thinking(slot_id));
-        }
-        return true;
-    }
-
-    bool step_batch(const std::vector<sv::BatchRow>& rows, uint32_t padded_bucket, bool zero_overhead_sync,
-                    std::vector<std::vector<float>>& logits_out, std::string& err) override {
-        if (!batch_step_ || rows.size() <= 1u) {
-            sv::SerialBatchStepper serial(*this);
-            return serial.step_batch(rows, padded_bucket, zero_overhead_sync, logits_out, err);
-        }
-        Work w{Work::Order::StepBatch, 0u, 0, 0, false, false, false, &rows, padded_bucket, zero_overhead_sync};
-        w.next_pf_rows = next_pf_hint_rows_.empty() ? nullptr : &next_pf_hint_rows_;
-        const bool ok = run(w, err);
-        next_pf_hint_rows_.clear();
-        if (!ok) return false;
-        if (!gather_batch_logits(rows, logits_out, err)) return false;
-        if (slot_masks_.any_active()) apply_batch_logit_masks(rows, logits_out);
-        return true;
-    }
-
-    void set_next_prefill_hint(std::span<const sv::BatchRow> next_rows, uint32_t next_bucket) override {
-        (void)next_bucket;
-        next_pf_hint_rows_.assign(next_rows.begin(), next_rows.end());
-    }
-
-    bool step_batch_greedy(const std::vector<sv::BatchRow>& rows, uint32_t padded_bucket, bool zero_overhead_sync,
-                           std::vector<std::vector<float>>& logits_out, std::vector<int32_t>& greedy_out,
-                           std::string& err) override {
-        if (rows.size() == 1u && rows[0].want_greedy && !rows[0].want_logits && !rows[0].want_topk) {
-            if (const gm::VocabBitmask* bm = slot_masks_.active_for(rows[0].slot_id, vocab_)) {
-                const Work w{Work::Order::Step, rows[0].slot_id, rows[0].position, rows[0].token, true, false, false};
-                if (!run(w, err)) return false;
-                logits_out.assign(1u, {});
-                greedy_out.assign(1u, -1);
-                return gm::masked_argmax_shards(shards_, bm, greedy_out[0], vocab_, err,
-                                                slot_masks_.in_thinking(rows[0].slot_id));
-            }
-            Work w{Work::Order::Step, rows[0].slot_id, rows[0].position, rows[0].token, false, true, false};
-            if (!run(w, err)) return false;
-            logits_out.assign(1u, {});
-            greedy_out.assign(1u, -1);
-            return reduce_row_argmax(argmax_1_, greedy_out[0], err);
-        }
-        if (!batch_step_ || rows.size() <= 1u) {
-            return sv::BatchStepper::step_batch_greedy(rows, padded_bucket, zero_overhead_sync,
-                                                       logits_out, greedy_out, err);
-        }
-        if (!any_row_masked(rows)) {
-            Work w{Work::Order::StepBatch, 0u, 0, 0, false, false, false, &rows, padded_bucket, zero_overhead_sync};
-            w.next_pf_rows = next_pf_hint_rows_.empty() ? nullptr : &next_pf_hint_rows_;
-            const bool ok = run(w, err);
-            next_pf_hint_rows_.clear();
-            if (!ok) return false;
-            if (!gather_batch_logits(rows, logits_out, err)) return false;
-            return reduce_batch_argmax(rows, greedy_out, err);
-        }
-        std::vector<sv::BatchRow> eff_rows = build_masked_eff_rows(rows);
-        Work w{Work::Order::StepBatch, 0u, 0, 0, false, false, false, &eff_rows, padded_bucket, zero_overhead_sync};
-        w.next_pf_rows = next_pf_hint_rows_.empty() ? nullptr : &next_pf_hint_rows_;
-        const bool ok = run(w, err);
-        next_pf_hint_rows_.clear();
-        if (!ok) return false;
-        if (!gather_batch_logits(rows, logits_out, err)) return false;
-        apply_batch_logit_masks(rows, logits_out);
-        return reduce_batch_argmax_masked(rows, greedy_out, err);
-    }
-
-    bool step_batch_reduced(const std::vector<sv::BatchRow>& rows, uint32_t padded_bucket, bool zero_overhead_sync,
-                            std::vector<std::vector<float>>& logits_out, std::vector<int32_t>& greedy_out,
-                            std::vector<sv::TopkRow>& topk_out, std::string& err) override {
-        if (rows.size() == 1u && !rows[0].want_logits && (rows[0].want_greedy || rows[0].want_topk)) {
-            next_pf_hint_rows_.clear();
-            if (const gm::VocabBitmask* bm = slot_masks_.active_for(rows[0].slot_id, vocab_)) {
-                const Work w{Work::Order::Step, rows[0].slot_id, rows[0].position, rows[0].token, true, false, false};
-                if (!run(w, err)) return false;
-                logits_out.assign(1u, {});
-                greedy_out.assign(1u, -1);
-                topk_out.assign(1u, sv::TopkRow{});
-                const bool in_think = slot_masks_.in_thinking(rows[0].slot_id);
-                if (rows[0].want_greedy && !gm::masked_argmax_shards(shards_, bm, greedy_out[0], vocab_, err, in_think)) {
-                    return false;
-                }
-                if (rows[0].want_topk && !fill_masked_topk_row_shards(bm, in_think, topk_out[0], err)) return false;
-                return true;
-            }
-            Work w{Work::Order::Step, rows[0].slot_id, rows[0].position, rows[0].token, false,
-                   rows[0].want_greedy, rows[0].want_topk};
-            if (!run(w, err)) return false;
-            logits_out.assign(1u, {});
-            greedy_out.assign(1u, -1);
-            topk_out.assign(1u, sv::TopkRow{});
-            if (rows[0].want_greedy && !reduce_row_argmax(argmax_1_, greedy_out[0], err)) return false;
-            if (rows[0].want_topk && !reduce_row_topk(topk_1_, topk_out[0], err)) return false;
-            return true;
-        }
-        if (!batch_step_ || rows.size() <= 1u) {
-            next_pf_hint_rows_.clear();
-            return sv::BatchStepper::step_batch_reduced(rows, padded_bucket, zero_overhead_sync,
-                                                        logits_out, greedy_out, topk_out, err);
-        }
-        if (!any_row_masked(rows)) {
-            Work w{Work::Order::StepBatch, 0u, 0, 0, false, false, false, &rows, padded_bucket, zero_overhead_sync};
-            w.next_pf_rows = next_pf_hint_rows_.empty() ? nullptr : &next_pf_hint_rows_;
-            const bool ok = run(w, err);
-            next_pf_hint_rows_.clear();
-            if (!ok) return false;
-            if (!gather_batch_logits(rows, logits_out, err)) return false;
-            if (!reduce_batch_argmax(rows, greedy_out, err)) return false;
-            return reduce_batch_topk(rows, topk_out, err);
-        }
-        std::vector<sv::BatchRow> eff_rows = build_masked_eff_rows(rows);
-        Work w{Work::Order::StepBatch, 0u, 0, 0, false, false, false, &eff_rows, padded_bucket, zero_overhead_sync};
-        w.next_pf_rows = next_pf_hint_rows_.empty() ? nullptr : &next_pf_hint_rows_;
-        const bool ok = run(w, err);
-        next_pf_hint_rows_.clear();
-        if (!ok) return false;
-        if (!gather_batch_logits(rows, logits_out, err)) return false;
-        apply_batch_logit_masks(rows, logits_out);
-        if (!reduce_batch_argmax_masked(rows, greedy_out, err)) return false;
-        return reduce_batch_topk_masked(rows, topk_out, err);
-    }
-
-    bool batch_step_enabled() const noexcept { return batch_step_; }
-    void mark_warm() noexcept { warm_.store(true, std::memory_order_relaxed); }
-
-    uint64_t free_hbm_bytes() const override { return free_hbm_; }
-
-    // Config::mtp only: the tightest rank's ss::max_verify_depth (set before start returns), else 0.
-    uint32_t max_verify_depth() const override {
-        return verify_depth_ == std::numeric_limits<uint32_t>::max() ? 0u : verify_depth_;
-    }
-
-    bool rollback_slot(uint32_t slot_id, std::span<const int32_t> tail, uint64_t committed,
-                       std::string& err) override {
-        Work w{Work::Order::Rollback, slot_id, 0, 0, false};
-        w.tail      = tail;
-        w.committed = committed;
-        return run(w, err);
-    }
-
-    bool rollback_slots_batch(std::span<const sv::RollbackReq> reqs, std::string& err) override {
-        if (reqs.empty()) return true;
-        if (reqs.size() == 1u) return rollback_slot(reqs[0].slot_id, reqs[0].tail, reqs[0].committed, err);
-        Work w{Work::Order::RollbackBatch, 0u, 0, 0, false};
-        w.rollback_reqs = reqs;
-        return run(w, err);
-    }
-
-    bool compact_tree_kv(uint32_t slot_id, int32_t root_pos,
-                         std::span<const sv::mtp::KvCompactMove> moves, std::string& err) override {
-        if (moves.empty()) return true;
-        Work w{Work::Order::CompactTreeKv, slot_id, root_pos, 0, false};
-        w.compact_moves = moves;
-        return run(w, err);
-    }
-
-    uint32_t kv_pages_short(uint32_t tokens) const override {
-        return cfg_.kv_pages != nullptr ? cfg_.kv_pages->short_of(tokens) : 0u;
-    }
-    bool kv_reserve(uint32_t slot_id, uint32_t keep, uint32_t tokens, std::string& err) override {
-        return cfg_.kv_pages == nullptr || cfg_.kv_pages->reserve(slot_id, keep, tokens, err);
-    }
-    void kv_release(uint32_t slot_id) override {
-        if (cfg_.kv_pages != nullptr) cfg_.kv_pages->release(slot_id);
-    }
-    dw::kvhost::Store* kv_host() override { return host_.on() ? &host_ : nullptr; }
-    bool kv_host_pump(std::string& err) override { return run(Work{Work::Order::HostIo, 0u, 0, 0, false}, err); }
-    uint32_t kv_page(uint32_t slot_id, uint32_t p) const override {
-        return static_cast<uint32_t>(cfg_.kv_pages->map(slot_id)[p]);
-    }
-
-    // Every slot on its slice's share of the shared pages (`on`) for the warm-up steps, which feed rows no request
-    // reserved, or on none again.
-    bool warm_kv_pages(bool on, std::string& err) {
-        if (cfg_.kv_pages == nullptr) return true;
-        const uint32_t share = std::min(cfg_.positions, cfg_.kv_pages->slice_pages() * dw::KvPages::kPageTokens);
-        for (uint32_t slot = 0u; slot < cfg_.max_slots; ++slot) {
-            if (!kv_reserve(slot, 0u, on ? share : 0u, err)) return false;
-        }
-        return true;
-    }
-
-    uint32_t max_prefix_truncate_room() const override {
-        return prefix_truncate_room_ == std::numeric_limits<uint32_t>::max() ? 0u : prefix_truncate_room_;
-    }
-
-    bool resume_slot(uint32_t slot_id, std::span<const int32_t> tail, uint64_t committed,
-                     bool clear_mtp, std::string& err) override {
-        (void)clear_mtp;
-        if (!rollback_slot(slot_id, tail, committed, err)) return false;
-        if (slot_id < mtp_slots_.size()) {
-            const int32_t cut = committed > static_cast<uint64_t>(std::numeric_limits<int32_t>::max())
-                                    ? std::numeric_limits<int32_t>::max()
-                                    : static_cast<int32_t>(committed);
-            mtp_slots_[slot_id].truncate_from(cut);
-        }
-        return true;
-    }
-
-    void stop() {
-        {
-            const std::lock_guard<std::mutex> lock(mu_);
-            if (stopped_) return;
-            stopped_ = true;
-            gate_.post(Work{Work::Order::Quit, 0u, 0, 0, false}, /*reset_done=*/false);
-        }
-        for (std::thread& t : threads_) t.join();
-    }
-
-private:
-    static bool open_card_with_retry(uint32_t i, ss::Rank& r, std::string& err) {
-        constexpr uint32_t kMaxAttempts   = 3u;
-        constexpr uint32_t kRetryDelaySec = 2u;
-        for (uint32_t attempt = 0u; attempt < kMaxAttempts; ++attempt) {
-            err.clear();
-            if (ss::open_card(r, err)) return true;
-            if (err.find("fd=-12") == std::string::npos || attempt + 1u == kMaxAttempts) return false;
-            std::fprintf(stderr, "[WARN] rank %u: open_card failed with fd=-12 (attempt %u/%u), retrying in %us\n", i,
-                         attempt + 1u, kMaxAttempts, kRetryDelaySec);
-            r.card.shut();
-            std::this_thread::sleep_for(std::chrono::seconds(kRetryDelaySec));
-        }
-        return false;
-    }
-
-    // Waits until every rank finishes open_card before any rank uploads weights (prevents page-cache DMA starvation).
-    bool wait_open_barrier(uint32_t i, bool ok, std::string& err) {
-        std::unique_lock<std::mutex> lock(open_mu_);
-        if (!ok && !open_failed_) {
-            open_failed_ = true;
-            open_err_    = "rank " + std::to_string(i) + ": " + err;
-        }
-        ++open_done_;
-        if (open_failed_ || open_done_ == cfg_.world) open_cv_.notify_all();
-        open_cv_.wait(lock, [this] { return open_done_ == cfg_.world || open_failed_; });
-        if (!open_failed_) return true;
-        if (ok) err = "aborted after open_card failure (" + open_err_ + ")";
-        return false;
-    }
-
-    static void log_rank0_sram(ss::Rank& r) {
-        const std::optional<ge::SramWindow> win        = r.card.dev().query_sram_window();
-        const uint64_t                      sram_bytes = (win.has_value() && win->valid()) ? win->bytes : 0u;
-        const char*                         tile_env   = std::getenv("BANZ_DSV41_TILE_MIB");
-        const char*                         tile_val   = (tile_env != nullptr && tile_env[0] != '\0') ? tile_env : "auto";
-        std::fprintf(stderr, "[INFO] sram: %llu MiB, tile_mib=%s\n",
-                     static_cast<unsigned long long>(sram_bytes / (1024ull * 1024ull)), tile_val);
-    }
-
-    void rank_loop(uint32_t i) {
-        ss::Rank&   r = *ranks_[i];
-        std::string err;
-        bool        ok = open_card_with_retry(i, r, err);
-        ok             = wait_open_barrier(i, ok, err);
-        if (ok && i == 0u) log_rank0_sram(r);
-        ok = ok && ss::setup(r, err) &&
-             r.driver.enable_fast_path(dw::fast_path_from_env(banz::dsv41::cardtool::host_copy(r.card)), &err) &&
-             (!batch_step_ || cfg_.max_slots <= 1u || ss::plan_buckets(r, cfg_.max_slots, err)) &&
-             ss::kv_quant_oracle(r, err) && ss::map_host_frames(r, cfg_.host_kv_bytes / cfg_.world, err);
-        if (ok && i == 0u && cfg_.mtp) r.tap_sink = tap_logger(r);
-#if defined(BANZ_DEVICE_TIMELINE)
-        if (ok && device_probe_enabled()) dump_device_symbols(r);
-#endif
-        note_free(r);
-        if (ok) note_verify_depth(r);
-        report(i, ok, err);
-        uint64_t seen = 0u;
-        Work     w;
-        while (ok && wait_work(seen, w)) {
-#if defined(BANZ_DECODE_TRACE)
-            const bool     is_step_order = (w.order == Work::Order::Step || w.order == Work::Order::StepBatch);
-            const bool     probe_on      = is_step_order && device_probe_enabled();
-            const uint32_t trace_batch   = (w.order == Work::Order::StepBatch && w.rows != nullptr)
-                                               ? static_cast<uint32_t>(std::min<size_t>(w.rows->size(), 64u))
-                                               : 1u;
-            BANZ_TRACE_STEP(1u, trace_batch, r.rank, probe_on && warm_.load(std::memory_order_relaxed));
-#if defined(BANZ_DEVICE_TIMELINE)
-            trace_step.module = r.card.dev().module_id();
-            banz_trace::ProbeScope device_probe_scope(probe_on);
-#endif
-            BANZ_TRACE_SPAN(w.order == Work::Order::StepBatch ? "dsv41_step_batch" : "dsv41_step",
-                            trace_batch, w.padded_bucket);
-#endif
-            ok = host_io(r, w, lanes_[i], err) &&
-                 apply(r, w, shards_[i], batch_shards_[i], argmax_1_[i], batch_argmax_[i], topk_1_[i], batch_topk_[i],
-                       mtp_shards_[i], mtp_topk_[i], err);
-            report(i, ok, err);
-        }
-        r.card.shut();
-    }
-
-    // The host tier's copies ride on every order: finished ones are counted and more submitted with no wait, at most 2 MiB
-    // in flight a direction. An order of their own moves 16 MiB and waits for it.
-    bool host_io(ss::Rank& r, const Work& w, dw::kvhost::Lane& lane, std::string& err) {
-        if (!host_.on()) return true;
-        const bool alone = w.order == Work::Order::HostIo;
-        ss::HostIo io{r};
-        return lane.pump(io, host_.queues(), alone ? 16ull << 20u : 2ull << 20u, alone, err);
-    }
-
-    // Rank 0's DSpark tap sink: the collapsed hidden tap of the launch rows `fed` names (ascending; grouped into
-    // contiguous row runs so mixed decode+prefill launches do not D2H unused middle prefill rows).
-    ss::TapSink tap_logger(ss::Rank& r) {
-        auto rows_buf = std::make_shared<std::vector<uint16_t>>();
-        return [this, &card = r.card, &tap_wb = r.tap_wb, rows_buf](
-                   const dw::RankDriver& d, uint64_t arena, const std::vector<ss::TapRow>& fed, std::string& err) {
-            if (fed.empty()) return true;
-            std::vector<uint16_t>& rows = *rows_buf;
-            for (size_t i = 0u; i < fed.size();) {
-                size_t j = i + 1u;
-                while (j < fed.size() && fed[j].row <= fed[j - 1u].row + 1u) ++j;
-                const uint32_t        first = fed[i].row;
-                const uint32_t        last  = fed[j - 1u].row;
-                if (last < first) return false;
-                const uint32_t        n = last + 1u - first;
-                if (!ss::read_hidden_tap_card(card, d, arena, first, n, rows, err, &tap_wb)) return false;
-                const size_t width = rows.size() / n;
-                for (size_t k = i; k < j; ++k) {
-                    const ss::TapRow& t = fed[k];
-                    MtpSlot* s = mtp_slot(t.slot);
-                    if (s == nullptr || t.row < first || t.row - first >= n) continue;
-                    s->taps.put(t.position, std::span<const uint16_t>(rows.data() + (t.row - first) * width, width));
-                }
-                i = j;
-            }
-            return true;
-        };
-    }
-
-    static bool apply_one(ss::Rank& r, uint32_t slot, int32_t pos, int32_t token, bool want, bool want_greedy,
-                          bool want_topk, std::vector<float>& shard, ss::RankArgmax* argmax_out,
-                          ss::RankTopkRow* topk_out, std::string& err) {
-        return ss::step_row(r, ss::BatchRow{slot, pos, token, want, want_greedy, want_topk}, shard, err, argmax_out,
-                            topk_out);
-    }
-
-    static bool apply_mtp(ss::Rank& r, const Work& w, std::vector<float>& shard, ss::RankMtpTopK& topk_out,
+    static ss::ChunkLimits chunk_limits(const Rank& r) { return ss::chunk_limits(r.views, r.piece, r.max_bucket); }
+    static bool read_taps(Rank& r, const Driver& d, uint64_t arena, uint32_t first, uint32_t n, std::vector<uint16_t>& rows,
                           std::string& err) {
-        if (w.order == Work::Order::MtpCommit) return ss::mtp_commit(r, w.slot, w.position, w.count, w.tap, err);
-        if (w.order == Work::Order::MtpCommitBatch) {
-            if (w.commit_rows == nullptr) return (err = "DSpark batch commit missing rows", false);
-            return ss::mtp_commit_batch(r, *w.commit_rows, err);
-        }
-        if (w.meta == nullptr || w.list == nullptr) return (err = "DSpark draft work missing its lists", false);
-        if (w.order == Work::Order::MtpDraftBatchTopK) {
-            if (w.draft_items == nullptr) return (err = "DSpark batch draft missing items", false);
-            return dispatch_mtp_draft_batch_topk(r, *w.draft_items, *w.meta, *w.list, w.count, topk_out, err);
-        }
-        if (w.order == Work::Order::MtpDraftTopK) {
-            return ss::mtp_draft_topk(r, w.slot, w.position, w.token, *w.meta, *w.list, w.count, topk_out, err);
-        }
-        return ss::mtp_draft(r, w.slot, w.position, w.token, *w.meta, *w.list, shard, err);
+        namespace tr = banz::core::pipe::trace;
+        const tr::Span d2h(banz::core::session::host_trace_of(r), tr::kD2h);
+        return ss::read_hidden_tap_card(r.card, d, arena, first, n, rows, err, &r.tap_wb);
     }
-
-    static bool apply(ss::Rank& r, const Work& w, std::vector<float>& shard,
-                      std::vector<std::vector<float>>& batch_shards, ss::RankArgmax& argmax_1,
-                      std::vector<ss::RankArgmax>& batch_argmax, ss::RankTopkRow& topk_1,
-                      std::vector<ss::RankTopkRow>& batch_topk, std::vector<float>& mtp_shard,
-                      ss::RankMtpTopK& mtp_topk, std::string& err) {
-        if (w.order == Work::Order::HostIo) return true;  // host_io did it
-        if (w.order == Work::Order::Reset) return ss::reset_slot(r, w.slot, err);
-        if (w.order == Work::Order::Rollback) return ss::rollback_slot(r, w.slot, w.tail, w.committed, err);
-        if (w.order == Work::Order::RollbackBatch) {
-            for (const sv::RollbackReq& req : w.rollback_reqs) {
-                if (!ss::rollback_slot(r, req.slot_id, req.tail, req.committed, err)) return false;
-            }
-            return true;
-        }
-        if (w.order == Work::Order::CompactTreeKv) {
-            return dispatch_compact_tree_kv(r, w.slot, w.position, w.compact_moves, err);
-        }
-        if (w.order == Work::Order::MtpCommit || w.order == Work::Order::MtpCommitBatch ||
-            w.order == Work::Order::MtpDraft || w.order == Work::Order::MtpDraftTopK ||
-            w.order == Work::Order::MtpDraftBatchTopK) {
-            return apply_mtp(r, w, mtp_shard, mtp_topk, err);
-        }
-        if (w.order == Work::Order::StepBatch) {
-            if (w.rows == nullptr) return (err = "step_batch work missing rows", false);
-            return dispatch_session_batch(
-                r, *w.rows, w.padded_bucket, w.zero_overhead_sync, batch_shards, &batch_argmax, &batch_topk,
-                [&r](const sv::BatchRow& row, std::vector<float>& out, std::string& row_err) {
-                    return apply_one(r, row.slot_id, row.position, row.token, row.want_logits, false, false, out,
-                                     nullptr, nullptr, row_err);
-                },
-                err, w.next_pf_rows);
-        }
-        return apply_one(r, w.slot, w.position, w.token, w.logits, w.greedy_only, w.topk_only, shard,
-                         w.greedy_only ? &argmax_1 : nullptr, w.topk_only ? &topk_1 : nullptr, err);
-    }
-
-    bool reduce_row_argmax(const std::vector<ss::RankArgmax>& parts, int32_t& tok_out, std::string& err) const {
-        size_t  vocab_off = 0u;
-        float   best_val  = -std::numeric_limits<float>::infinity();
-        int32_t best_id   = -1;
-        bool    any_nan   = false;
-        for (uint32_t rank = 0u; rank < cfg_.world; ++rank) {
-            const ss::RankArgmax& p = parts[rank];
-            if (p.any_nan) any_nan = true;
-            if (p.best_local_id >= 0 && (best_id < 0 || p.best_val > best_val)) {
-                best_val = p.best_val;
-                best_id  = static_cast<int32_t>(vocab_off) + p.best_local_id;
-            }
-            vocab_off += p.shard_elems;
-        }
-        if (vocab_off != vocab_) {
-            err = "argmax reduced " + std::to_string(vocab_off) + " logits, not the vocab " + std::to_string(vocab_);
-            return false;
-        }
-        tok_out = any_nan ? -1 : best_id;
-        return true;
-    }
-
-    bool reduce_batch_argmax(const std::vector<sv::BatchRow>& rows, std::vector<int32_t>& greedy_out,
-                             std::string& err) const {
-        greedy_out.assign(rows.size(), -1);
-        std::vector<ss::RankArgmax> parts(cfg_.world);
-        for (size_t row = 0u; row < rows.size(); ++row) {
-            if (!rows[row].want_greedy) continue;
-            for (uint32_t rank = 0u; rank < cfg_.world; ++rank) {
-                if (row >= batch_argmax_[rank].size()) {
-                    err = "rank " + std::to_string(rank) + " returned " +
-                          std::to_string(batch_argmax_[rank].size()) + " batch argmax rows, expected " +
-                          std::to_string(rows.size());
-                    return false;
-                }
-                parts[rank] = batch_argmax_[rank][row];
-            }
-            if (!reduce_row_argmax(parts, greedy_out[row], err)) return false;
-        }
-        return true;
-    }
-
-    bool reduce_row_topk(const std::vector<ss::RankTopkRow>& parts, sv::TopkRow& out, std::string& err) const {
-        out = sv::TopkRow{};
-        size_t vocab_off = 0u;
-        std::vector<ss::RankTopkCand> merged;
-        merged.reserve(size_t(cfg_.world) * sv::kSampleTopK);
-        const bool first_nan = (cfg_.world > 0u && parts[0].first_is_nan);
-        for (uint32_t rank = 0u; rank < cfg_.world; ++rank) {
-            const ss::RankTopkRow& p = parts[rank];
-            for (uint32_t j = 0u; j < p.count; ++j) {
-                merged.push_back(ss::RankTopkCand{p.cands[j].val, static_cast<int32_t>(vocab_off) + p.cands[j].id});
-            }
-            vocab_off += p.shard_elems;
-        }
-        if (vocab_off != vocab_) {
-            err = "topk reduced " + std::to_string(vocab_off) + " logits, not the vocab " + std::to_string(vocab_);
-            return false;
-        }
-        if (first_nan || merged.empty()) return true;
-        const size_t keep = std::min<size_t>(merged.size(), sv::kSampleTopK);
-        std::partial_sort(merged.begin(), merged.begin() + std::ptrdiff_t(keep), merged.end(),
-                          [](const ss::RankTopkCand& a, const ss::RankTopkCand& b) noexcept {
-                              return a.val > b.val || (a.val == b.val && a.id < b.id);
-                          });
-        if (!std::isfinite(merged[0].val)) return true;
-        out.count = static_cast<uint32_t>(keep);
-        for (size_t j = 0u; j < keep; ++j) {
-            out.cands[j] = {banz_topk::f32_to_bf16_rne(merged[j].val), merged[j].id};
-        }
-        out.valid = true;
-        return true;
-    }
-
-    bool reduce_batch_topk(const std::vector<sv::BatchRow>& rows, std::vector<sv::TopkRow>& topk_out,
-                           std::string& err) const {
-        topk_out.assign(rows.size(), sv::TopkRow{});
-        std::vector<ss::RankTopkRow> parts(cfg_.world);
-        for (size_t row = 0u; row < rows.size(); ++row) {
-            if (!rows[row].want_topk) continue;
-            for (uint32_t rank = 0u; rank < cfg_.world; ++rank) {
-                if (row >= batch_topk_[rank].size()) {
-                    err = "rank " + std::to_string(rank) + " returned " +
-                          std::to_string(batch_topk_[rank].size()) + " batch topk rows, expected " +
-                          std::to_string(rows.size());
-                    return false;
-                }
-                parts[rank] = batch_topk_[rank][row];
-            }
-            if (!reduce_row_topk(parts, topk_out[row], err)) return false;
-        }
-        return true;
-    }
-
-    bool gather_batch_logits(const std::vector<sv::BatchRow>& rows, std::vector<std::vector<float>>& logits_out,
-                             std::string& err) const {
-        logits_out.resize(rows.size());
-        for (size_t row = 0u; row < rows.size(); ++row) {
-            std::vector<float>& dst = logits_out[row];
-            dst.clear();
-            if (!rows[row].want_logits) continue;
-            if (dst.capacity() < vocab_) dst.reserve(vocab_);
-            for (uint32_t rank = 0u; rank < cfg_.world; ++rank) {
-                if (row >= batch_shards_[rank].size()) {
-                    err = "rank " + std::to_string(rank) + " returned " +
-                          std::to_string(batch_shards_[rank].size()) + " batch logit rows, expected " +
-                          std::to_string(rows.size());
-                    return false;
-                }
-                const std::vector<float>& s = batch_shards_[rank][row];
-                dst.insert(dst.end(), s.begin(), s.end());
-            }
-            if (dst.size() != vocab_) {
-                err = "batch row " + std::to_string(row) + " gathered " + std::to_string(dst.size()) +
-                      " logits, not the vocab " + std::to_string(vocab_);
-                return false;
-            }
-        }
-        return true;
-    }
-
-    bool any_row_masked(const std::vector<sv::BatchRow>& rows) const noexcept {
-        if (!slot_masks_.any_active()) return false;
-        for (const sv::BatchRow& r : rows) {
-            if ((r.want_logits || r.want_greedy || r.want_topk) &&
-                slot_masks_.active_for(r.slot_id, vocab_) != nullptr) {
-                return true;
-            }
-        }
-        return false;
-    }
-
-    std::vector<sv::BatchRow> build_masked_eff_rows(const std::vector<sv::BatchRow>& rows) const {
-        std::vector<sv::BatchRow> eff = rows;
-        for (sv::BatchRow& r : eff) {
-            if ((r.want_greedy || r.want_topk) && slot_masks_.active_for(r.slot_id, vocab_) != nullptr) {
-                r.want_logits = true;
-                r.want_greedy = false;
-                r.want_topk   = false;
-            }
-        }
-        return eff;
-    }
-
-    void apply_batch_logit_masks(const std::vector<sv::BatchRow>& rows,
-                                 std::vector<std::vector<float>>& logits_out) const noexcept {
-        for (size_t row = 0u; row < rows.size() && row < logits_out.size(); ++row) {
-            if (!rows[row].want_logits || logits_out[row].empty()) continue;
-            if (const gm::VocabBitmask* bm = slot_masks_.active_for(rows[row].slot_id, vocab_)) {
-                gm::apply_vocab_bitmask_inplace(logits_out[row], bm, slot_masks_.in_thinking(rows[row].slot_id));
-            }
-        }
-    }
-
-    static void pack_masked_topk_row(const std::array<gm::MaskedCand, gm::kTopkMax>& cands,
-                                     uint32_t count,
-                                     sv::TopkRow& out) noexcept {
-        out = sv::TopkRow{};
-        const uint32_t keep = std::min<uint32_t>(count, sv::kSampleTopK);
-        out.count = keep;
-        for (uint32_t j = 0u; j < keep; ++j) {
-            out.cands[j] = {banz_topk::f32_to_bf16_rne(cands[j].val), cands[j].id};
-        }
-        out.valid = (keep > 0u);
-    }
-
-    bool fill_masked_topk_row_shards(const gm::VocabBitmask* bm, bool in_think, sv::TopkRow& out,
-                                     std::string& err) const {
-        std::array<gm::MaskedCand, gm::kTopkMax> cands{};
-        uint32_t count = 0u;
-        if (!gm::masked_topk64_shards(shards_, bm, cands, count, vocab_, err, in_think)) return false;
-        pack_masked_topk_row(cands, count, out);
-        return true;
-    }
-
-    bool reduce_batch_argmax_masked(const std::vector<sv::BatchRow>& rows, std::vector<int32_t>& greedy_out,
-                                    std::string& err) const {
-        greedy_out.assign(rows.size(), -1);
-        std::vector<ss::RankArgmax> parts(cfg_.world);
-        for (size_t row = 0u; row < rows.size(); ++row) {
-            if (!rows[row].want_greedy) continue;
-            if (const gm::VocabBitmask* bm = slot_masks_.active_for(rows[row].slot_id, vocab_)) {
-                if (!gm::masked_argmax_batch_row(batch_shards_, row, bm, greedy_out[row], vocab_, err,
-                                                 slot_masks_.in_thinking(rows[row].slot_id))) {
-                    return false;
-                }
-                continue;
-            }
-            for (uint32_t rank = 0u; rank < cfg_.world; ++rank) {
-                if (row >= batch_argmax_[rank].size()) {
-                    err = "rank " + std::to_string(rank) + " returned " +
-                          std::to_string(batch_argmax_[rank].size()) + " batch argmax rows, expected " +
-                          std::to_string(rows.size());
-                    return false;
-                }
-                parts[rank] = batch_argmax_[rank][row];
-            }
-            if (!reduce_row_argmax(parts, greedy_out[row], err)) return false;
-        }
-        return true;
-    }
-
-    bool reduce_batch_topk_masked(const std::vector<sv::BatchRow>& rows, std::vector<sv::TopkRow>& topk_out,
-                                  std::string& err) const {
-        topk_out.assign(rows.size(), sv::TopkRow{});
-        std::vector<ss::RankTopkRow> parts(cfg_.world);
-        for (size_t row = 0u; row < rows.size(); ++row) {
-            if (!rows[row].want_topk) continue;
-            if (const gm::VocabBitmask* bm = slot_masks_.active_for(rows[row].slot_id, vocab_)) {
-                std::array<gm::MaskedCand, gm::kTopkMax> cands{};
-                uint32_t count = 0u;
-                if (!gm::masked_topk64_batch_row(batch_shards_, row, bm, cands, count, vocab_, err,
-                                                 slot_masks_.in_thinking(rows[row].slot_id))) {
-                    return false;
-                }
-                pack_masked_topk_row(cands, count, topk_out[row]);
-                continue;
-            }
-            for (uint32_t rank = 0u; rank < cfg_.world; ++rank) {
-                if (row >= batch_topk_[rank].size()) {
-                    err = "rank " + std::to_string(rank) + " returned " +
-                          std::to_string(batch_topk_[rank].size()) + " batch topk rows, expected " +
-                          std::to_string(rows.size());
-                    return false;
-                }
-                parts[rank] = batch_topk_[rank][row];
-            }
-            if (!reduce_row_topk(parts, topk_out[row], err)) return false;
-        }
-        return true;
-    }
-
-    void note_verify_depth(const ss::Rank& r) {
-        const uint32_t depth = cfg_.mtp ? ss::max_verify_depth(r) : 0u;
-        const ss::ChunkLimits lim = ss::chunk_limits(r.views, r.chunk, r.max_bucket);
-        const uint32_t min_room   = std::min(lim.ring_room, lim.tail_room);
-        const uint32_t raw_room   = min_room > 0u ? (min_room - 1u) : 0u;
-        const uint32_t troom      = raw_room > 16u ? (raw_room - 16u) : 0u;
-        const std::lock_guard<std::mutex> lock(mu_);
-        verify_depth_         = std::min(verify_depth_, depth);
-        prefix_truncate_room_ = std::min(prefix_truncate_room_, troom);
-    }
-
-    void note_free(ss::Rank& r) {
-        uint64_t held = 0u;
-        for (const ge::HbmAlloc& a : r.card.held()) held += a.bytes;
-        const uint64_t free = held < ge::kGaudi2UsableHbmBytes ? ge::kGaudi2UsableHbmBytes - held : 0u;
-        const std::lock_guard<std::mutex> lock(mu_);
-        free_hbm_ = std::min(free_hbm_, free);
-    }
-
-    // The fan-out barrier (dw::FanoutBarrier): a rank spins BANZ_DSV41_FANOUT_SPIN_US for the next order before it
-    // parks, and the leader does the same for the reports, so back-to-back orders skip the cold condvar wake.
-    bool wait_work(uint64_t& seen, Work& w) {
-        std::unique_lock<std::mutex> lock(mu_);
-        gate_.wait_work(lock, seen, w);
-        return w.order != Work::Order::Quit;
-    }
-
-    void report(uint32_t i, bool ok, const std::string& err) {
-        const std::lock_guard<std::mutex> lock(mu_);
-        if (!ok && !failed_) {
-            failed_ = true;
-            err_    = "rank " + std::to_string(i) + ": " + err;
-            reduce_.abort();
-        }
-        gate_.report_done();
-    }
-
-    bool run(const Work& w, std::string& err) {
-        std::unique_lock<std::mutex> lock(mu_);
-        if (failed_ || stopped_) return (err = failed_ ? err_ : std::string("the crew stopped"), false);
-        gate_.post(w);
-        gate_.wait_all_done(lock);
-        if (!failed_ && host_.on()) host_.retire({ranks_done(dw::kvhost::kSpill), ranks_done(dw::kvhost::kRestore)});
-        return !failed_ || (err = err_, false);
-    }
-
-    // Host tier jobs of `d` every rank has finished.
-    uint64_t ranks_done(dw::kvhost::Dir d) const {
-        uint64_t done = std::numeric_limits<uint64_t>::max();
-        for (const dw::kvhost::Lane& lane : lanes_) done = std::min(done, lane.done(d));
-        return done;
-    }
-
-    const ss::Config&                                   cfg_;
-    size_t                                              vocab_;
-    bool                                                batch_step_ = false;
-    banz::RankOrderReduce                               reduce_;
-    std::vector<std::vector<float>>                     shards_;
-    std::vector<std::vector<std::vector<float>>>        batch_shards_;
-    std::vector<ss::RankArgmax>                         argmax_1_;
-    std::vector<std::vector<ss::RankArgmax>>            batch_argmax_;
-    std::vector<ss::RankTopkRow>                        topk_1_;
-    std::vector<std::vector<ss::RankTopkRow>>           batch_topk_;
-    std::vector<std::vector<float>>                     mtp_shards_;  // DSpark: each rank's draft logits shard
-    std::vector<ss::RankMtpTopK>                        mtp_topk_;    // DSpark: each rank's parallel top-k draft cands
-    std::vector<MtpSlot>                                mtp_slots_;   // DSpark: a chat slot's tap rows and rings
-    gm::SlotMaskTable                                   slot_masks_;  // Per-slot guided JSON vocab bitmasks
-    dw::kvhost::Store                                   host_;   // BANZ_DSV41_HOST_KV_GIB; the loop thread's
-    std::vector<dw::kvhost::Lane> lanes_ = std::vector<dw::kvhost::Lane>(cfg_.world);  // each its rank thread's
-    std::vector<std::unique_ptr<ss::Rank>> ranks_;
-    std::vector<std::thread>               threads_;
-    std::mutex                             open_mu_;
-    std::condition_variable                open_cv_;
-    uint32_t                               open_done_   = 0u;
-    bool                                   open_failed_ = false;
-    std::string                            open_err_;
-    std::mutex                             mu_;
-    dw::FanoutBarrier<Work>                gate_;  // orders out, reports back; guarded by mu_
-    bool                                   failed_   = false;
-    bool                                   stopped_  = false;
-    std::atomic<bool>                      warm_{false};
-    uint64_t                               free_hbm_ = ge::kGaudi2UsableHbmBytes;
-    uint32_t                               verify_depth_         = std::numeric_limits<uint32_t>::max();
-    uint32_t                               prefix_truncate_room_ = std::numeric_limits<uint32_t>::max();
-    std::vector<sv::BatchRow>              next_pf_hint_rows_;
-    std::string                            err_;
 };
 
-// Copies stdout for JSONL frames, then redirects stdout to line-buffered stderr.
-std::FILE* protocol_channel() {
-    std::fflush(stdout);
-    const int fd = ::dup(STDOUT_FILENO);
-    if (fd < 0 || ::dup2(STDERR_FILENO, STDOUT_FILENO) < 0) return nullptr;
-    std::setvbuf(stdout, nullptr, _IOLBF, 0);
-    return ::fdopen(fd, "w");
-}
+using Crew = banz::core::session::ChatCrew<CrewModel>;
 
 int refuse(sv::Wire& wire, const std::string& err) {
     std::fprintf(stderr, "[FAIL] %s\n", err.c_str());
@@ -1159,89 +216,227 @@ int refuse(sv::Wire& wire, const std::string& err) {
     return 2;
 }
 
-struct EngramResidencyRuntime {
-    std::unique_ptr<banz::engram::HostTableResidency> residency;
-    std::unique_ptr<banz::engram::ResidencyWatchdog>  watchdog;
-
-    ~EngramResidencyRuntime() { reset(); }
-
-    void reset() noexcept {
-        if (watchdog) {
-            watchdog->stop();
-            watchdog.reset();
-        }
-        if (residency) {
-            residency->close();
-            residency.reset();
-        }
-    }
-};
-
 banz::dsv41::vision_cpu::Dsv41VisionTower g_vision_tower;
 
-bool prepare(const Flags& f, dw::EngramHost& engram, EngramResidencyRuntime& engram_res, ss::Config& cfg,
-             size_t& vocab, std::string& err) {
+#if BANZ_DSV41_DSPINE2
+// ---- BANZ_CORE_DSPINE2=1 (compiled out otherwise; at run time only the literal 1 turns it on) ----
+
+namespace sd  = ::banz::core::drafts::sidecar;
+namespace dsp = ::banz::dsv41::dspine2;
+
+constexpr uint32_t kDspine2Ranks = 4u;   // the sidecar group is TP4 (session::SidecarGroup)
+constexpr uint32_t kDspine2Chats = 16u;  // chats of one sidecar step at most
+
+bool proto_v2_of(const Flags& f);  // below: protocol v2, whose batch loop is the sidecar's only route
+
+// `name`.o appended to `missing` (comma separated) when `elf_dir` lacks it.
+void note_missing_elf(const std::string& elf_dir, const std::string& name, std::string& missing) {
+    std::error_code             ec;
+    const std::filesystem::path p = std::filesystem::path(elf_dir) / (name + ".o");
+    if (!std::filesystem::is_regular_file(p, ec)) missing += (missing.empty() ? "" : ", ") + p.string();
+}
+
+// The TPC objects the sidecar loads from `elf_dir` (the stage runner's kernels, then the lowering's) that are missing,
+// comma separated; empty when all are there. One source each: the port and the lowering load the same names.
+std::string missing_dspine2_elfs(const std::string& elf_dir) {
+    std::string missing;
+    for (const auto& k : ::banz::core::drafts::spine::kernels) note_missing_elf(elf_dir, std::string(k.symbol), missing);
+    for (const char* name : dsp::kLoweringElfs) note_missing_elf(elf_dir, name, missing);
+    return missing;
+}
+
+size_t dspine2_elf_count() {
+    return std::size(::banz::core::drafts::spine::kernels) + std::size(dsp::kLoweringElfs);
+}
+
+using Dspine2Gate = ::banz::core::serve::DSpine2Linear;
+
+
+// This run's sidecar: the port binding the group to the crew's cards, and the gate the loop drafts through.
+struct Dspine2Run {
+    std::unique_ptr<dsp::Port>   port;
+    std::unique_ptr<Dspine2Gate> gate;
+    uint32_t                     chats = 0u;
+
+    ::banz::core::drafts::spine::Session* session() noexcept { return port != nullptr ? port->session() : nullptr; }
+};
+
+Dspine2Run g_dspine2;
+
+// Why this start cannot run the sidecar, else empty: TP4, protocol v2, no early commit or draft behind launches (both
+// act on DSpark rows), and every TPC object the port and the lowering load in --tpc-dir.
+std::string dspine2_refusal(const Flags& f) {
+    const std::string on = std::string(sd::kSwitch) + "=1: ";
+    if (!ss::batch_step_on()) return on + "linear verify needs BANZ_DSV41_BATCH_STEP=1";
+    if (f.tp != kDspine2Ranks) return on + "the sidecar group is TP4, not --tp " + std::to_string(f.tp);
+    if (!proto_v2_of(f)) return on + "the sidecar verifies in the batch loop only (--max-seqs 2 or more, or BANZ_DSV41_PROTO_V2=1)";
+    if ((dc::bits() & dc::kEarlyCommit) != 0u) return on + "clear BANZ_DSV41_DRAFT_CHAIN bit 1 (early commit of DSpark rows)";
+    if (db::any_on()) return on + "turn the draft behind switches off (they launch DSpark rows)";
+    if (const std::string miss = missing_dspine2_elfs(f.elfs); !miss.empty()) return on + "--tpc-dir lacks " + miss;
+    return "";
+}
+
+// Before any card opens: every rank pack checked whole by sidecar::load_sidecar (manifest, size, TOC CRC-32, SHA-256,
+// dtypes, card budget, freed HBM) before any DMA; the states stay in ss::dspine2_host::packs() for setup_mtp and the
+// port. Off: nothing read, nothing set. Any failure stops the start naming the rank and its file.
+bool prepare_dspine2(const Flags& f, ss::Config& cfg, std::string& err) {
+    ss::dspine2_host::Packs& packs = ss::dspine2_host::packs();
+    packs                          = ss::dspine2_host::Packs{};
+    packs.config                   = sd::DSpine2Config::from_env();
+    if (!packs.config.enabled) return true;
+    if (!dsp::producer::bf16_only(dw::kv_quant_on(),err)) return false;
+    if (const std::string why = dspine2_refusal(f); !why.empty()) return (err = why, false);
+    packs.ranks.resize(f.tp);
+    for (uint32_t r = 0u; r < f.tp; ++r) {
+        std::string why;
+        if (!sd::load_sidecar(packs.config, sd::SidecarAsk{r, f.tp, true}, packs.ranks[r], &why)) {
+            return (err = std::string(sd::kSwitch) + "=1: rank " + std::to_string(r) + " pack " +
+                          sd::rank_file(packs.config, r) + ": " + why,
+                    false);
+        }
+    }
+    cfg.mtp         = true;  // the target keeps its tap rows for the sidecar; setup_mtp skips DSpark's weights, plans, rings
+    g_dspine2.chats = std::min(cfg.max_slots, kDspine2Chats);
+    std::fprintf(stderr, "[DSPINE2] on: %u rank packs in %s checked whole (SHA-256) before any DMA, %zu TPC objects in %s\n",
+                 f.tp, packs.config.dir.c_str(), dspine2_elf_count(), f.elfs.c_str());
+    return true;
+}
+
+// After the warm, before the drafter: the port puts the four checked payloads on the crew's cards (from data_offset),
+// one arena a rank, the lowering and the TPC objects, and binds the group's runner and target views. Off: nothing.
+bool bind_dspine2(Crew& crew, const Flags& f, size_t vocab, std::string& err) {
+    const ss::dspine2_host::Packs& packs = ss::dspine2_host::packs();
+    if (!packs.config.enabled) return true;
+    if (!crew.batch_step_enabled()) return (err = "DSpine2 refuses the serial stepper", false);
+    auto& stepper = static_cast<sv::BatchStepper&>(crew);
+    const uint32_t max_depth = stepper.max_verify_depth();
+    if (crew.ranks().size() != 4 || !crew.ranks().front() || !crew.ranks().front()->cfg ||
+        vocab <= dsp::Dsv41DSpine2Backend::kMaskToken || vocab > UINT32_MAX/10240u || vocab%4)
+        return (err = "invalid TP4 target geometry",false);
+    const dsp::PortAsk ask{packs.ranks, f.elfs, g_dspine2.chats, static_cast<int32_t>(vocab),
+                           static_cast<int32_t>(sv::kEosId)};
+    uint32_t capacity = 0;
+    if (!dsp::port_chats(ask.capacity,std::getenv(dsp::kMaxChatsSwitch),capacity,err)) return false;
+    const auto slots = ss::slots_of(*crew.ranks().front());
+    auto owner = std::make_shared<dsp::target::Group>(
+        dsp::target_settings<dsp::Dsv41DSpine2Backend>(ask,capacity),slots);
+    uint32_t row_limit = UINT32_MAX;
+    unsigned member = 0;
+    for (const auto& rank : crew.ranks()) {
+        if (!rank || !rank->cfg || rank->rank != member++ || ss::slots_of(*rank) != slots)
+            return (err = "inconsistent TP4 rank or slot geometry", false);
+        rank->dspine2_owner = owner;
+        rank->dspine2_target.group = owner.get();
+        if (!dsp::linear_verify_room(*rank, max_depth, err)) return false;
+        if (!ss::dspine2_prepare_store(*rank, vocab, err)) return false;
+        if (rank->dspine2_target.group != crew.ranks().front()->dspine2_target.group)
+            return (err = "DSpine2 ranks do not share one committed target", false);
+        row_limit = std::min(row_limit, rank->max_bucket);
+    }
+    uint32_t bucket = 0;
+    for (uint32_t n : ss::row_buckets())
+        if (n <= row_limit) bucket = std::max(bucket, n);
+    if (bucket < 9u) return (err = "DSpine2 needs a nine-row verify bucket", false);
+    g_dspine2.port = dsp::bind_dsv41_dspine2_port(crew, ask, err);
+    if (g_dspine2.session() == nullptr) {
+        g_dspine2.port.reset();
+        return (err = std::string(sd::kSwitch) + "=1: port bind: " + (err.empty() ? "no bound session" : err), false);
+    }
+    g_dspine2.gate = std::make_unique<Dspine2Gate>(g_dspine2.session()->runner,
+                                                  g_dspine2.port->capacity(), bucket, owner);
+    std::fprintf(stderr, "[DSPINE2] linear TP4: 9 rows per chat, capacity %u, bucket limit %u\n",
+                 g_dspine2.port->capacity(), bucket);
+    return true;
+}
+
+
+// One [DSPINE2] counters line beside [STATS] (the [DRAFT_BEHIND] and [CARD_ATTN] form); nothing when off. fallbacks
+// counts the port's target-only steps and the writer steps the gate kept on the target.
+void print_dspine2_counters() {
+    if (g_dspine2.port == nullptr) return;
+    auto c = g_dspine2.port->counters();
+    if (g_dspine2.gate) {
+        c.checks = g_dspine2.gate->checks();
+        c.drafts = 8u * c.checks;
+        c.accepted = g_dspine2.gate->accepted();
+    }
+
+    const auto     u         = [](uint64_t x) { return static_cast<unsigned long long>(x); };
+    const uint64_t fallbacks = uint64_t(c.fallbacks) + (g_dspine2.gate != nullptr ? g_dspine2.gate->target_only() : 0u);
+    const double   mean      = c.checks > 0u ? double(c.accepted) / double(c.checks) : 0.0;
+    std::fprintf(stderr,
+                 "[DSPINE2] counters checks=%llu drafts=%llu accepted=%llu mean_accept=%.3f card_ms=%.3f fallbacks=%llu\n",
+                 u(c.checks), u(c.drafts), u(c.accepted), mean, double(c.card_ms), u(fallbacks));
+}
+#endif
+
+// BANZ_CORE_STEER, before any card opens: the settings, the paths that run rows without the step chain, and the start
+// log's one line when on (banz/core/steer/steer_session.hpp).
+bool read_steer(const ge::ModelGraphSpec& spec, ss::Config& cfg, std::string& err) {
+    namespace st = banz::core::steer;
+    const char*     family = std::getenv("BANZ_STEP_FAMILY_TIMING");
+    st::SessionForm form;
+    form.paths = {{!ss::chain_wanted(), "a start without chains", "BANZ_DSV41_CHAIN=1"},
+                  {family != nullptr && std::strcmp(family, "1") == 0, "family timing", "BANZ_STEP_FAMILY_TIMING=0"}};
+    const st::ModelShape shape{spec.hidden_size, spec.num_hidden_layers, std::max(1u, spec.residual.hc_mult),
+                               banz::kPaddedRowBuckets.back()};
+    st::Start   start;
+    std::string line;
+    if (!st::read_start(st::settings_path_from_env(), shape, {cfg.world, 0u}, form, start, line, err)) return false;
+    if (start.plan != nullptr) std::fprintf(stderr, "%s\n", line.c_str());
+    if (start.plan != nullptr) cfg.steer_chats = std::make_shared<st::Chats>(std::max(1u, cfg.max_slots), start.plan->key());
+    cfg.steer = std::move(start.plan);
+    return true;
+}
+
+// The config from the spec and the flags, before any engram file or card opens (no engram yet).
+bool base_config(const Flags& f, ss::Config& cfg, size_t& vocab, std::string& err) {
     ge::ModelGraphSpec spec{};
     if (!ge::ModelGraphSpec::load_file(f.spec, spec, &err)) return false;
     vocab                 = spec.vocab_size;
     const bool indexer_on = f.indexer != 0u || (!f.indexer_explicit && has_indexer_elfs(f.elfs));
-    const uint32_t pos    = sc::resolve_max_positions(f.kv_tokens, indexer_on, f.max_positions);
+    const uint32_t pos    = dw::resolve_max_positions(f.kv_tokens, indexer_on, f.max_positions);
     if (pos < 2u) return (err = "--kv-tokens " + std::to_string(f.kv_tokens) + " leaves no room", false);
+    cfg = ss::Config{f.spec, f.pack, f.elfs, f.tp, spec.num_hidden_layers, 0u, pos, true, nullptr, indexer_on,
+                     sc::clamp_slots(f.max_seqs)};
+    if (!read_steer(spec, cfg, err)) return false;
+    banz::core::drafts::WalkWidth walk{};
+    if (!banz::core::drafts::walk_width_from_env(spec.decode_loop.speculation.draft_walk_width, spec.vocab_size,
+                                                 walk, &err)) {
+        return false;
+    }
+    cfg.draft_walk_width = walk.width;
+    cfg.final_softcap    = banz::core::logit_softcap_from(spec.final_logit_softcap).cap;
+    cfg.logit_multiplier = static_cast<float>(spec.logit_multiplier);
+    if (walk.width != banz::core::drafts::kWalkWidthDefault || walk.from_lever) {
+        std::fprintf(stderr, "[INFO] %s\n", banz::core::drafts::walk_width_line(walk).c_str());
+    }
+    bool full_walk = false;  // read again by CardDrafter; a wrong text stops the start here
+    return banz::core::drafts::full_walk_from_env(full_walk, &err) && banz::core::drafts::walk_chats_ok(&err);
+}
+
+// BANZ_ENGRAM_RESIDENCY=mlock: the warmed table is pinned too, while BANZ_ENGRAM_RESERVE_GIB (32) of memory stay free.
+void pin_engram(const dw::EngramHost& engram) {
+    const char* mode = std::getenv("BANZ_ENGRAM_RESIDENCY");
+    bool        lock = false;
+    if (!banz::core::ngram::hold_mode(mode, lock)) {
+        std::fprintf(stderr, "[WARN] BANZ_ENGRAM_RESIDENCY='%s' is no mode: the table is warmed, not pinned\n", mode);
+    }
+    if (!lock) return;
+    const uint64_t reserve = uint64_t(banz::core::sw::in_range("BANZ_ENGRAM_RESERVE_GIB", 0u, 1u << 20u, 32u)) << 30u;
+    const uint64_t pinned  = engram.lock(reserve);
+    std::fprintf(stderr, "[INFO] engram pinned: %.2f of %.2f GiB\n", double(pinned) / 1073741824.0,
+                 double(engram.table_bytes()) / 1073741824.0);
+}
+
+bool prepare(const Flags& f, dw::EngramHost& engram, ss::Config& cfg, size_t& vocab, std::string& err) {
+    if (!base_config(f, cfg, vocab, err)) return false;
     if (!engram.open(f.tables, &err, f.table)) return (err = "engram host table: " + err, false);
 
-    bool skip_cold_warm = false;
-    std::string res_warn;
-    const banz::engram::ResidencyConfig res_cfg = banz::engram::config_from_env(nullptr, &res_warn);
-    if (!res_warn.empty()) {
-        std::fprintf(stderr, "[WARN] engram residency: %s\n", res_warn.c_str());
-    }
-    if (res_cfg.mode != banz::engram::ResidencyMode::Off) {
-        std::vector<std::string> res_paths;
-        if (!f.table.empty()) res_paths.push_back(f.table);
-        if (!f.tables.empty() && f.tables != f.table) res_paths.push_back(f.tables);
-        engram_res.reset();
-        engram_res.residency = std::make_unique<banz::engram::HostTableResidency>(res_cfg);
-        banz::engram::AttachReport rep{};
-        std::string res_err;
-        if (!res_paths.empty() && engram_res.residency->open_files(res_paths, &res_err) &&
-            engram_res.residency->apply_policy(rep, &res_err)) {
-            if (rep.keeper_attached) {
-                skip_cold_warm = true;
-                std::fprintf(stderr,
-                             "[INFO] engram residency: attached to running keeper pid=%lld (resident=%.1f%%, "
-                             "total=%.2f GiB); skipping cold engram.warm\n",
-                             static_cast<long long>(rep.keeper_pid), rep.resident_pct,
-                             double(rep.total_bytes) / double(banz::engram::kGiB));
-            } else {
-                const bool fully_resident =
-                    (rep.total_bytes > 0ull) &&
-                    ((rep.prewarmed_bytes >= rep.total_bytes) ||
-                     (rep.locked_bytes >= rep.total_bytes && !rep.budget_capped));
-                skip_cold_warm = fully_resident;
-                std::fprintf(stderr,
-                             "[INFO] engram residency: mode=%s locked=%.2f GiB prewarmed=%.2f GiB "
-                             "resident=%.1f%% capped=%d%s%s\n",
-                             banz::engram::mode_name(rep.effective_mode),
-                             double(rep.locked_bytes) / double(banz::engram::kGiB),
-                             double(rep.prewarmed_bytes) / double(banz::engram::kGiB), rep.resident_pct,
-                             rep.budget_capped ? 1 : 0, rep.note.empty() ? "" : " - ", rep.note.c_str());
-            }
-            if (res_cfg.watchdog_secs > 0u) {
-                engram_res.watchdog =
-                    std::make_unique<banz::engram::ResidencyWatchdog>(*engram_res.residency, rep.keeper_attached);
-                (void)engram_res.watchdog->start_seconds(res_cfg.watchdog_secs);
-            }
-        } else {
-            std::fprintf(stderr, "[WARN] engram residency: %s; falling back to engram.warm\n",
-                         res_err.empty() ? "init failed" : res_err.c_str());
-            engram_res.reset();
-        }
-    }
-    if (!skip_cold_warm) {
-        std::fprintf(stderr, "[INFO] engram warm start (%s)\n", f.table.c_str());
-        if (!engram.warm(8u, &err)) return (err = "engram warm: " + err, false);
-        std::fprintf(stderr, "[INFO] engram warm done\n");
-    }
+    std::fprintf(stderr, "[INFO] engram warm start (%s)\n", f.table.c_str());
+    if (!engram.warm(8u, &err)) return (err = "engram warm: " + err, false);
+    std::fprintf(stderr, "[INFO] engram warm done\n");
+    pin_engram(engram);
     if (!f.vision.empty()) {
         namespace vc = banz::dsv41::vision_cpu;
         if (vc::enabled()) {
@@ -1252,8 +447,7 @@ bool prepare(const Flags& f, dw::EngramHost& engram, EngramResidencyRuntime& eng
                          f.vision.c_str());
         }
     }
-    cfg = ss::Config{f.spec, f.pack, f.elfs, f.tp, spec.num_hidden_layers, 0u, pos, true, &engram, indexer_on,
-                     sc::clamp_slots(f.max_seqs)};
+    cfg.engram = &engram;
     return true;
 }
 
@@ -1261,11 +455,23 @@ void print_stats(const char* when, const sv::SpecDecoder* spec = nullptr) {
     std::fprintf(stderr, "[STATS] %s fallback_count=%llu\n", when,
                  static_cast<unsigned long long>(banz::fallback_count()));
     if (spec != nullptr) std::fprintf(stderr, "%s\n", sv::format_mtp_stats(spec->stats()).c_str());
+    if (banz::dsv41::idx_paths::on()) banz::dsv41::idx_paths::say_totals();
+    const std::string slow = banz::core::key_search::cand_dense::no_room().line();
+    if (!slow.empty()) std::fprintf(stderr, "%s\n", slow.c_str());
+#if BANZ_DSV41_DSPINE2
+    print_dspine2_counters();
+#endif
 }
 
 // BANZ_DSV41_NEXTN: off (unset, empty, 0 or off) leaves the config as it was; on (1 to 5 or auto) checks every rank
 // file's DSpark tensors against mtp::MtpGraphPlan before any card opens and sets Config::mtp. Anything else is refused.
 bool parse_nextn(const Flags& f, ss::Config& cfg, sv::mtp::MtpConfig& out, std::string& err) {
+    const std::string old_tree = sv::mtp::old_tree_refusal(std::getenv(sv::mtp::kEnvMtpTree.data()),
+                                                           std::getenv(sv::mtp::kEnvMtpTreeMaxRows.data()));
+    if (!old_tree.empty()) return (err = old_tree, false);
+#if BANZ_DSV41_DSPINE2
+    if (!prepare_dspine2(f, cfg, err)) return false;
+#endif
     bool ok = true;
     out     = sv::mtp::parse_mtp_config_from_env(&ok);
     if (!ok) {
@@ -1275,6 +481,9 @@ bool parse_nextn(const Flags& f, ss::Config& cfg, sv::mtp::MtpConfig& out, std::
                 false);
     }
     if (out.mode == sv::mtp::MtpMode::Off) return true;
+#if BANZ_DSV41_DSPINE2
+    if (ss::dspine2_host::replaces_mtp()) return true;  // the sidecar replaces DSpark: its pack is never checked or loaded
+#endif
     size_t matched = 0u;
     if (!dw::validate_mtp_pack(f.pack, f.tp, matched, &err)) return (err = "BANZ_DSV41_NEXTN: " + err, false);
     std::fprintf(stderr,
@@ -1291,699 +500,41 @@ bool parse_nextn(const Flags& f, ss::Config& cfg, sv::mtp::MtpConfig& out, std::
 bool load_drafter(const Flags& f, const ss::Config& cfg, dw::MarkovTables& out, std::string& err) {
     out = dw::MarkovTables{};
     if (!cfg.mtp) return true;
+#if BANZ_DSV41_DSPINE2
+    if (ss::dspine2_host::replaces_mtp()) return true;  // the sidecar replaces the Markov head: nothing read
+#endif
     if (!dw::load_markov_tables(f.pack + "/rank0.bnzw", out, &err)) return (err = "BANZ_DSV41_NEXTN: " + err, false);
     std::fprintf(stderr, "[INFO] BANZ_DSV41_NEXTN: DSpark Markov head on the host, two FP32 tables of %u x %u\n",
                  out.vocab, out.rank);
     return true;
 }
 
-// The on-card DSpark drafter: its three stages run as the commit and draft graphs on every rank (ss::mtp_commit,
-// ss::mtp_draft) while the host keeps each slot's tap rows and rings (MtpSlot) and walks the Markov head.
-//   draft:  the window's logged tap rows not committed yet are committed first (flush), then the draft block (the
-//           anchor and the noise ids) runs over the window's committed ring rows and every draft row, and the greedy
-//           Markov walk picks up to `depth` drafts over the top kWalkCandidates of each draft row's logits.
-//   commit: the verify's rejected draft rows taken back on the host ring (mtp::compute_kv_rollback_plan: a length
-//           cut, no card write), then the kept rows' tap committed.
-// Slots draft one at a time (a draft launch holds one slot's block), so any batch of decode slots drafts. A block
-// that would pass the KV room (`positions`: its rows rope and write positions p to p + 4) drafts nothing.
-class CardDrafter final : public sv::DraftSource {
-public:
-    static constexpr uint32_t kWalkCandidates = 64u;
+// The on-card DSpark drafter: its three stages run as the commit and draft graphs on every rank, the host's side is the
+// core's (core/session/block_drafts.hpp) over the Crew's launches and each slot's books (MtpSlot).
+using CardDrafter = banz::core::session::BlockDrafts<Crew, dw::MarkovTables>;
 
-    CardDrafter(Crew& crew, sv::mtp::MtpConfig cfg, dw::MarkovTables tables, uint32_t positions)
-        : crew_(crew), cfg_(cfg), tables_(std::move(tables)), positions_(positions),
-          prof_mtp_(parse_prof_mtp()), max_slots_per_launch_(resolve_max_slots_per_launch()) {}
+// Chats a draft launch at most: BANZ_DSV41_MTP_DRAFT_MAX_SLOTS, else what the largest draft plan holds.
+size_t draft_launch_chats() {
+    constexpr unsigned long most = std::max(1u, ss::kMtpDraftBatchRows.back() / ss::kMtpDraftRows);
+    return std::min(most, banz::core::sw::in_range("BANZ_DSV41_MTP_DRAFT_MAX_SLOTS", 1ul, ~0ul, most,
+                                                   banz::core::sw::Num::Digit));
+}
 
-    ~CardDrafter() override {
-        if (prof_mtp_ && (prof_draft_calls_ > 0u || prof_commit_calls_ > 0u)) {
-            std::fprintf(stderr,
-                         "[PROF_MTP] summary draft_calls=%llu draft_launches=%llu draft_ms=%.3f "
-                         "(flush_ms=%.3f walk_ms=%.3f) commit_calls=%llu commit_launches=%llu "
-                         "commit_rows=%llu commit_ms=%.3f\n",
-                         static_cast<unsigned long long>(prof_draft_calls_),
-                         static_cast<unsigned long long>(prof_draft_launches_), prof_draft_ms_,
-                         prof_draft_flush_ms_, prof_draft_walk_ms_,
-                         static_cast<unsigned long long>(prof_commit_calls_),
-                         static_cast<unsigned long long>(prof_commit_launches_),
-                         static_cast<unsigned long long>(prof_commit_rows_), prof_commit_ms_);
-        }
-    }
-
-    // Host refusals (a slot without DSpark state, a list or logits off shape) draft nothing and warn once: the verify
-    // runs the anchor alone, exact as ever. A failed launch returns false: the crew then refuses every later step, as
-    // for any failed backbone step (the card's state is unknown).
-    bool draft(uint32_t slot, int32_t p, int32_t anchor, uint32_t depth, std::vector<int32_t>& out,
-               std::string& err) override {
-        out.clear();
-        MtpSlot* s = crew_.mtp_slot(slot);
-        if (s == nullptr) return skip("slot " + std::to_string(slot) + " has no DSpark state");
-        if (p < 0 || uint64_t(p) + ss::kMtpDraftRows > positions_) return true;
-        const auto  t0 = prof_mtp_ ? Clock::now() : Clock::time_point{};
-        std::string why;
-        size_t      flush_rows = 0u, flush_launches = 0u;
-        if (!flush(slot, *s, p, err, &flush_rows, &flush_launches)) return false;
-        const auto t_after_flush = prof_mtp_ ? Clock::now() : Clock::time_point{};
-        if (!s->ring.draft_lists(p, ss::kMtpDraftRows, ss::kMtpListWidth, draft_meta_buf_, draft_list_buf_, &why)) {
-            return skip(why);
-        }
-        if (!crew_.mtp_draft_topk_inplace(slot, p, anchor, draft_meta_buf_, draft_list_buf_, kWalkCandidates, err)) {
-            return false;
-        }
-        const auto t_after_draft = prof_mtp_ ? Clock::now() : Clock::time_point{};
-        s->ring.drafted(p, ss::kMtpDraftRows);
-        if (!ss::mtp_walk_topk(cfg_, tables_.pairs(), crew_.mtp_topk_ref(), crew_.vocab(), anchor, depth,
-                               kWalkCandidates, out, why)) {
-            return skip(why);
-        }
-        trim_after_eos(out);
-        if (prof_mtp_) {
-            const auto   t_end    = Clock::now();
-            const double flush_ms = elapsed_ms(t0, t_after_flush);
-            const double draft_ms = elapsed_ms(t_after_flush, t_after_draft);
-            const double walk_ms  = elapsed_ms(t_after_draft, t_end);
-            const double total_ms = elapsed_ms(t0, t_end);
-            prof_draft_calls_ += 1u;
-            prof_draft_launches_ += 1u;
-            prof_draft_ms_ += draft_ms;
-            prof_draft_flush_ms_ += flush_ms;
-            prof_draft_walk_ms_ += walk_ms;
-            std::fprintf(stderr,
-                         "[PROF_MTP] draft slots=1 rows=%u flush_rows=%zu flush_ms=%.3f draft_ms=%.3f "
-                         "walk_ms=%.3f total_ms=%.3f\n",
-                         ss::kMtpDraftRows, flush_rows, flush_ms, draft_ms, walk_ms, total_ms);
-        }
-        return true;
-    }
-
-    // Lazy/coalesced commit: cuts rejected draft rows on the host ring and truncates rejected tap rows;
-    // defers the actual on-card MtpCommit launch to the next neural draft()'s flush() so suffix hits,
-    // depth=0 steps, prefill-gated steps, and finishing slots incur zero wasted MtpCommit launches.
-    bool commit(uint32_t slot, int32_t p, uint32_t kept, std::string& err) override {
-        (void)err;
-        MtpSlot* s = crew_.mtp_slot(slot);
-        if (s == nullptr || kept == 0u || p < 0) return skip("a commit of " + std::to_string(kept) + " rows");
-        const auto t0 = prof_mtp_ ? Clock::now() : Clock::time_point{};
-        const dw::mtp::KvRollbackPlan cut = dw::mtp::compute_kv_rollback_plan(
-            uint32_t(p), std::min(kept, ss::kMtpDraftRows), ss::kMtpDraftRows, s->ring.window(), s->ring.ring());
-        if (!cut.valid) return skip(cut.error);
-        s->ring.taken_back(cut);
-        s->taps.truncate_from(p + int32_t(kept));
-        if (prof_mtp_) {
-            const double ms = elapsed_ms(t0, Clock::now());
-            prof_commit_calls_ += 1u;
-            prof_commit_ms_ += ms;
-            std::fprintf(stderr, "[PROF_MTP] commit slots=1 kept=%u deferred=1 commit_ms=%.3f\n", kept, ms);
-        }
-        return true;
-    }
-
-    // Batched multi-slot draft: flushes uncommitted tap rows across all slots in ONE commit batch, then runs
-    // up to `max_slots_per_launch_` slots per batched draft launch and extracts greedy or sampled Markov walks.
-    bool draft_batch(const std::vector<sv::DraftReq>& reqs, std::vector<sv::DraftOut>& outs,
-                     std::string& err) override {
-        outs.assign(reqs.size(), sv::DraftOut{});
-        if (reqs.empty()) return true;
-        const auto t0 = prof_mtp_ ? Clock::now() : Clock::time_point{};
-        batch_to_flush_.clear();
-        batch_ready_.clear();
-        batch_to_flush_.reserve(reqs.size());
-        batch_ready_.reserve(reqs.size());
-        for (size_t i = 0u; i < reqs.size(); ++i) {
-            const sv::DraftReq& r = reqs[i];
-            if (r.depth == 0u) continue;
-            MtpSlot* s = crew_.mtp_slot(r.slot);
-            if (s == nullptr) { skip("slot " + std::to_string(r.slot) + " has no DSpark state"); continue; }
-            if (r.p < 0 || uint64_t(r.p) + ss::kMtpDraftRows > positions_) continue;
-            batch_to_flush_.push_back({r.slot, r.p});
-            batch_ready_.push_back(i);
-        }
-        if (batch_ready_.empty()) return true;
-        size_t flush_rows = 0u, flush_launches = 0u;
-        if (!flush_batch(batch_to_flush_, err, &flush_rows, &flush_launches)) return false;
-        const auto t_after_flush = prof_mtp_ ? Clock::now() : Clock::time_point{};
-
-        // Fast single-slot path: reuse the 5-row draft plan directly with zero padding.
-        if (batch_ready_.size() == 1u) {
-            const size_t        idx = batch_ready_[0];
-            const sv::DraftReq& r   = reqs[idx];
-            MtpSlot*            s   = crew_.mtp_slot(r.slot);
-            std::string         why;
-            if (!s->ring.draft_lists(r.p, ss::kMtpDraftRows, ss::kMtpListWidth, draft_meta_buf_, draft_list_buf_,
-                                     &why)) {
-                return skip(why);
-            }
-            if (!crew_.mtp_draft_topk_inplace(r.slot, r.p, r.anchor, draft_meta_buf_, draft_list_buf_, kWalkCandidates,
-                                              err)) {
-                return false;
-            }
-            const auto t_after_draft = prof_mtp_ ? Clock::now() : Clock::time_point{};
-            s->ring.drafted(r.p, ss::kMtpDraftRows);
-            set_slot_last_draft_rows(r.slot, ss::kMtpDraftRows);
-            if (r.allow_tree && cfg_.tree_enabled && r.max_tree_drafts >= 2u) {
-                const uint32_t steps = std::min(r.max_depth > 0u ? r.max_depth : r.depth, ss::kMtpDraftRows);
-                thread_local std::vector<int32_t> t_ids;
-                thread_local std::vector<float>   t_unary;
-                if (!merge_mtp_topk_rows(crew_.mtp_topk_ref(), 0u, steps, crew_.vocab(), kWalkCandidates,
-                                         t_ids, t_unary, why)) {
-                    return skip(why);
-                }
-                sv::mtp::DraftTree tree = sv::mtp::build_draft_tree_candidates(
-                    cfg_, tables_.pairs(), t_ids.data(), t_unary.data(), kWalkCandidates, steps, r.anchor,
-                    r.max_tree_drafts, r.max_depth > 0u ? r.max_depth : r.depth, r.shape, r.key, r.base_pos,
-                    sv::kEosId);
-                if (tree.branched()) {
-                    const uint32_t nn = tree.num_nodes();
-                    outs[idx].tokens.reserve(nn > 0u ? nn - 1u : 0u);
-                    for (uint32_t j = 1u; j < nn; ++j) outs[idx].tokens.push_back(tree.nodes[j].token);
-                    outs[idx].tree = std::move(tree);
-                } else {
-                    const uint32_t nn = tree.num_nodes();
-                    for (uint32_t j = 1u; j < nn; ++j) {
-                        outs[idx].tokens.push_back(tree.nodes[j].token);
-                        if (j < tree.q_rows.size()) outs[idx].q_rows.push_back(std::move(tree.q_rows[j]));
-                    }
-                    trim_after_eos(outs[idx].tokens, &outs[idx].q_rows);
-                }
-            } else {
-                sv::mtp::MtpConfig walk_cfg = cfg_;
-                walk_cfg.conf_gate          = false;
-                sv::mtp::MarkovWalkResult wres;
-                if (!walk_topk_slice_flex(walk_cfg, crew_.mtp_topk_ref(), 0u, r.depth, r.anchor, r.shape, r.key,
-                                          r.base_pos, wres, why)) {
-                    return skip(why);
-                }
-                trim_after_eos(wres.tokens, &wres.q_rows, &wres.cum_probs);
-                outs[idx].tokens    = std::move(wres.tokens);
-                outs[idx].q_rows    = std::move(wres.q_rows);
-                outs[idx].cum_probs = std::move(wres.cum_probs);
-            }
-            if (prof_mtp_) {
-                const auto   t_end    = Clock::now();
-                const double flush_ms = elapsed_ms(t0, t_after_flush);
-                const double draft_ms = elapsed_ms(t_after_flush, t_after_draft);
-                const double walk_ms  = elapsed_ms(t_after_draft, t_end);
-                const double total_ms = elapsed_ms(t0, t_end);
-                prof_draft_calls_ += 1u;
-                prof_draft_launches_ += 1u;
-                prof_draft_ms_ += draft_ms;
-                prof_draft_flush_ms_ += flush_ms;
-                prof_draft_walk_ms_ += walk_ms;
-                std::fprintf(stderr,
-                             "[PROF_MTP] draft_batch slots=1 rows=%u launches=1 flush_rows=%zu "
-                             "flush_ms=%.3f draft_ms=%.3f walk_ms=%.3f total_ms=%.3f\n",
-                             ss::kMtpDraftRows, flush_rows, flush_ms, draft_ms, walk_ms, total_ms);
-            }
-            return true;
-        }
-
-        constexpr bool kPackedBatch = kHasSessionPackedMtpDraft<ss::Rank>;
-        const size_t max_slots_per_launch = max_slots_per_launch_;
-        const size_t max_rows_per_launch  = ss::kMtpDraftBatchRows.back();
-        size_t       launches             = 0u;
-        size_t       total_rows           = 0u;
-        double       draft_exec_ms        = 0.0;
-        double       walk_exec_ms         = 0.0;
-        for (size_t off = 0u; off < batch_ready_.size();) {
-            batch_items_.clear();
-            batch_chunk_idx_.clear();
-            batch_row_offs_.clear();
-            batch_item_rows_.clear();
-            batch_meta_all_.clear();
-            batch_list_all_.clear();
-            size_t chunk_rows = 0u;
-            size_t j          = off;
-            for (; j < batch_ready_.size() && batch_items_.size() < max_slots_per_launch; ++j) {
-                const size_t        idx       = batch_ready_[j];
-                const sv::DraftReq& r         = reqs[idx];
-                const uint32_t      cap_d     = std::clamp(r.draft_cap > 0u ? r.draft_cap : r.depth, 1u, ss::kMtpDraftRows);
-                const uint32_t      item_rows = kPackedBatch ? cap_d : ss::kMtpDraftRows;
-                if (!batch_items_.empty() && chunk_rows + item_rows > max_rows_per_launch) break;
-                MtpSlot*    s = crew_.mtp_slot(r.slot);
-                std::string why;
-                batch_meta_one_.clear();
-                batch_list_one_.clear();
-                if (!s->ring.draft_lists(r.p, item_rows, ss::kMtpListWidth, batch_meta_one_, batch_list_one_, &why)) {
-                    skip(why);
-                    continue;
-                }
-                batch_items_.push_back(ss::MtpDraftItem{r.slot, r.p, r.anchor, cap_d});
-                batch_chunk_idx_.push_back(idx);
-                batch_row_offs_.push_back(static_cast<uint32_t>(chunk_rows));
-                batch_item_rows_.push_back(item_rows);
-                chunk_rows += item_rows;
-                batch_meta_all_.insert(batch_meta_all_.end(), batch_meta_one_.begin(), batch_meta_one_.end());
-                batch_list_all_.insert(batch_list_all_.end(), batch_list_one_.begin(), batch_list_one_.end());
-            }
-            off = (j > off) ? j : (off + 1u);
-            if (batch_items_.empty()) continue;
-            sv::mtp::MtpConfig walk_cfg = cfg_;
-            walk_cfg.conf_gate          = false; // SpecDecoder::propose_batch applies cross-slot redistribution
-            if (batch_items_.size() == 1u && !kPackedBatch) {
-                const size_t        idx = batch_chunk_idx_[0];
-                const sv::DraftReq& r   = reqs[idx];
-                MtpSlot*            s   = crew_.mtp_slot(r.slot);
-                const auto          td0 = prof_mtp_ ? Clock::now() : Clock::time_point{};
-                if (!crew_.mtp_draft_topk_inplace(r.slot, r.p, r.anchor, batch_meta_all_, batch_list_all_,
-                                                  kWalkCandidates, err)) {
-                    return false;
-                }
-                const auto td1 = prof_mtp_ ? Clock::now() : Clock::time_point{};
-                ++launches;
-                total_rows += ss::kMtpDraftRows;
-                s->ring.drafted(r.p, ss::kMtpDraftRows);
-                set_slot_last_draft_rows(r.slot, ss::kMtpDraftRows);
-                sv::mtp::MarkovWalkResult wres;
-                std::string               why;
-                if (!walk_topk_slice_flex(walk_cfg, crew_.mtp_topk_ref(), 0u, batch_items_[0].depth, r.anchor,
-                                          r.shape, r.key, r.base_pos, wres, why)) {
-                    skip(why);
-                    if (prof_mtp_) {
-                        draft_exec_ms += elapsed_ms(td0, td1);
-                        walk_exec_ms  += elapsed_ms(td1, Clock::now());
-                    }
-                    continue;
-                }
-                trim_after_eos(wres.tokens, &wres.q_rows, &wres.cum_probs);
-                outs[idx].tokens    = std::move(wres.tokens);
-                outs[idx].q_rows    = std::move(wres.q_rows);
-                outs[idx].cum_probs = std::move(wres.cum_probs);
-                if (prof_mtp_) {
-                    draft_exec_ms += elapsed_ms(td0, td1);
-                    walk_exec_ms  += elapsed_ms(td1, Clock::now());
-                }
-                continue;
-            }
-            const auto td0 = prof_mtp_ ? Clock::now() : Clock::time_point{};
-            if (!crew_.mtp_draft_batch_topk_inplace(batch_items_, batch_meta_all_, batch_list_all_, kWalkCandidates,
-                                                    err)) {
-                return false;
-            }
-            const auto td1 = prof_mtp_ ? Clock::now() : Clock::time_point{};
-            ++launches;
-            total_rows += chunk_rows;
-            for (size_t k = 0u; k < batch_items_.size(); ++k) {
-                const sv::DraftReq& r = reqs[batch_chunk_idx_[k]];
-                MtpSlot*            s = crew_.mtp_slot(r.slot);
-                s->ring.drafted(r.p, batch_item_rows_[k]);
-                set_slot_last_draft_rows(r.slot, batch_item_rows_[k]);
-            }
-            if (batch_items_.size() >= 4u) {
-                if (!walk_pool_) walk_pool_ = std::make_unique<WalkPool>(8u);
-                std::vector<std::string> whys(batch_items_.size());
-                std::vector<uint8_t>     ok_flags(batch_items_.size(), 1u);
-                const auto&              topk_ref = crew_.mtp_topk_ref();
-                walk_pool_->run(batch_items_.size(), [&](size_t k) {
-                    const size_t              idx = batch_chunk_idx_[k];
-                    const sv::DraftReq&       r   = reqs[idx];
-                    sv::mtp::MarkovWalkResult wres;
-                    if (!walk_topk_slice_flex(walk_cfg, topk_ref, batch_row_offs_[k], batch_items_[k].depth,
-                                              r.anchor, r.shape, r.key, r.base_pos, wres, whys[k])) {
-                        ok_flags[k] = 0u;
-                        return;
-                    }
-                    trim_after_eos(wres.tokens, &wres.q_rows, &wres.cum_probs);
-                    outs[idx].tokens    = std::move(wres.tokens);
-                    outs[idx].q_rows    = std::move(wres.q_rows);
-                    outs[idx].cum_probs = std::move(wres.cum_probs);
-                });
-                for (size_t k = 0u; k < batch_items_.size(); ++k) {
-                    if (!ok_flags[k]) skip(whys[k]);
-                }
-            } else {
-                for (size_t k = 0u; k < batch_items_.size(); ++k) {
-                    const size_t              idx = batch_chunk_idx_[k];
-                    const sv::DraftReq&       r   = reqs[idx];
-                    sv::mtp::MarkovWalkResult wres;
-                    std::string               why;
-                    if (!walk_topk_slice_flex(walk_cfg, crew_.mtp_topk_ref(), batch_row_offs_[k],
-                                              batch_items_[k].depth, r.anchor, r.shape, r.key, r.base_pos, wres, why)) {
-                        skip(why);
-                        continue;
-                    }
-                    trim_after_eos(wres.tokens, &wres.q_rows, &wres.cum_probs);
-                    outs[idx].tokens    = std::move(wres.tokens);
-                    outs[idx].q_rows    = std::move(wres.q_rows);
-                    outs[idx].cum_probs = std::move(wres.cum_probs);
-                }
-            }
-            if (prof_mtp_) {
-                draft_exec_ms += elapsed_ms(td0, td1);
-                walk_exec_ms  += elapsed_ms(td1, Clock::now());
-            }
-        }
-        if (prof_mtp_) {
-            const double flush_ms = elapsed_ms(t0, t_after_flush);
-            const double total_ms = elapsed_ms(t0, Clock::now());
-            prof_draft_calls_ += 1u;
-            prof_draft_launches_ += launches;
-            prof_draft_ms_ += draft_exec_ms;
-            prof_draft_flush_ms_ += flush_ms;
-            prof_draft_walk_ms_ += walk_exec_ms;
-            std::fprintf(stderr,
-                         "[PROF_MTP] draft_batch slots=%zu rows=%zu launches=%zu max_slots=%zu "
-                         "flush_rows=%zu flush_ms=%.3f draft_ms=%.3f walk_ms=%.3f total_ms=%.3f\n",
-                         batch_ready_.size(), total_rows, launches, max_slots_per_launch, flush_rows,
-                         flush_ms, draft_exec_ms, walk_exec_ms, total_ms);
-        }
-        return true;
-    }
-
-    // Batched multi-slot lazy/coalesced commit: applies host ring rollback cuts and truncates rejected tap rows,
-    // deferring on-card MtpCommit execution to the next neural draft_batch()'s flush_batch().
-    bool commit_batch(const std::vector<sv::CommitReq>& reqs, std::string& err) override {
-        (void)err;
-        if (reqs.empty()) return true;
-        const auto t0 = prof_mtp_ ? Clock::now() : Clock::time_point{};
-        for (const sv::CommitReq& r : reqs) {
-            MtpSlot* s = crew_.mtp_slot(r.slot);
-            if (s == nullptr || r.kept == 0u || r.p < 0) {
-                skip("a commit of " + std::to_string(r.kept) + " rows");
-                continue;
-            }
-            if (!r.kv_copies.empty()) {
-                thread_local std::vector<uint16_t> tap_tmp;
-                const size_t                       w = s->taps.width();
-                for (const sv::mtp::KvCompactMove& mv : r.kv_copies) {
-                    if (const uint16_t* src_ptr = s->taps.row(r.p + int32_t(mv.src_node))) {
-                        tap_tmp.assign(src_ptr, src_ptr + w);
-                        s->taps.put(r.p + int32_t(mv.dst_slot), std::span<const uint16_t>(tap_tmp));
-                    }
-                }
-            }
-            if (!r.from_suffix) {
-                const uint32_t drafted_rows = slot_last_draft_rows(r.slot);
-                const dw::mtp::KvRollbackPlan cut = dw::mtp::compute_kv_rollback_plan(
-                    uint32_t(r.p), std::min(r.kept, drafted_rows), drafted_rows, s->ring.window(),
-                    s->ring.ring());
-                if (!cut.valid) { skip(cut.error); continue; }
-                s->ring.taken_back(cut);
-            }
-            s->taps.truncate_from(r.p + int32_t(r.kept));
-        }
-        if (prof_mtp_) {
-            const double ms = elapsed_ms(t0, Clock::now());
-            prof_commit_calls_ += 1u;
-            prof_commit_ms_ += ms;
-            std::fprintf(stderr, "[PROF_MTP] commit_batch slots=%zu deferred=1 commit_ms=%.3f\n", reqs.size(), ms);
-        }
-        return true;
-    }
-
-private:
-    using Clock = std::chrono::steady_clock;
-
-    static double elapsed_ms(Clock::time_point a, Clock::time_point b) noexcept {
-        return std::chrono::duration<double, std::milli>(b - a).count();
-    }
-
-    static bool parse_prof_mtp() noexcept {
-        const char* v = std::getenv("BANZ_DSV41_PROF_MTP");
-        return v != nullptr && std::strcmp(v, "1") == 0;
-    }
-
-    static size_t resolve_max_slots_per_launch() noexcept {
-        const size_t cap = std::max<size_t>(1u, ss::kMtpDraftBatchRows.back() / ss::kMtpDraftRows);
-        const char*  v   = std::getenv("BANZ_DSV41_MTP_DRAFT_MAX_SLOTS");
-        if (v == nullptr || v[0] < '0' || v[0] > '9') return cap;
-        char* end = nullptr;
-        const unsigned long parsed = std::strtoul(v, &end, 10);
-        if (end == v || *end != '\0' || parsed == 0ul) return cap;
-        return std::min<size_t>(cap, static_cast<size_t>(parsed));
-    }
-
-    bool skip(const std::string& why) {
-        if (!warned_) {
-            std::fprintf(stderr, "[WARN] DSpark: no drafts (%s); later refusals are not logged\n", why.c_str());
-        }
-        warned_ = true;
-        return true;
-    }
-
-    static void trim_after_eos(std::vector<int32_t>& toks,
-                               std::vector<banz::spec::SparseDist>* q_rows = nullptr,
-                               std::vector<float>* cum_probs = nullptr) noexcept {
-        for (size_t i = 0u; i < toks.size(); ++i) {
-            if (toks[i] == sv::kEosId) {
-                const size_t keep = i + 1u;
-                toks.resize(keep);
-                if (q_rows != nullptr && q_rows->size() > keep) q_rows->resize(keep);
-                if (cum_probs != nullptr && cum_probs->size() > keep) cum_probs->resize(keep);
-                return;
-            }
-        }
-    }
-
-    void set_slot_last_draft_rows(uint32_t slot, uint32_t rows) {
-        if (slot >= slot_last_draft_rows_.size()) slot_last_draft_rows_.resize(size_t(slot) + 1u, ss::kMtpDraftRows);
-        slot_last_draft_rows_[slot] = rows;
-    }
-
-    uint32_t slot_last_draft_rows(uint32_t slot) const noexcept {
-        return slot < slot_last_draft_rows_.size() ? slot_last_draft_rows_[slot] : ss::kMtpDraftRows;
-    }
-
-    static bool merge_mtp_topk_rows(const std::vector<ss::RankMtpTopK>& parts, uint32_t row_offset,
-                                    uint32_t steps, size_t vocab, uint32_t k, std::vector<int32_t>& ids,
-                                    std::vector<float>& unary, std::string& err) {
-        if (parts.empty()) return (err = "no draft topk parts", false);
-        size_t total_vocab = 0u;
-        for (size_t rank = 0u; rank < parts.size(); ++rank) {
-            if (parts[rank].shard_elems == 0u || parts[rank].k != k ||
-                row_offset + steps > parts[rank].num_rows ||
-                parts[rank].rows.size() != size_t(parts[rank].num_rows) * k) {
-                return (err = "rank " + std::to_string(rank) + " returned malformed draft topk", false);
-            }
-            total_vocab += parts[rank].shard_elems;
-        }
-        if (total_vocab != vocab) {
-            return (err = "draft topk covered " + std::to_string(total_vocab) + " logits, not the vocab " +
-                          std::to_string(vocab),
-                    false);
-        }
-        const size_t total_slots = size_t(steps) * k;
-        ids.assign(total_slots, -1);
-        unary.assign(total_slots, -std::numeric_limits<float>::infinity());
-        if (steps == 0u || k == 0u) return true;
-        const auto better = [](const ss::MtpCand& a, const ss::MtpCand& b) noexcept {
-            return a.val > b.val || (a.val == b.val && a.id < b.id);
-        };
-        thread_local std::vector<ss::MtpCand> merged;
-        if (merged.capacity() < parts.size() * k) merged.reserve(parts.size() * k);
-        for (uint32_t s = 0u; s < steps; ++s) {
-            merged.clear();
-            size_t base_id = 0u;
-            for (size_t rank = 0u; rank < parts.size(); ++rank) {
-                const ss::MtpCand* src = parts[rank].rows.data() + size_t(row_offset + s) * k;
-                for (uint32_t j = 0u; j < k; ++j) {
-                    if (src[j].id < 0) continue;
-                    merged.push_back(ss::MtpCand{src[j].val, static_cast<int32_t>(base_id) + src[j].id});
-                }
-                base_id += parts[rank].shard_elems;
-            }
-            const size_t take = std::min<size_t>(k, merged.size());
-            std::partial_sort(merged.begin(), merged.begin() + std::ptrdiff_t(take), merged.end(), better);
-            const size_t row_off = size_t(s) * k;
-            for (size_t i = 0u; i < take; ++i) {
-                ids[row_off + i]   = merged[i].id;
-                unary[row_off + i] = merged[i].val;
-            }
-        }
-        return true;
-    }
-
-    bool walk_topk_slice_flex(const sv::mtp::MtpConfig& walk_cfg, const std::vector<ss::RankMtpTopK>& parts,
-                              uint32_t row_offset, uint32_t depth, int32_t anchor,
-                              const banz::spec::SampleShape& shape, banz::spec::DrawKey key, uint64_t base_pos,
-                              sv::mtp::MarkovWalkResult& out, std::string& err) const {
-        const uint32_t steps = std::min(depth, ss::kMtpDraftRows);
-        thread_local std::vector<int32_t> ids;
-        thread_local std::vector<float>   unary;
-        if (!merge_mtp_topk_rows(parts, row_offset, steps, crew_.vocab(), kWalkCandidates, ids, unary, err)) {
-            return false;
-        }
-        out = sv::mtp::sample_markov_walk_candidates(walk_cfg, tables_.pairs(), ids.data(), unary.data(),
-                                                     kWalkCandidates, steps, anchor, shape, key, base_pos);
-        return true;
-    }
-
-    // Gathers uncommitted tap rows across all requested `{slot, end}` pairs and commits in <= max_rows batched launches.
-    bool flush_batch(const std::vector<std::pair<uint32_t, int32_t>>& reqs, std::string& err,
-                     size_t* out_rows = nullptr, size_t* out_launches = nullptr) {
-        if (reqs.empty()) return true;
-        if (reqs.size() == 1u) {
-            MtpSlot* s = crew_.mtp_slot(reqs[0].first);
-            return s == nullptr ? true : flush(reqs[0].first, *s, reqs[0].second, err, out_rows, out_launches);
-        }
-        const uint32_t max_rows = ss::kMtpCommitRows.back();
-        flush_all_.clear();
-        for (const auto& [slot, end] : reqs) {
-            MtpSlot* s = crew_.mtp_slot(slot);
-            if (s == nullptr) continue;
-            for (const auto& [first, n] : dw::mtp_commit_runs(s->ring, s->taps, end, max_rows)) {
-                for (uint32_t j = 0u; j < n; ++j) {
-                    const int32_t   pos = first + int32_t(j);
-                    const uint16_t* ptr = s->taps.row(pos);
-                    if (ptr == nullptr) {
-                        return (err = "DSpark batch commit missing tap of slot " + std::to_string(slot) + " at " +
-                                      std::to_string(pos),
-                                false);
-                    }
-                    flush_all_.push_back(ss::MtpCommitRow{slot, pos, ptr});
-                }
-            }
-        }
-        if (flush_all_.empty()) return true;
-        for (size_t off = 0u; off < flush_all_.size(); off += max_rows) {
-            const size_t end = std::min(flush_all_.size(), off + max_rows);
-            flush_chunk_.assign(flush_all_.begin() + std::ptrdiff_t(off), flush_all_.begin() + std::ptrdiff_t(end));
-            if (!crew_.mtp_commit_batch(flush_chunk_, err)) return false;
-            if (out_rows != nullptr) *out_rows += flush_chunk_.size();
-            if (out_launches != nullptr) *out_launches += 1u;
-            for (const ss::MtpCommitRow& item : flush_chunk_) {
-                if (MtpSlot* s = crew_.mtp_slot(item.slot)) s->ring.committed(item.position, 1u);
-            }
-        }
-        return true;
-    }
-
-    // Every logged tap row of [end - window, end) the rings do not hold yet committed (dw::mtp_commit_runs: runs of
-    // consecutive positions, each one launch of at most the largest commit plan).
-    bool flush(uint32_t slot, MtpSlot& s, int32_t end, std::string& err,
-               size_t* out_rows = nullptr, size_t* out_launches = nullptr) {
-        for (const auto& [first, n] : dw::mtp_commit_runs(s.ring, s.taps, end, ss::kMtpCommitRows.back())) {
-            if (!s.taps.gather(first, n, flush_run_buf_) ||
-                !crew_.mtp_commit(slot, first, n, flush_run_buf_.data(), err)) {
-                return (err = "DSpark commit of slot " + std::to_string(slot) + " at " + std::to_string(first) +
-                              ": " + err,
-                        false);
-            }
-            if (out_rows != nullptr) *out_rows += n;
-            if (out_launches != nullptr) *out_launches += 1u;
-            s.ring.committed(first, n);
-        }
-        return true;
-    }
-
-    class WalkPool {
-    public:
-        explicit WalkPool(uint32_t max_workers) : max_workers_(std::max<uint32_t>(1u, max_workers)) {
-            threads_.reserve(max_workers_ - 1u);
-            for (uint32_t w = 1u; w < max_workers_; ++w) {
-                threads_.emplace_back([this, w] { worker_loop(w); });
-            }
-        }
-        ~WalkPool() {
-            {
-                const std::lock_guard<std::mutex> lk(mu_);
-                stop_ = true;
-            }
-            start_cv_.notify_all();
-            for (auto& th : threads_) {
-                if (th.joinable()) th.join();
-            }
-        }
-        WalkPool(const WalkPool&)            = delete;
-        WalkPool& operator=(const WalkPool&) = delete;
-
-        template <typename Fn>
-        void run(size_t count, Fn&& fn) {
-            const uint32_t active = static_cast<uint32_t>(std::min<size_t>(max_workers_, count));
-            if (active <= 1u) {
-                for (size_t k = 0u; k < count; ++k) fn(k);
-                return;
-            }
-            std::function<void(size_t)> job = [&](size_t k) { fn(k); };
-            {
-                const std::lock_guard<std::mutex> lk(mu_);
-                job_     = &job;
-                count_   = count;
-                active_  = active;
-                pending_ = active - 1u;
-                ++gen_;
-            }
-            start_cv_.notify_all();
-            run_slice(0u, count, active, job);
-            std::unique_lock<std::mutex> lk(mu_);
-            done_cv_.wait(lk, [this] { return pending_ == 0u; });
-            job_ = nullptr;
-        }
-
-    private:
-        static void run_slice(uint32_t w, size_t count, uint32_t active, const std::function<void(size_t)>& fn) {
-            const size_t b = count * w / active;
-            const size_t e = count * (w + 1u) / active;
-            for (size_t k = b; k < e; ++k) fn(k);
-        }
-
-        void worker_loop(uint32_t w) {
-            uint64_t seen = 0u;
-            for (;;) {
-                const std::function<void(size_t)>* job = nullptr;
-                size_t count = 0u;
-                uint32_t active = 0u;
-                {
-                    std::unique_lock<std::mutex> lk(mu_);
-                    start_cv_.wait(lk, [&] { return stop_ || gen_ != seen; });
-                    if (stop_) return;
-                    seen = gen_;
-                    if (w >= active_) continue;
-                    job    = job_;
-                    count  = count_;
-                    active = active_;
-                }
-                run_slice(w, count, active, *job);
-                const std::lock_guard<std::mutex> lk(mu_);
-                if (--pending_ == 0u) done_cv_.notify_one();
-            }
-        }
-
-        uint32_t                           max_workers_ = 1u;
-        std::vector<std::thread>           threads_;
-        std::mutex                         mu_;
-        std::condition_variable            start_cv_;
-        std::condition_variable            done_cv_;
-        const std::function<void(size_t)>* job_     = nullptr;
-        size_t                             count_   = 0u;
-        uint32_t                           active_  = 0u;
-        uint64_t                           gen_     = 0u;
-        uint32_t                           pending_ = 0u;
-        bool                               stop_    = false;
-    };
-
-    Crew&                                      crew_;
-    sv::mtp::MtpConfig                         cfg_;
-    dw::MarkovTables                           tables_;
-    std::unique_ptr<WalkPool>                  walk_pool_;
-    std::vector<uint16_t>                      flush_run_buf_;
-    std::vector<int32_t>                       draft_meta_buf_;
-    std::vector<int32_t>                       draft_list_buf_;
-    std::vector<std::pair<uint32_t, int32_t>>  batch_to_flush_;
-    std::vector<size_t>                        batch_ready_;
-    std::vector<ss::MtpDraftItem>              batch_items_;
-    std::vector<size_t>                        batch_chunk_idx_;
-    std::vector<uint32_t>                      batch_row_offs_;
-    std::vector<uint32_t>                      batch_item_rows_;
-    std::vector<uint32_t>                      slot_last_draft_rows_;
-    std::vector<int32_t>                       batch_meta_all_;
-    std::vector<int32_t>                       batch_list_all_;
-    std::vector<int32_t>                       batch_meta_one_;
-    std::vector<int32_t>                       batch_list_one_;
-    std::vector<ss::MtpCommitRow>              flush_all_;
-    std::vector<ss::MtpCommitRow>              flush_chunk_;
-    uint32_t                                   positions_            = 0u;
-    bool               warned_               = false;
-    bool               prof_mtp_             = false;
-    size_t             max_slots_per_launch_ = 1u;
-    uint64_t           prof_draft_calls_     = 0u;
-    uint64_t           prof_draft_launches_  = 0u;
-    double             prof_draft_ms_        = 0.0;
-    double             prof_draft_flush_ms_  = 0.0;
-    double             prof_draft_walk_ms_   = 0.0;
-    uint64_t           prof_commit_calls_    = 0u;
-    uint64_t           prof_commit_launches_ = 0u;
-    uint64_t           prof_commit_rows_     = 0u;
-    double             prof_commit_ms_       = 0.0;
-};
+banz::core::session::BlockDraftFacts drafter_facts(const ss::Config& cfg) {
+    banz::core::session::BlockDraftFacts f{ss::Rank::kDraft};
+    f.commit_rows  = ss::kMtpCommitRows.back();
+    f.draft_rows   = ss::kMtpDraftBatchRows.back();
+    f.chats        = draft_launch_chats();
+    f.positions    = cfg.positions;
+    f.walk_width   = cfg.draft_walk_width;
+    f.end_token    = sv::kEosId;
+    f.early_commit = (dc::bits() & dc::kEarlyCommit) != 0u;
+    f.prof         = banz::core::sw::is_one("BANZ_DSV41_PROF_MTP");
+#if BANZ_DSV41_DSPINE2
+    f.sidecar = g_dspine2.session();  // null while off: the built-in path as before
+#endif
+    return f;
+}
 
 void print_timing(const sv::RequestTiming& t) {
     std::fprintf(stderr, "[TIMING] id=%llu prefill_ms=%.3f decode_ms=%.3f step_ms=%.3f fallback_count=%llu\n",
@@ -1996,21 +547,44 @@ bool env_eq(const char* name, const char* expected) {
     return v != nullptr && std::strcmp(v, expected) == 0;
 }
 
-// BANZ_UNIFIED_KV_POOL=1: every chat slot draws 128 token pages from one pool of BANZ_DSV41_KV_POOL_TOKENS tokens
-// (unset: every slot's whole room). Refuses the settings whose launches address a slot's slice directly, and the tail
-// lender, which would hand out frames of a pool that is full of live chats.
+// BANZ_CORE_KV_POOL=1 (L4 step 4 hook 1): the pool size from core data, the owner's floor of the layout first
+// (core_kv in tools/banz_dsv41_serve.hpp); the HBM estimate counts the pool's card bytes (cfg.kv_card_bytes).
+bool core_pool_tokens(ss::Config& cfg, uint64_t& tokens, std::string& err) {
+    dw::core_kv::PoolPlan plan{};
+    if (!dw::core_kv::plan_pool(std::getenv(banz::kvpool::kEnvUnifiedKvPool), dw::core_kv::kPoolTokensEnv,
+                                std::getenv(dw::core_kv::kPoolTokensEnv), cfg.world, cfg.max_slots, cfg.positions,
+                                dw::core_kv::serve_shape(), plan, err)) {
+        return false;
+    }
+    tokens            = plan.tokens;
+    cfg.kv_card_bytes = plan.card_bytes;
+    std::fprintf(stderr,
+                 "[INFO] dsv41 core kv pool: %llu tokens (floor %llu, %llu MiB a card), %llu MiB a card with the "
+                 "rings of %u slots\n",
+                 static_cast<unsigned long long>(plan.tokens), static_cast<unsigned long long>(plan.floor),
+                 static_cast<unsigned long long>(plan.floor_card_bytes >> 20u),
+                 static_cast<unsigned long long>(plan.card_bytes >> 20u), cfg.max_slots);
+    return true;
+}
+
+// BANZ_UNIFIED_KV_POOL=1 (or BANZ_CORE_KV_POOL=1, which includes it): every chat slot draws 128 token pages from one
+// pool of BANZ_DSV41_KV_POOL_TOKENS tokens (unset: every slot's whole room; with the core switch the owner's floor).
+// Refuses the settings whose launches address a slot's slice directly, and the tail lender, which would hand out
+// frames of a pool that is full of live chats.
 bool prepare_kv_pages(dw::KvPages& pages, ss::Config& cfg, std::string& err) {
     const auto env = banz::kvpool::UnifiedKvPoolEnvConfig::from_env();
     if (!env.valid) return (err = env.error, false);
-    if (!env.enabled) return true;
+    const bool core   = dw::core_kv::on(std::getenv(dw::core_kv::kEnvSwitch));
+    uint64_t   tokens = uint64_t(cfg.max_slots) * cfg.positions;
+    if (!env.enabled && !core) return true;
+    if (core && !core_pool_tokens(cfg, tokens, err)) return false;
     if (!cfg.split || !cfg.indexer || cfg.max_slots < 2u || !env_eq("BANZ_DSV41_BATCH_STEP", "1") ||
-        dw::cp4_prefill_on() || env.tail_borrow_enabled) {
+        env.tail_borrow_enabled) {
         return (err = "BANZ_UNIFIED_KV_POOL=1 needs --indexer-on-card 1, --max-seqs above 1 and BANZ_DSV41_BATCH_STEP=1, "
-                      "with BANZ_DSV41_CP4_PREFILL and BANZ_UNIFIED_KV_TAIL_BORROW off",
+                      "with BANZ_UNIFIED_KV_TAIL_BORROW off",
                 false);
     }
-    uint64_t tokens = uint64_t(cfg.max_slots) * cfg.positions;
-    if (const char* raw = std::getenv("BANZ_DSV41_KV_POOL_TOKENS"); raw != nullptr && raw[0] != '\0') {
+    if (const char* raw = std::getenv("BANZ_DSV41_KV_POOL_TOKENS"); !core && raw != nullptr && raw[0] != '\0') {
         char* end = nullptr;
         tokens    = std::strtoull(raw, &end, 10);
         if (*end != '\0') return (err = std::string("BANZ_DSV41_KV_POOL_TOKENS=") + raw + " is not a count", false);
@@ -2020,6 +594,12 @@ bool prepare_kv_pages(dw::KvPages& pages, ss::Config& cfg, std::string& err) {
     std::fprintf(stderr, "[INFO] dsv41 kv pages: %u pages of 128 tokens shared by %u slots of up to %u tokens\n",
                  pages.free_pages(), cfg.max_slots, cfg.positions);
     return true;
+}
+
+// The tokens of the serve's KV pool: the shared pages when there are, else every slot's whole room.
+uint64_t serve_pool_tokens(const ss::Config& cfg) {
+    if (cfg.kv_pages == nullptr) return uint64_t(cfg.max_slots) * cfg.positions;
+    return uint64_t(cfg.kv_pages->slice_pages()) * cfg.max_slots * dw::KvPages::kPageTokens;
 }
 
 // Bytes the host can still give out (MemAvailable), 0 when it does not say.
@@ -2033,8 +613,22 @@ uint64_t host_free_bytes() {
     return 0u;
 }
 
+// BANZ_DSV41_HOST_KV_RESTORE_MIB: restore bytes in flight a rank and order, 2 to 1024; unset is 64.
+bool parse_host_kv_restore(ss::Config& cfg, std::string& err) {
+    const char* raw = std::getenv("BANZ_DSV41_HOST_KV_RESTORE_MIB");
+    if (raw == nullptr || raw[0] == '\0') return true;
+    char*               end = nullptr;
+    const unsigned long mib = std::strtoul(raw, &end, 10);
+    if (*end != '\0' || mib < 2ul || mib > 1024ul) {
+        return (err = std::string("BANZ_DSV41_HOST_KV_RESTORE_MIB=") + raw + " is not 2 to 1024", false);
+    }
+    cfg.host_kv_restore_bytes = uint64_t(mib) << 20u;
+    return true;
+}
+
 // BANZ_DSV41_HOST_KV_GIB: pinned host RAM for KV pages, split evenly over the ranks; unset or 0 is off, 64 the most. It
-// must leave the host 32 GiB.
+// must leave the host 32 GiB. Full size pages (live) and FP4 pages (BANZ_DSV41_KV_QUANT=1) both go out and back as
+// their bytes are (ss::host_page_regions).
 bool prepare_host_kv(ss::Config& cfg, std::string& err) {
     const char* raw = std::getenv("BANZ_DSV41_HOST_KV_GIB");
     if (raw == nullptr || raw[0] == '\0') return true;
@@ -2045,11 +639,10 @@ bool prepare_host_kv(ss::Config& cfg, std::string& err) {
                 false);
     }
     if (gib == 0ul) return true;
-    if (cfg.kv_pages == nullptr || !dw::kv_quant_on() || !env_eq("BANZ_DSV41_PREFIX_REUSE", "1")) {
-        return (err = "BANZ_DSV41_HOST_KV_GIB needs BANZ_UNIFIED_KV_POOL=1, BANZ_DSV41_KV_QUANT=1 and "
-                      "BANZ_DSV41_PREFIX_REUSE=1",
-                false);
+    if (cfg.kv_pages == nullptr || !env_eq("BANZ_DSV41_PREFIX_REUSE", "1")) {
+        return (err = "BANZ_DSV41_HOST_KV_GIB needs BANZ_UNIFIED_KV_POOL=1 and BANZ_DSV41_PREFIX_REUSE=1", false);
     }
+    if (!parse_host_kv_restore(cfg, err)) return false;
     cfg.host_kv_bytes = uint64_t(gib) << 30u;
     if (host_free_bytes() < cfg.host_kv_bytes + (32ull << 30u)) {
         return (err = "BANZ_DSV41_HOST_KV_GIB=" + std::to_string(gib) + " would leave the host under 32 GiB of " +
@@ -2062,41 +655,156 @@ bool prepare_host_kv(ss::Config& cfg, std::string& err) {
 // BANZ_DSV41_KV_QUANT=1 (FP4 KV pages) refuses every path whose kernels read stored KV rows as BF16.
 bool check_kv_quant(const ss::Config& cfg, std::string& err) {
     if (!dw::kv_quant_on()) return true;
-    const bool bf16_reader = dw::cp4_prefill_on() || dw::mme_idx_on() || dw::direct_mtp::direct_mtp_on() || dw::dd_mme_attn_on() ||
+    const bool bf16_reader = dw::mme_idx_on() ||
                              dw::mme_attn_fp8_on() || dw::cascade_prefix_attn_on();
     if (cfg.split && cfg.indexer && !bf16_reader) return true;
-    return (err = "BANZ_DSV41_KV_QUANT=1 needs --indexer-on-card 1, with BANZ_DSV41_CP4_PREFILL, BANZ_DSV41_MME_IDX, "
-                  "BANZ_DSV41_DIRECT_MTP, BANZ_DSV41_DD_MME_ATTN, BANZ_DSV41_MME_ATTN_FP8 and "
+    return (err = "BANZ_DSV41_KV_QUANT=1 needs --indexer-on-card 1, with BANZ_DSV41_MME_IDX, "
+                  "BANZ_DSV41_MME_ATTN_FP8 and "
                   "BANZ_DSV41_CASCADE_PREFIX_ATTN off",
             false);
 }
 
-std::vector<uint32_t> parse_prewarm_buckets() {
-    const char* raw = std::getenv("BANZ_DSV41_PREWARM_BUCKETS");
-    if (raw == nullptr) raw = "6,8,24,48,64,96";
-    if (raw[0] == '\0' || std::strcmp(raw, "0") == 0) return {};
-    std::vector<uint32_t> out;
-    const char*           cur = raw;
-    while (*cur != '\0') {
-        while (*cur == ' ' || *cur == '\t' || *cur == ',') ++cur;
-        if (*cur == '\0') break;
-        char*               end = nullptr;
-        const unsigned long v   = std::strtoul(cur, &end, 10);
-        if (end == cur) {
-            ++cur;
-            continue;
-        }
-        if (v > 1ul && v <= 96ul) {
-            out.push_back(static_cast<uint32_t>(v));
-        }
-        cur = end;
-    }
-    std::sort(out.begin(), out.end());
-    out.erase(std::unique(out.begin(), out.end()), out.end());
-    return out;
+namespace pw = banz::dsv41::prewarm;
+
+// BANZ_CORE_SOLO_PIECE's rows, 0 when off or refused (the ranks' setup refuses a bad value: ss::solo_piece_shape).
+uint32_t solo_piece_rows() {
+    uint32_t    rows = 0u;
+    std::string why;
+    namespace sp = banz::core::serve::solo_piece;
+    return sp::rows_of(std::getenv(sp::kEnvSwitch), rows, why) ? rows : 0u;
 }
 
-bool prewarm(Crew& crew, const ss::Config& cfg, size_t vocab, std::string& err) {
+// The largest batch bucket of the boot's kernels and BANZ_DSV41_MAX_BATCH_BUCKET; 0 with `why` when the env is refused.
+uint32_t env_max_batch_bucket(std::string& why) {
+    ss::Kernels kmode = ss::Kernels::UnpackSram;
+    uint32_t    max_b = 0u;
+    if (!ss::kernels_from_env(kmode, why) || !ss::max_batch_bucket(kmode, max_b, why)) return 0u;
+    return max_b;
+}
+
+// The boot's limits for warming: top bucket, positions, prefill chunk (also into `pchunk`) and slots.
+pw::Limits prewarm_limits(const ss::Config& cfg, uint32_t max_b, uint32_t& pchunk) {
+    std::string cfg_err;
+    pchunk = ss::kPrefillChunk;
+    if (!ss::prefill_chunk(pchunk, cfg_err) || pchunk == 0u) pchunk = ss::kPrefillChunk;
+    pchunk       = std::min(std::max(pchunk, solo_piece_rows()), max_b);  // a solo piece warms as one slot's rows
+    uint32_t top = ss::top_bucket(cfg.max_slots, pchunk, max_b);
+    for (const uint32_t ab : ss::allowed_buckets()) {
+        if (ab <= max_b && ab > top) top = ab;
+    }
+    return pw::Limits{top, cfg.positions, pchunk, cfg.max_slots};
+}
+
+// The prewarm marker file (banz/core/prewarm.hpp marks_path).
+std::string prewarm_marks() {
+    return pw::marks_path(std::getenv("BANZ_DSV41_PREWARM_MARKS"), std::getenv("XDG_STATE_HOME"), std::getenv("HOME"));
+}
+
+// The runner build in the marker key: the hash of this binary and of the libbanz_f1 it mapped (once a process).
+const std::string& runner_build() {
+    static const std::string build = [] {
+        std::ifstream maps("/proc/self/maps");
+        std::string   line, lib;
+        while (lib.empty() && std::getline(maps, line)) {
+            const size_t at = line.find('/');
+            if (at != std::string::npos && line.find("libbanz_f1", at) != std::string::npos) lib = line.substr(at);
+        }
+        return pw::file_hash("/proc/self/exe") + "-" + (lib.empty() ? std::string("nolib") : pw::file_hash(lib));
+    }();
+    return build;
+}
+
+// The markers' key for this boot: runner build, cards, slots, positions and prefill chunk.
+std::string prewarm_key(uint32_t cards, const ss::Config& cfg, uint32_t pchunk) {
+    return pw::mark_key(pw::Layout{runner_build(), cards, cfg.max_slots, cfg.positions, pchunk});
+}
+
+// The parsed BANZ_DSV41_PREWARM_BUCKETS; with BANZ_CORE_TIGHT_STEP_BUCKETS=1 a list that is not empty gets every finer
+// bucket the plans hold (ss::tight_buckets, already cut to its row edges and its most extra), so none of them builds a
+// chain in a chat's step. A finer bucket the list names already is warmed once.
+pw::Parsed with_finer(pw::Parsed list, uint32_t max_bucket) {
+    if (!banz::core::tight::on() || list.buckets.empty()) return list;
+    const auto today = banz::core::session::row_buckets(ss::allowed_buckets());
+    for (const uint32_t b : ss::tight_buckets()) {
+        const bool fine   = !std::binary_search(today.begin(), today.end(), b);
+        const bool listed = std::find(list.buckets.begin(), list.buckets.end(), b) != list.buckets.end();
+        if (b <= max_bucket && fine && !listed) list.buckets.push_back(b);
+    }
+    std::sort(list.buckets.begin(), list.buckets.end());
+    return list;
+}
+
+// The buckets of BANZ_DSV41_PREWARM_BUCKETS this boot warms; every entry it cannot warm is printed with its reason.
+std::vector<uint32_t> prewarm_buckets(Crew& crew, const ss::Config& cfg, uint32_t& pchunk) {
+    std::string      why;
+    const uint32_t   max_b = env_max_batch_bucket(why);
+    const pw::Parsed list  = with_finer(pw::parse_buckets(std::getenv("BANZ_DSV41_PREWARM_BUCKETS"), max_b, why), max_b);
+    for (const std::string& r : list.refused) {
+        std::fprintf(stderr, "%s\n", pw::refused_line("BANZ_DSV41_PREWARM_BUCKETS entry", r).c_str());
+    }
+    if (list.buckets.empty()) return {};
+    if (!crew.batch_step_enabled() || cfg.max_slots <= 1u) {
+        const std::string what = std::to_string(list.buckets.size()) + " buckets";
+        std::fprintf(stderr, "%s\n", pw::refused_line(what, "batch steps off or one slot").c_str());
+        return {};
+    }
+    const pw::Limits      lim = prewarm_limits(cfg, max_b, pchunk);
+    std::vector<uint32_t> active;
+    for (const uint32_t b : list.buckets) {
+        const std::string no = pw::refusal(b, lim, ss::bucket_for(b, b, max_b) == b);
+        if (no.empty()) {
+            active.push_back(b);
+        } else {
+            std::fprintf(stderr, "%s\n", pw::refused_line("bucket=" + std::to_string(b), no).c_str());
+        }
+    }
+    return active;
+}
+
+// One warm step of `b` rows: one slot's first rows up to the prefill chunk, else one row in each of `b` slots.
+bool warm_bucket(Crew& crew, uint32_t b, uint32_t pchunk, std::string& err) {
+    std::vector<sv::BatchRow> rows(b);
+    const bool                single_slot = (b <= pchunk);
+    for (uint32_t k = 0u; k < b; ++k) {
+        sv::BatchRow& r = rows[k];
+        r.slot_id       = single_slot ? 0u : k;
+        r.position      = single_slot ? static_cast<int32_t>(k) : 0;
+        r.token         = 0;
+        r.want_logits   = false;
+        r.want_greedy   = true;
+        r.want_topk     = false;
+        r.want_tap      = false;
+    }
+    std::vector<std::vector<float>> logits;
+    std::vector<int32_t>            greedy;
+    std::vector<sv::TopkRow>        topk;
+    return crew.step_batch_reduced(rows, b, /*zero_overhead_sync=*/true, logits, greedy, topk, err);
+}
+
+// Warms `buckets`, then resets the KV. A failed step ends the start (pw::warm_list: a rank failure leaves the crew
+// refusing every order, so nothing more is sent); above 128 rows each attempt is noted in `book` first.
+bool warm_buckets(Crew& crew, const std::vector<uint32_t>& buckets, uint32_t pchunk, pw::MarkBook& book, pw::Start& s,
+                  std::string& err) {
+    const auto t0     = std::chrono::steady_clock::now();
+    size_t     warmed = 0u;
+    const auto warm = [&](uint32_t b, std::string& e) {
+        const auto tb = std::chrono::steady_clock::now();
+        if (!warm_bucket(crew, b, pchunk, e)) return false;
+        const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tb).count();
+        std::fprintf(stderr, "[INFO] prewarm: bucket=%u warmed in %.1f ms\n", b, ms);
+        ++warmed;
+        return true;
+    };
+    pw::warm_list(buckets, warm, book, s, err);
+    for (const std::string& line : s.said) std::fprintf(stderr, "%s\n", line.c_str());
+    if (!s.ok || !crew.reset(err)) return false;
+    const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    std::fprintf(stderr, "[INFO] prewarm: bucket=%u..%u (%zu buckets) warmed in %.1f ms, KV reset\n", buckets.front(),
+                 buckets.back(), warmed, ms);
+    return true;
+}
+
+bool prewarm(Crew& crew, const ss::Config& cfg, size_t vocab, uint32_t cards, pw::Start& s, std::string& err) {
     if (env_eq("BANZ_DSV41_PREWARM", "0")) return true;
     if (vocab == 0u) return (err = "the spec has no vocab to warm with", false);
     const auto         t0 = std::chrono::steady_clock::now();
@@ -2107,77 +815,15 @@ bool prewarm(Crew& crew, const ss::Config& cfg, size_t vocab, std::string& err) 
     const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
     std::fprintf(stderr, "[INFO] prewarm: the one row bucket warmed in %.1f ms, KV reset\n", ms);
 
-    if (!crew.batch_step_enabled() || cfg.max_slots <= 1u) return true;
-    const std::vector<uint32_t> req_buckets = parse_prewarm_buckets();
-    if (req_buckets.empty()) return true;
-
-    ss::Kernels kmode  = ss::Kernels::UnpackSram;
-    uint32_t    max_b  = 0u;
-    uint32_t    pchunk = ss::kPrefillChunk;
-    std::string cfg_err;
-    if (!ss::kernels_from_env(kmode, cfg_err) || !ss::max_batch_bucket(kmode, max_b, cfg_err) || max_b <= 1u) {
+    uint32_t                    pchunk = ss::kPrefillChunk;
+    const std::vector<uint32_t> listed = prewarm_buckets(crew, cfg, pchunk);
+    pw::MarkBook                book   = pw::MarkBook::load(prewarm_marks(), prewarm_key(cards, cfg, pchunk));
+    const std::vector<uint32_t> active = pw::drop_marked(listed, book, s);
+    if (active.empty()) {
+        for (const std::string& line : s.said) std::fprintf(stderr, "%s\n", line.c_str());
         return true;
     }
-    if (!ss::prefill_chunk(pchunk, cfg_err) || pchunk == 0u) pchunk = ss::kPrefillChunk;
-    pchunk = std::min(pchunk, max_b);
-
-    const auto& allowed = ss::allowed_buckets();
-    uint32_t    top     = ss::top_bucket(cfg.max_slots, pchunk, max_b);
-    if (!allowed.empty()) {
-        for (const uint32_t ab : allowed) {
-            if (ab <= max_b && ab > top) top = ab;
-        }
-    }
-
-    std::vector<uint32_t> active_buckets;
-    for (const uint32_t b : req_buckets) {
-        if (b <= 1u || b > 96u || b > top || b > cfg.positions) continue;
-        if (ss::bucket_for(b, b, max_b) != b) continue;
-        if (b > pchunk && b > cfg.max_slots) continue;
-        active_buckets.push_back(b);
-    }
-    if (active_buckets.empty()) return true;
-
-    const auto                    tb0 = std::chrono::steady_clock::now();
-    std::vector<std::vector<float>> dummy_logits;
-    std::vector<int32_t>            dummy_greedy;
-    std::vector<sv::TopkRow>        dummy_topk;
-    for (const uint32_t b : active_buckets) {
-        const auto              tbi = std::chrono::steady_clock::now();
-        std::vector<sv::BatchRow> dummy_rows(b);
-        const bool                single_slot = (b <= pchunk);
-        for (uint32_t k = 0u; k < b; ++k) {
-            sv::BatchRow& r = dummy_rows[k];
-            r.slot_id       = single_slot ? 0u : k;
-            r.position      = single_slot ? static_cast<int32_t>(k) : 0;
-            r.token         = 0;
-            r.want_logits   = false;
-            r.want_greedy   = true;
-            r.want_topk     = false;
-            r.want_tap      = false;
-        }
-        if (!crew.step_batch_reduced(dummy_rows, b, /*zero_overhead_sync=*/true,
-                                     dummy_logits, dummy_greedy, dummy_topk, err)) {
-            err = "bucket=" + std::to_string(b) + ": " + err;
-            return false;
-        }
-        const double b_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tbi).count();
-        std::fprintf(stderr, "[INFO] prewarm: bucket=%u warmed in %.1f ms\n", b, b_ms);
-    }
-    if (!crew.reset(err)) return false;
-    const double tot_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tb0).count();
-    std::fprintf(stderr, "[INFO] prewarm: bucket=%u..%u (%zu buckets) warmed in %.1f ms, KV reset\n",
-                 active_buckets.front(), active_buckets.back(), active_buckets.size(), tot_ms);
-    return true;
-}
-
-void start_stdin_reader(sv::Inbox& inbox) {
-    std::thread reader([&inbox] {
-        std::string line;
-        while (std::getline(std::cin, line)) inbox.line(line);
-        inbox.close();
-    });
-    reader.detach();
+    return warm_buckets(crew, active, pchunk, book, s, err);
 }
 
 bool serve_v1(Crew& crew, sv::Wire& wire, sv::Inbox& inbox, uint32_t positions, size_t vocab, sv::SpecDecoder* spec) {
@@ -2194,12 +840,22 @@ bool serve_v1(Crew& crew, sv::Wire& wire, sv::Inbox& inbox, uint32_t positions, 
     return true;
 }
 
-bool serve_v2(Crew& crew, sv::Wire& wire, sv::Inbox& inbox, const Flags& f, const ss::Config& cfg, size_t vocab,
-              sv::SpecDecoder* spec) {
+// BANZ_CORE_KV_POOL=1 (L4 step 4 hook 3): the core KV pool's bookkeeping copy follows the loop's row events and logs
+// each kind of difference once (banz/core/serve/kv_mirror.hpp). nullptr with `err` empty: off.
+std::unique_ptr<kvm::ExtentMirror> attach_core_kv(sv::BatchLoop& loop, const sv::BatchStepper& stepper,
+                                                          const sc::SchedConfig& scfg, std::string& err) {
+    auto copy = kvm::make_mirror(std::getenv(dw::core_kv::kEnvSwitch), dw::core_kv::shape(), scfg.max_slots, scfg.max_positions,
+                                 stepper.max_prefix_truncate_room(), kvm::OnFault::kLog, err);
+    loop.set_kv_events(copy.get());
+    if (copy != nullptr) std::fprintf(stderr, "[INFO] dsv41 core kv: the serve's rows are compared with the core pool\n");
+    return copy;
+}
+
+// The scheduler settings of the v2 loop from the flags, the config and the environment.
+sc::SchedConfig sched_config(const Flags& f, const ss::Config& cfg) {
     sc::SchedConfig scfg{};
     scfg.max_slots      = sc::clamp_slots(f.max_seqs);
     scfg.max_positions  = cfg.positions;
-    scfg.indexer_active = cfg.indexer;
     if (f.prefill_budget > 0u) {
         scfg.solo_prefill_budget       = f.prefill_budget;
         scfg.concurrent_prefill_budget = std::min<uint32_t>(f.prefill_budget, 512u);
@@ -2213,120 +869,528 @@ bool serve_v2(Crew& crew, sv::Wire& wire, sv::Inbox& inbox, const Flags& f, cons
         }
     }
     scfg.shortest_remaining_prefill_first = !env_eq("BANZ_DSV41_SRPF", "0");
-    const bool cp4_active = banz::dsv41::cp4_prefill_on() && cfg.world == banz::dsv41::kCp4WorldSize;
-    if (cp4_active) {
-        const uint32_t cp4_round_cap = banz::dsv41::kCp4WorldSize * banz::dsv41::kCp4DefaultMaxTp;
-        if (scfg.solo_prefill_budget < cp4_round_cap) {
-            scfg.solo_prefill_budget = cp4_round_cap;
+    scfg.solo_piece_rows                  = solo_piece_rows();  // the core scheduler turns rows <= the budget off
+    uint32_t    pc = 0u;
+    std::string pc_err;
+    if (ss::prefill_chunk(pc, pc_err) && pc > 0u) {
+        if (scfg.solo_prefill_budget > pc || scfg.concurrent_prefill_budget > pc) {
+            scfg.max_slot_prefill_chunk = pc;
         }
     }
-    {
-        uint32_t pc = 0u;
-        std::string pc_err;
-        if (ss::prefill_chunk(pc, pc_err) && pc > 0u) {
-            const uint32_t eff_pc =
-                cp4_active ? std::max<uint32_t>(pc, banz::dsv41::kCp4WorldSize *
-                                                        std::min<uint32_t>(pc, banz::dsv41::kCp4DefaultMaxTp))
-                           : pc;
-            if (scfg.solo_prefill_budget > eff_pc || scfg.concurrent_prefill_budget > eff_pc) {
-                scfg.max_slot_prefill_chunk = eff_pc;
-            }
-        }
+    if (banz::core::tight::on()) scfg.beside_sizes.assign(ss::row_buckets().begin(), ss::row_buckets().end());
+    return scfg;
+}
+
+// The batch row cap of the v2 loop under BANZ_DSV41_BATCH_STEP=1; 0 leaves the loop's own.
+uint32_t batch_rows_cap() {
+    uint32_t    max_b = 0u;
+    std::string mb_err;
+    if (!ss::max_batch_bucket(ss::Kernels::UnpackSram, max_b, mb_err) || max_b == 0u) return 0u;
+    return max_b;
+}
+
+// The row cap serve_v2 gives the loop: the batch cap under BANZ_DSV41_BATCH_STEP=1, else none.
+uint32_t loop_rows_cap() { return env_eq("BANZ_DSV41_BATCH_STEP", "1") ? batch_rows_cap() : 0u; }
+
+// BANZ_CORE_SCHED: the core refuses settings under which a reader could starve; such a start stops here, before
+// the cards load (serve_v2 makes the switch it runs with from the same settings).
+// Protocol v2 (the batch serve loop): more than one slot or BANZ_DSV41_PROTO_V2=1; otherwise the v1 loop.
+bool proto_v2_of(const Flags& f) { return sc::clamp_slots(f.max_seqs) > 1u || env_eq("BANZ_DSV41_PROTO_V2", "1"); }
+
+// BANZ_CORE_SCHED for this start: refused where the core cannot take part (the v1 loop has no core switch).
+bool read_core_mode(const Flags& f, cs::Mode& mode, std::string& err) {
+    return cs::read_start_mode("banz_dsv41_runner",
+                               proto_v2_of(f) ? nullptr
+                                              : "one slot runs protocol v1, which has no core switch (--max-seqs 2 "
+                                                "or more, or BANZ_DSV41_PROTO_V2=1)",
+                               mode, err);
+}
+
+bool check_core_switch(cs::Mode mode, const Flags& f, const ss::Config& cfg, std::string& err) {
+    if (mode == cs::Mode::kOff) return true;
+    return cst::CoreSwitch::create(mode, sched_config(f, cfg), cst::loop_settings(loop_rows_cap()),
+                                                         err) != nullptr;
+}
+
+// BANZ_CORE_RW_ORDER for this start: a misspelt value, or the order beside BANZ_CORE_SCHED, stops it here.
+bool check_rw_order(cs::Mode mode, std::string& err) {
+    return banz::dsv41::rw_hook::make_hook(mode != cs::Mode::kOff, err) != nullptr || err.empty();
+}
+
+// BANZ_CORE_GUIDED=1: the guide of the chats with an answer format; false with `err` when it cannot be made.
+bool make_guide(size_t vocab, std::shared_ptr<banz::core::guided::Guide>& guide, std::string& err) {
+    guide = banz::core::guided::from_env(vocab, {sv::kEosId}, err);
+    return err.empty();
+}
+
+// BANZ_DSV41_PREFIX_STOPS=1: the stops of the loop; nullptr when off or when the settings keep them off (one line says
+// why), so every step runs exactly as before.
+std::unique_ptr<ps::Stops> make_prefix_stops(const Crew& crew, const ss::Config& cfg, const sc::SchedConfig& scfg) {
+    if (!ps::on()) return nullptr;
+    const ps::Setup   s   = crew.prefix_stop_setup(scfg);
+    const std::string why = ps::setup_refusal(s, {cfg.kv_pages != nullptr, dw::kv_quant_on(), crew.batch_step_enabled()});
+    if (!why.empty()) {
+        std::fprintf(stderr, "[PREFIX-STOPS] off: %s\n", why.c_str());
+        return nullptr;
     }
-    // Crew handles multi-row batches directly when BANZ_DSV41_BATCH_STEP=1 (and rows.size() > 1).
-    sv::SerialBatchStepper serial_adapter(crew);
-    sv::BatchStepper&      adapter = crew.batch_step_enabled()
-                                         ? static_cast<sv::BatchStepper&>(crew)
-                                         : static_cast<sv::BatchStepper&>(serial_adapter);
+    std::fprintf(stderr, "[PREFIX-STOPS] on: a stop every %u rows, %u row rings, at most %zu stops on the host, "
+                 "%s line of %u row pieces\n", s.piece, s.ring, ps::kMaxStops,
+                 s.shortest_first ? "shortest first" : "turn taking", s.line_piece);
+    return std::make_unique<ps::Stops>(s);
+}
+
+using MakeStops = std::function<std::unique_ptr<ps::Stops>(const sc::SchedConfig&)>;
+
+// The v2 loop over `adapter`, the cards or their stand-in; `batched`: it takes several rows a step.
+bool serve_loop(sv::BatchStepper& adapter, bool batched, const MakeStops& make_stops, sv::Wire& wire, sv::Inbox& inbox,
+                const Flags& f, const ss::Config& cfg, size_t vocab, sv::SpecDecoder* spec, cs::Mode core_mode,
+                std::shared_ptr<banz::core::guided::Guide> guide) {
+    const sc::SchedConfig  scfg = sched_config(f, cfg);
     sv::BatchLoop          loop(adapter, wire, inbox, vocab, scfg);
-    if (crew.batch_step_enabled()) {
-        uint32_t max_b = 0u;
-        std::string mb_err;
-        if (ss::max_batch_bucket(ss::Kernels::UnpackSram, max_b, mb_err) && max_b > 0u) {
-            const uint32_t eff_max_b =
-                cp4_active ? std::max<uint32_t>(max_b, banz::dsv41::kCp4WorldSize *
-                                                           std::min<uint32_t>(max_b, banz::dsv41::kCp4DefaultMaxTp))
-                           : max_b;
-            loop.set_max_batch_rows(eff_max_b);
-        }
+    if (batched) {
+        if (const uint32_t cap = batch_rows_cap(); cap > 0u) loop.set_max_batch_rows(cap);
     }
     if (env_eq("BANZ_RUNNER_TIMING", "1")) {
         loop.set_on_timing([](const sv::RequestTiming& t) { print_timing(t); });
     }
     loop.set_speculation(spec);
+
+    std::string given_err;
+    if (auto given = banz::core::serve::GivenTexts::from_env(given_err); given != nullptr) {
+        std::fprintf(stderr, "[GIVEN_TEXT] on: %zu texts, a measuring run, not for serving\n", given->size());
+        loop.set_given_texts(std::move(given));
+    } else if (!given_err.empty()) {
+        refuse(wire, given_err);
+        return false;
+    }
+    if (guide != nullptr) loop.set_guide(std::move(guide));
+    loop.set_final_softcap(cfg.final_softcap, cfg.logit_multiplier);
+    std::string kv_err;
+    const auto  kv_copy = attach_core_kv(loop, adapter, scfg, kv_err);
+    if (!kv_err.empty()) {
+        refuse(wire, kv_err);
+        return false;
+    }
     loop.set_vision(g_vision_tower.ready() ? &g_vision_tower : nullptr);
-    loop.set_on_complete([spec] { print_stats("request", spec); });
+    const std::unique_ptr<ps::Stops> stops = make_stops(scfg);
+    loop.set_prefix_stops(stops.get());
+    cst::TraceCount trace;
+    std::string     err;
+    const auto      core = cst::make_switch(core_mode, scfg, cst::loop_settings(loop.max_batch_rows(), spec), trace, err);
+    if (!err.empty()) {
+        std::fprintf(stderr, "[ERROR] %s\n", err.c_str());
+        return false;
+    }
+    std::string pool_err;  // the line names it; the switch runs on without the copy
+    if (core != nullptr) cst::attach_pool(*core, cfg.world, serve_pool_tokens(cfg), pool_err);
+    loop.set_sched_hooks(core.get());
+    const std::unique_ptr<banz::dsv41::rw_hook::Hook> rw =
+        banz::dsv41::rw_hook::make_hook(core_mode != cs::Mode::kOff, err);
+    if (!err.empty()) {
+        std::fprintf(stderr, "[ERROR] %s\n", err.c_str());
+        return false;
+    }
+    if (rw != nullptr) std::fprintf(stderr, "%s\n", banz::core::rw::start_line(rw->order().rule()).c_str());
+    loop.set_rw_order(rw.get());
+    loop.set_on_complete([spec, &loop, &trace, k = core.get(), o = rw.get()] {
+        print_stats("request", spec);
+        if (k != nullptr) std::fprintf(stderr, "%s\n", cst::request_line(loop.steps(), trace.plans(), *k).c_str());
+        if (o != nullptr) std::fprintf(stderr, "%s\n", o->steps_line().c_str());
+    });
     return loop.run();
 }
 
-} // namespace
+bool serve_v2(Crew& crew, sv::Wire& wire, sv::Inbox& inbox, const Flags& f, const ss::Config& cfg, size_t vocab,
+              sv::SpecDecoder* spec, cs::Mode core_mode, std::shared_ptr<banz::core::guided::Guide> guide) {
+    // Crew handles multi-row batches directly when BANZ_DSV41_BATCH_STEP=1 (and rows.size() > 1).
+    sv::SerialBatchStepper serial_adapter(crew);
+    sv::BatchStepper&      adapter = crew.batch_step_enabled()
+                                         ? static_cast<sv::BatchStepper&>(crew)
+                                         : static_cast<sv::BatchStepper&>(serial_adapter);
+    const MakeStops stops = [&](const sc::SchedConfig& scfg) { return make_prefix_stops(crew, cfg, scfg); };
+    return serve_loop(adapter, crew.batch_step_enabled(), stops, wire, inbox, f, cfg, vocab, spec, core_mode, std::move(guide));
+}
 
-int main(int argc, char** argv) {
-    std::FILE* proto = protocol_channel();
+// The ready frame: protocol v2 with more than one slot or BANZ_DSV41_PROTO_V2=1.
+std::string ready_frame(const Flags& f, bool& proto_v2) {
+    proto_v2               = proto_v2_of(f);
+    std::string ready_line = sv::ready_frame(f.tp, f.max_seqs, proto_v2, ps::on());
+    std::string err;  // a misspelt switch was refused before
+    return banz::core::guided::say_ready(std::move(ready_line), proto_v2 && banz::core::guided::switched_on(err));
+}
+
+void print_device_probe() {
+    if (!device_probe_enabled()) return;
+    if (std::getenv("BANZ_DEVICE_PROBE") == nullptr) {
+        ::setenv("BANZ_DEVICE_PROBE", "all", 0);
+    }
+#if defined(BANZ_DECODE_TRACE) && defined(BANZ_DEVICE_TIMELINE)
+    std::fprintf(stderr, "[INFO] BANZ_DSV41_DEVICE_PROBE=1: 50 MHz DEVICE_TICK probe active (BANZ_DEVICE_PROBE=%s)\n",
+                 std::getenv("BANZ_DEVICE_PROBE") ? std::getenv("BANZ_DEVICE_PROBE") : "unset");
+#else
+    std::fprintf(stderr,
+                 "[WARN] BANZ_DSV41_DEVICE_PROBE=1 set, but binary built without -DBANZ_DECODE_TRACE -DBANZ_DEVICE_TIMELINE\n");
+#endif
+}
+
+// ---- --dry-run: the settings and each rank's launch plan, on stdout, without a card or engram file ----
+
+// FNV-1a over each launch's name, kind, kernel, MME shape, layer, grid, rows and split: equal hashes are the same
+// launches in the same order (addresses left out: they follow the card's SRAM window).
+uint64_t launch_hash(const banz::StepExecTrace& plan) {
+    uint64_t   h   = 1469598103934665603ull;
+    const auto mix = [&h](std::string_view s) {
+        for (const char c : s) h = (h ^ uint8_t(c)) * 1099511628211ull;
+        h = (h ^ 0xFFu) * 1099511628211ull;
+    };
+    for (const auto& op : plan.ops) {
+        mix(op.op_name);
+        mix(op.tpc_kernel_name);
+        mix(op.mme_shape_name);
+        mix(std::to_string(int(op.op_kind)) + "/" + std::to_string(op.layer_idx) + "/" +
+            std::to_string(op.tpc_grid_x) + "/" + std::to_string(op.rows) + "/" + std::to_string(op.split_k));
+    }
+    return h;
+}
+
+// The launch rows the dry run plans: 1, then every prewarm bucket a launch can take.
+std::vector<uint32_t> dry_rows(uint32_t max_bucket) {
+    std::vector<uint32_t> rows = {1u};
+    const pw::Parsed      list = with_finer(pw::parse_buckets(std::getenv("BANZ_DSV41_PREWARM_BUCKETS"), max_bucket), max_bucket);
+    for (const uint32_t b : list.buckets) {
+        rows.push_back(b);
+    }
+    return rows;
+}
+
+std::string join_u32(const std::vector<uint32_t>& v) {
+    std::string out;
+    for (const uint32_t x : v) out += (out.empty() ? "" : ",") + std::to_string(x);
+    return out.empty() ? "none" : out;
+}
+
+// ---- BANZ_CORE_DUAL_MICROBATCH=1 (off by default): nothing below prints or compiles while it is unset or 0 ----
+
+namespace dmb   = ::banz::core::chain::dual_mb;
+namespace dwire = ::banz::dsv41::session::dual_wire;
+
+// The switch's settings line: the SOB quartet as a start reads it and the SRAM tail rule.
+void print_dry_dual_mb() {
+    if (!dmb::enabled()) return;
+    dwire::SobSpan    sobs;
+    std::string       why;
+    const bool        ok      = dwire::parse_sobs(std::getenv(dwire::kSobsEnv), sobs, why);
+    const bool        tail_ok = !::banz::core::sw::is_one("BANZ_CORE_ROCE_INCHAIN_SRAM");
+    const std::string quartet = !ok ? "refused: " + why
+                              : sobs.set ? std::to_string(sobs.sm_dcore) + ":" + std::to_string(sobs.first)
+                                         : std::string("unset (every rank votes single)");
+    std::printf("[DRYRUN] dual_mb on sobs=%s sram_tail=%s rs_ag_min=%llu B split_min_rows=%u sram_rows<=%u\n",
+                quartet.c_str(), tail_ok ? "free" : "held by BANZ_CORE_ROCE_INCHAIN_SRAM=1",
+                static_cast<unsigned long long>(dmb::kRsAgMinBytes), dmb::kSplitMinRows, dmb::last_sram_rows);
+}
+
+// One dry run row count under the switch: whole with the reason, or split with its half plan compiled as a start
+// compiles it (CPU SRAM window) and that plan's launches.
+bool print_dual_halves(const ss::Rank& r, uint32_t rows, uint32_t hidden, std::string& err) {
+    if (!dmb::enabled()) return true;
+    const dwire::Admit a = dwire::admit_rows(rows, dwire::row_bytes_bf16(hidden), true);
+    if (!a) {
+        std::printf("[DRYRUN] dual_mb rank=%u rows=%u whole (%s)\n", r.rank, rows, dmb::split_reason_name(a.reason));
+        return true;
+    }
+    dw::RankDriver d;
+    if (!d.compile(ss::options(r, ge::SramWindow{}, a.half), &err)) {
+        return (err = "rank " + std::to_string(r.rank) + " dual_mb half rows " + std::to_string(a.half) + ": " + err, false);
+    }
+    const banz::StepExecTrace plan = d.executor().compile_step_plan(d.request());
+    std::printf("[DRYRUN] dual_mb rank=%u rows=%u split=%u+%u half_bytes=%llu (< %llu) half_ops=%zu half_hash=%016llx\n",
+                r.rank, rows, a.half, a.half, static_cast<unsigned long long>(a.half_bytes),
+                static_cast<unsigned long long>(dmb::kRsAgMinBytes), plan.ops.size(),
+                static_cast<unsigned long long>(launch_hash(plan)));
+    return true;
+}
+
+// The ready line: how many ranks may split, else the first reason a rank votes single.
+void print_dual_mb_ready(Crew& crew) {
+    if (!dmb::enabled()) return;
+    size_t      ready = 0u;
+    std::string why;
+    for (const auto& r : crew.ranks()) {
+        const bool can = r->dual_mb != nullptr && r->dual_mb->why_single.empty();
+        ready += can ? 1u : 0u;
+        if (!can && why.empty()) why = r->dual_mb != nullptr ? r->dual_mb->why_single : "no dual_mb state";
+    }
+    std::fprintf(stderr, "[INFO] dual_mb: on, %zu of %zu ranks ready to split%s%s\n", ready, crew.ranks().size(),
+                 why.empty() ? "" : "; launches stay whole: ", why.c_str());
+}
+
+void print_dry_settings(const Flags& f, const ss::Config& cfg, size_t vocab) {
+    const sc::SchedConfig s        = sched_config(f, cfg);
+    bool                  proto_v2 = false;
+    const std::string     ready    = ready_frame(f, proto_v2);
+    std::printf("[DRYRUN] settings tp=%u modules=%s layers=%u vocab=%zu positions=%u indexer=%d max_slots=%u mtp=%d "
+                "kv_pages=%d host_kv_bytes=%llu batch_step=%d proto=v%u\n",
+                f.tp, f.modules.c_str(), cfg.layers, vocab, cfg.positions, cfg.indexer ? 1 : 0, cfg.max_slots,
+                cfg.mtp ? 1 : 0, cfg.kv_pages != nullptr ? 1 : 0, static_cast<unsigned long long>(cfg.host_kv_bytes),
+                env_eq("BANZ_DSV41_BATCH_STEP", "1") ? 1 : 0, proto_v2 ? 2u : 1u);
+    std::printf("[DRYRUN] sched solo_prefill_budget=%u concurrent_prefill_budget=%u max_slot_prefill_chunk=%u srpf=%d "
+                "batch_rows_cap=%u\n",
+                s.solo_prefill_budget, s.concurrent_prefill_budget, s.max_slot_prefill_chunk,
+                s.shortest_remaining_prefill_first ? 1 : 0, batch_rows_cap());
+    if (s.solo_piece_rows > 0u) std::printf("[DRYRUN] sched solo_piece_rows=%u\n", s.solo_piece_rows);
+    std::string                 max_why;
+    const uint32_t              max_b   = std::max(env_max_batch_bucket(max_why), 1u);
+    const std::vector<uint32_t> buckets =
+        with_finer(pw::parse_buckets(std::getenv("BANZ_DSV41_PREWARM_BUCKETS"), max_b), max_b).buckets;
+    uint32_t                    pchunk  = ss::kPrefillChunk;
+    (void)prewarm_limits(cfg, max_b, pchunk);
+    pw::Start marked;
+    (void)pw::drop_marked(buckets, pw::MarkBook::load(prewarm_marks(), prewarm_key(f.tp, cfg, pchunk)), marked);
+    std::printf("[DRYRUN] prewarm %s buckets=%s%s\n", env_eq("BANZ_DSV41_PREWARM", "0") ? "off" : "on",
+                join_u32(buckets).c_str(), pw::dry_skips(marked.skipped).c_str());
+    std::printf("[DRYRUN] ready %s\n", ready.c_str());
+    print_dry_dual_mb();
+}
+
+// BANZ_CORE_HOLDER_LIST set: the rank's list check as a start runs it, then its second expert copies and the card memory
+// they take behind the layers' own records, read with the weights, and the scratch the hot set leaves free after them.
+// Unset: nothing printed.
+bool print_dry_holder_room(const ss::Rank& r, const dw::RankDriver& d, std::string& err) {
+    namespace ex = ::banz::core::experts;
+    namespace hb = ex::hot_budget;
+    if (!ex::holder_switch_set()) return true;
+    if (!ss::holder_list_check(d, r.rank, err)) return false;
+    const ex::EplbGeometry g     = ex::EplbGeometry::from_driver(d);
+    ex::HolderState        state = ex::HolderState::kOff;
+    std::string            why;
+    const auto t = ex::shared_holder_table(g.num_layers, g.num_experts, g.world, state, why);
+    const bool on = t != nullptr && ex::eplb_applies(r.moe_layout.tp_sharded_moe, g.world);
+    const uint64_t n = on ? t->copies_on(r.rank) : 0u, bytes = n * g.expert_replica_bytes();
+    uint64_t       scratch = 0u;
+    if (!hb::scratch_from_env(scratch, err)) return false;
+    std::printf("[DRYRUN] holder room rank=%u copies=%llu, %llu B (%s) behind the layers' own records; the hot set then "
+                "leaves the fixed scratch %s and the chat owed to the floor\n",
+                r.rank, static_cast<unsigned long long>(n), static_cast<unsigned long long>(bytes),
+                hb::gib(bytes).c_str(), hb::gib(scratch).c_str());
+    return true;
+}
+
+// One rank's launch shape, pack layout and the step plan of every dry run row count (CPU SRAM window).
+bool print_rank_launches(const ss::Config& cfg, uint32_t rank, std::string& err) {
+    ss::Rank r;
+    r.cfg  = &cfg;
+    r.rank = rank;
+    if (!ss::launch_shape(r, err) || !ss::detect_moe_layout(r, err)) return false;
+    bool room_said = false;
+    for (const uint32_t rows : dry_rows(r.max_bucket)) {
+        dw::RankDriver d;
+        if (!d.compile(ss::options(r, ge::SramWindow{}, rows), &err)) {
+            return (err = "rank " + std::to_string(rank) + " rows " + std::to_string(rows) + ": " + err, false);
+        }
+        if (!room_said && !print_dry_holder_room(r, d, err)) return false;
+        room_said = true;
+        const banz::StepExecTrace plan = d.executor().compile_step_plan(d.request());
+        size_t tpc = 0u, mme = 0u;
+        for (const auto& op : plan.ops) {
+            tpc += op.op_kind == banz::StepOpKind::TPC ? 1u : 0u;
+            mme += op.op_kind == banz::StepOpKind::MME ? 1u : 0u;
+        }
+        std::printf("[DRYRUN] launches rank=%u rows=%u moe=%s ops=%zu tpc=%zu mme=%zu other=%zu hash=%016llx\n", rank,
+                    rows, r.moe_layout.tp_sharded_moe ? "tp_sharded" : "ep", plan.ops.size(), tpc, mme,
+                    plan.ops.size() - tpc - mme, static_cast<unsigned long long>(launch_hash(plan)));
+        if (!print_dual_halves(r, rows, d.graph().spec().hidden_size, err)) return false;
+    }
+    return true;
+}
+
+// The same flag and config checks as a serving start, then the settings and every rank's launches.
+int dry_run_main(int argc, char** argv) {
+    Flags              f;
+    std::string        err;
+    ss::Config         cfg;
+    size_t             vocab = 0u;
+    dw::KvPages        kv_pages;
+    sv::mtp::MtpConfig nextn;
+    dw::MarkovTables   markov;
+    cs::Mode           core_mode = cs::Mode::kOff;
+    std::shared_ptr<banz::core::guided::Guide> guide;
+    const banz::load::PackTableHold tables;  // one parse a rank file for every check below
+    bool ok = parse_flags(argc, argv, f, err) && read_core_mode(f, core_mode, err) &&
+              base_config(f, cfg, vocab, err) && prepare_kv_pages(kv_pages, cfg, err) && check_kv_quant(cfg, err) &&
+              prepare_host_kv(cfg, err) && parse_nextn(f, cfg, nextn, err) && load_drafter(f, cfg, markov, err) &&
+              check_core_switch(core_mode, f, cfg, err) && check_rw_order(core_mode, err) && make_guide(vocab, guide, err);
+    if (ok) print_dry_settings(f, cfg, vocab);
+    if (ok) std::printf("[DRYRUN] core_sched %s\n", cs::mode_name(core_mode));
+    for (uint32_t r = 0u; ok && r < f.tp; ++r) ok = print_rank_launches(cfg, r, err);
+    if (!ok) {
+        std::printf("[DRYRUN] refused: %s\n", err.c_str());
+        return 2;
+    }
+    std::printf("[DRYRUN] done\n");
+    return 0;
+}
+
+bool has_arg(int argc, char** argv, const char* name) {
+    for (int i = 1; i < argc; ++i) {
+        if (std::strcmp(argv[i], name) == 0) return true;
+    }
+    return false;
+}
+
+// BANZ_CORE_PAIR_BOUND_EARLY=1: the wide walk's pair bound built on its own thread while the cards load (core
+// pair_max_early.hpp); the drafter joins it at its start. Off: the drafter builds it there, as before.
+void start_pair_bound_early(const ss::Config& cfg, const dw::MarkovTables& markov,
+                            banz::core::drafts::PairMaxEarly& early) {
+    if (!cfg.mtp || cfg.draft_walk_width <= banz::core::drafts::kWalkWidthDefault) return;
+#if BANZ_DSV41_DSPINE2
+    if (ss::dspine2_host::replaces_mtp()) return;  // no walk under the sidecar, no Markov tables to bound
+#endif
+    if (!banz::core::drafts::pair_bound_early_on()) return;
+    if (early.start(markov.pairs(), 0u)) {
+        std::fprintf(stderr, "[INFO] draft pair bound early: built beside the card load (BANZ_CORE_PAIR_BOUND_EARLY=1)\n");
+    }
+}
+
+// --stand-in: the checks of a start are done; no engram table, card or drafter, the replies are written in a file.
+int serve_stand_in(sv::Wire& wire, const Flags& f, const ss::Config& cfg, size_t vocab, cs::Mode core_mode) {
+    banz::core::serve::stand_in::Replies replies;
+    if (const std::string why = replies.load(f.stand_in, uint32_t(vocab)); !why.empty()) return refuse(wire, "setup: " + why);
+    std::error_code none;
+    const uintmax_t pack = std::filesystem::file_size(f.pack + "/rank0.bnzw", none);
+    if (none) return refuse(wire, "setup: stand-in: no " + f.pack + "/rank0.bnzw");
+    bool              proto_v2 = false;
+    const std::string ready    = ready_frame(f, proto_v2);
+    if (!proto_v2) return refuse(wire, "setup: stand-in: only the batched loop (protocol v2) takes one");
+    std::fprintf(stderr, "[WARN] stand-in: no card, the replies are written in a file\n");
+    banz::core::serve::stand_in::Stepper cards(std::move(replies), uint32_t(vocab), pack);
+    wire.put(p3::format_loading_jsonl());
+    wire.put(ready);
+    sv::Inbox inbox(wire, proto_v2);
+    const auto reader = sv::read_stdin(inbox);
+    const MakeStops no_stops = [](const sc::SchedConfig&) { return std::unique_ptr<ps::Stops>(); };
+    const bool      batched  = env_eq("BANZ_DSV41_BATCH_STEP", "1");
+    return serve_loop(cards, batched, no_stops, wire, inbox, f, cfg, vocab, nullptr, core_mode, nullptr) ? 0 : 1;
+}
+
+// Ends the process without destructors, once every frame and log line behind the loop is written.
+[[noreturn]] void leave(sv::Wire& wire, std::FILE* proto, int code) {
+    wire.settle();
+    banz::core::pipe::drain_log();
+    std::fflush(proto);
+    std::_Exit(code);
+}
+
+// The runner's whole serving start (or --dry-run). It stays in this file's namespace: inside banz::dsv41 the name
+// prewarm would find the namespace banz::dsv41::prewarm instead of this file's function.
+int runner_start(int argc, char** argv) {
+    if (has_arg(argc, argv, "--dry-run")) return dry_run_main(argc, argv);
+    std::FILE* proto = p3::take_stdout(true);  // frames on the old stdout, prints on line buffered stderr
     if (proto == nullptr) return 2;
-    sv::Wire wire([proto](const std::string& line) {
-        std::fputs(line.c_str(), proto);
-        std::fputc('\n', proto);
-        std::fflush(proto);
-    });
+    sv::Wire wire([proto](const std::string& line) { p3::write_line(proto, line); });
+    if (banz::core::pipe::on()) wire.tokens_behind();
     Flags                   f;
     std::string             err;
+    cs::Mode                core_mode = cs::Mode::kOff;
     dw::EngramHost          engram;
-    EngramResidencyRuntime  engram_res;
     dw::KvPages             kv_pages;
     ss::Config              cfg;
     size_t                  vocab = 0u;
     sv::mtp::MtpConfig      nextn;
     dw::MarkovTables        markov;
-    if (!parse_flags(argc, argv, f, err) || !prepare(f, engram, engram_res, cfg, vocab, err) ||
+    std::shared_ptr<banz::core::guided::Guide> guide;
+    std::optional<banz::load::PackTableHold> tables(std::in_place);  // one parse a rank file until the cards are loaded
+    if (!parse_flags(argc, argv, f, err) || !read_core_mode(f, core_mode, err) ||
+        !(f.stand_in.empty() ? prepare(f, engram, cfg, vocab, err) : base_config(f, cfg, vocab, err)) ||
         !prepare_kv_pages(kv_pages, cfg, err) || !check_kv_quant(cfg, err) || !prepare_host_kv(cfg, err) ||
-        !parse_nextn(f, cfg, nextn, err) || !load_drafter(f, cfg, markov, err)) {
+        !parse_nextn(f, cfg, nextn, err) || !load_drafter(f, cfg, markov, err) ||
+        !check_core_switch(core_mode, f, cfg, err) || !check_rw_order(core_mode, err) || !make_guide(vocab, guide, err)) {
         return refuse(wire, err);
     }
-    if (device_probe_enabled()) {
-        if (std::getenv("BANZ_DEVICE_PROBE") == nullptr) {
-            ::setenv("BANZ_DEVICE_PROBE", "all", 0);
-        }
-#if defined(BANZ_DECODE_TRACE) && defined(BANZ_DEVICE_TIMELINE)
-        std::fprintf(stderr, "[INFO] BANZ_DSV41_DEVICE_PROBE=1: 50 MHz DEVICE_TICK probe active (BANZ_DEVICE_PROBE=%s)\n",
-                     std::getenv("BANZ_DEVICE_PROBE") ? std::getenv("BANZ_DEVICE_PROBE") : "unset");
-#else
-        std::fprintf(stderr,
-                     "[WARN] BANZ_DSV41_DEVICE_PROBE=1 set, but binary built without -DBANZ_DECODE_TRACE -DBANZ_DEVICE_TIMELINE\n");
-#endif
+    if (!f.stand_in.empty()) {
+        const int code = serve_stand_in(wire, f, cfg, vocab, core_mode);
+        leave(wire, proto, code);
     }
-    wire.put("{\"event\":\"loading\"}");
+    banz::core::drafts::PairMaxEarly pair_early;  // after markov, before the drafter: joined before the tables go
+    start_pair_bound_early(cfg, markov, pair_early);
+    print_device_probe();
+    wire.put(p3::format_loading_jsonl());
     const bool batch_step = env_eq("BANZ_DSV41_BATCH_STEP", "1");
     Crew       crew(cfg, vocab, batch_step);
     if (!crew.start(err)) return refuse(wire, "setup: " + err);
-    if (!crew.warm_kv_pages(true, err) || !prewarm(crew, cfg, vocab, err) || !crew.warm_kv_pages(false, err)) {
+    tables.reset();
+    pw::Start warm_start;
+    const auto slots_kept = [&err](const auto& r) { return ss::hot_slots_kept(*r, err); };
+    if (!crew.warm_kv_pages(true, err) || !prewarm(crew, cfg, vocab, f.tp, warm_start, err) ||
+        !std::all_of(crew.ranks().begin(), crew.ranks().end(), slots_kept) ||
+        !crew.warm_kv_pages(false, err)) {
         return refuse(wire, "prewarm: " + err);
     }
     crew.mark_warm();
+    banz::core::setup_ready();
+    banz::core::end_page_reserve();
+#if BANZ_DSV41_DSPINE2
+    if (!bind_dspine2(crew, f, vocab, err)) return refuse(wire, "setup: " + err);
+#endif
     std::unique_ptr<CardDrafter> drafter;
-    if (cfg.mtp) drafter = std::make_unique<CardDrafter>(crew, nextn, std::move(markov), cfg.positions);
+
+#if BANZ_DSV41_DSPINE2
+    if (cfg.mtp && !g_dspine2.gate) {
+#else
+    if (cfg.mtp) {
+#endif
+        drafter = std::make_unique<CardDrafter>(crew, drafter_facts(cfg), nextn, std::move(markov), pair_early);
+    }
     std::optional<sv::SpecDecoder> spec;
-    if (drafter != nullptr) spec.emplace(crew, *drafter, nextn);
+#if BANZ_DSV41_DSPINE2
+    if (g_dspine2.gate) {
+        spec.emplace(crew, *g_dspine2.gate, nextn, sv::spec_switches());
+        spec->publish_rows = [&crew](uint32_t slot, uint64_t id, uint32_t first,
+                                     std::span<const int32_t> ids, std::string& why) {
+            auto* group = crew.ranks().front()->dspine2_target.group;
+            if (!group) return (why = "lost committed target", false);
+            dsp::target::Group::Guard lock(*group);
+            return group->epochs.advance(slot,id,first,ids.size(),[&](uint64_t epoch) {
+                const bool ok = crew.dspine2_cards([&](unsigned i, std::string& error) {
+                    auto& rank = *crew.ranks()[i];
+                    return rank.dspine2_target.group == group &&
+                           ss::dspine2_commit_rows(rank,slot,epoch,first,ids,error);
+                },why);
+                if (!ok)
+                    for (const auto& member : crew.ranks()) member->committed->reset(slot);
+                return ok;
+            },why);
+        };
+    }
+    else if (drafter != nullptr) spec.emplace(crew, *drafter, nextn, sv::spec_switches());
+
+#else
+    if (drafter != nullptr) spec.emplace(crew, *drafter, nextn, sv::spec_switches());
+#endif
     sv::SpecDecoder* spec_on = spec.has_value() ? &*spec : nullptr;
     print_stats("ready");
-    const uint32_t max_slots = sc::clamp_slots(f.max_seqs);
-    const bool     proto_v2  = max_slots > 1u || env_eq("BANZ_DSV41_PROTO_V2", "1");
-    std::string ready_line = sv::format_ready(f.tp, max_slots, proto_v2);
-    if (env_eq("BANZ_DSV41_PER_STEP_BITMASK", "1")) {
-        ready_line = gm::inject_per_step_vocab_bitmask_cap(std::move(ready_line), true);
-    }
-    wire.put(ready_line);
+    bool proto_v2 = false;
+    wire.put(pw::ready_with_skips(ready_frame(f, proto_v2), warm_start.skipped));
     std::fprintf(stderr, "[INFO] ready: %u ranks, %u positions, protocol v%u, max_slots=%u, indexer=%s\n",
-                 f.tp, cfg.positions, proto_v2 ? 2u : 1u, max_slots, cfg.indexer ? "on" : "off");
+                 f.tp, cfg.positions, proto_v2 ? 2u : 1u, sc::clamp_slots(f.max_seqs), cfg.indexer ? "on" : "off");
+    std::fprintf(stderr, "[INFO] %s\n", banz::core::setup_line().c_str());
+    print_dual_mb_ready(crew);
     if (proto_v2 && batch_step) {
         std::fprintf(stderr, "[INFO] batch_step: enabled (BANZ_DSV41_BATCH_STEP=1)\n");
     }
     sv::Inbox inbox(wire, proto_v2);
-    start_stdin_reader(inbox);
-    const bool ok = proto_v2 ? serve_v2(crew, wire, inbox, f, cfg, vocab, spec_on)
+    const auto reader = sv::read_stdin(inbox);
+    const bool ok = proto_v2 ? serve_v2(crew, wire, inbox, f, cfg, vocab, spec_on, core_mode, std::move(guide))
                              : serve_v1(crew, wire, inbox, cfg.positions, vocab, spec_on);
+    for (const auto& r : crew.ranks()) ss::say_host_breakdown(*r);  // BANZ_CORE_STEP_HOST_TRACE=1; no step runs now
     crew.stop();
-    std::fflush(proto);
-    std::_Exit(ok ? 0 : 1);
+    leave(wire, proto, ok ? 0 : 1);
 }
 
+} // namespace
+
+// banz_engine reaches the runner here through its backend registry (banz_dsv41_entry.hpp).
+int banz::dsv41::runner_main(int argc, char** argv) { return runner_start(argc, argv); }
+
+#ifndef BANZ_DSV41_NO_MAIN
+int main(int argc, char** argv) { return banz::dsv41::runner_main(argc, argv); }
+#endif

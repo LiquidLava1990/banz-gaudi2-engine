@@ -945,9 +945,10 @@ void test_token_cyclic_kv_plan() {
 
     const auto p_qw = banz::TokenCyclicKvPlan::qwen4_35b_a3b_tp4(6ULL * kGiB);
     REQUIRE(p_qw.valid());
-    REQUIRE(p_qw.bytes_per_layer_per_token() == 576ULL);
-    REQUIRE(p_qw.cluster_bytes_per_token() == 5760ULL);
-    REQUIRE(std::fabs(p_qw.bytes_per_token_per_card() - 1440.0) < 1e-9);
+    // The Qwen4 runner's KV (tools/banz_qwen4_kv_arena.hpp, checked against the spec by test_qwen4_kv_bytes).
+    REQUIRE(p_qw.bytes_per_layer_per_token() == 528ULL);
+    REQUIRE(p_qw.cluster_bytes_per_token() == 5280ULL);
+    REQUIRE(std::fabs(p_qw.bytes_per_token_per_card() - 1320.0) < 1e-9);
     REQUIRE(p_qw.total_token_slots() >= 4400000ULL);
 
     pass("TokenCyclicKvPlan (128-tok grain, no STATE pin thrash, 1287 B/tok/card, 3.75M-6.5M+ slots)");

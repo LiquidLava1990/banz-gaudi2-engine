@@ -1,0 +1,11 @@
+{
+  "name": "serve_bucket_draft",
+  "kind": "serve_sim",
+  "says": "Mixed prompt+draft step bucketing, speculative draft depth, vocabulary walk width, and admission ordering.",
+  "choices": {
+    "bucket_grid": ["coarse", "medium", "fine"],
+    "draft_k": [3, 4, 5, 6],
+    "walk_width": [64, 256, 1024],
+    "admit_order": ["fifo", "shortest_first"]
+  }
+}

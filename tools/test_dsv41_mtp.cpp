@@ -1,3 +1,4 @@
+#include <string>
 #include "banz_dsv41_mtp.hpp"
 
 #include <cstdint>
@@ -151,7 +152,7 @@ void test_choose_draft_depth() {
     const banz::spec::StepTimeLine unknown_line{};
     const std::vector<double>      accepts_4(4u, 0.8);
     const std::vector<uint32_t>    buckets = banz::spec::default_row_buckets();
-    const auto                     plan_4  = plan_mtp_lane_budget(auto_cfg, unknown_line, accepts_4, buckets);
+    const auto                     plan_4  = ::banz::core::drafts::plan_draft_lane_budget(auto_cfg, unknown_line, accepts_4, buckets);
     check_u32(static_cast<uint32_t>(plan_4.ks.size()), 4u, "plan_4_len");
     for (uint32_t k : plan_4.ks) check_u32(k, 5u, "plan_4_cap");
     check_u32(plan_4.rows, 24u, "plan_4_rows_padded");
@@ -557,6 +558,23 @@ void test_conf_gated_budget_redistribution() {
 
 } // namespace
 
+// The session step tree pools rejected branch rows into the compressor at a block border (web
+// GW_DSV41_TREE_BORDER_FAULT): BANZ_DSV41_MTP_TREE on or its row switch set refuses at boot, with the row id.
+void test_old_tree_refused() {
+    const std::string on   = old_tree_refusal("1", nullptr);
+    const std::string rows = old_tree_refusal(nullptr, "8");
+    check_bool(!on.empty() && on.find("GW_DSV41_TREE_BORDER_FAULT") != std::string::npos &&
+                   on.find("BANZ_DSV41_MTP_TREE=1") != std::string::npos,
+               true, "old tree on: refused naming the web row");
+    check_bool(!rows.empty() && rows.find("BANZ_DSV41_MTP_TREE_MAX_ROWS=8") != std::string::npos, true,
+               "old tree row switch set: refused");
+    check_bool(!old_tree_refusal("true", "6").empty() && !old_tree_refusal("yes", nullptr).empty(), true,
+               "every on spelling refused");
+    check_bool(old_tree_refusal(nullptr, nullptr).empty() && old_tree_refusal("0", nullptr).empty() &&
+                   old_tree_refusal("", "").empty() && old_tree_refusal("off", nullptr).empty(),
+               true, "unset, empty, 0 and off pass");
+}
+
 int main() {
     test_defaults_and_parse_config();
     test_choose_draft_depth();
@@ -566,6 +584,7 @@ int main() {
     test_speculative_tree_generation_and_masks();
     test_speculative_tree_verify_branch_a_and_b();
     test_conf_gated_budget_redistribution();
+    test_old_tree_refused();
     if (g_failures != 0) {
         std::cerr << "test_dsv41_mtp FAILED with " << g_failures << " failure(s)\n";
         return 1;

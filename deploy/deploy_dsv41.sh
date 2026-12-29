@@ -42,19 +42,25 @@ check_pack() {
 port_busy() { ss -ltnH "( sport = :$1 )" 2>/dev/null | grep -q .; }
 
 # The engram table and its hash tables are in place, and pinning the table keeps the host above the memory floor.
+# Lock mode counts only the table bytes no runner has locked yet (host Mlocked): every runner locks the same read only
+# file, so a table another runner holds is in RAM once. The shm copy is a second copy and counts in full.
+# Assumes host Mlocked is the table's locked pages: nothing else on the host locks memory (12-23: 198,023,528 kB locked, 198,005,896 kB of it the table).
 # A verified shm copy (its stamp present) already holds its RAM, so the floor was checked when it was made; the
 # container's stage checks it again for real. Never stage from this shell: an ssh session caps at 160 GiB.
 check_engram() {
-    local table="$ENGRAM_DIR/engram_host_table.bin" size avail_kb
+    local table="$ENGRAM_DIR/engram_host_table.bin" size avail_kb locked need
     dsv41_check_engram_mode
     [[ "$BANZ_DSV41_ENGRAM_MODE" == "off" ]] && return 0
     [[ -f "$table" && -f "$ENGRAM_DIR/engram_hash_tables.bin" ]] ||
         dsv41_refuse "engram host table or hash tables missing in $ENGRAM_DIR (copy engram_hash_tables.bin next to the table, P10 INTERFACE.md)"
     [[ "$BANZ_DSV41_ENGRAM_MODE" == "shm" && -f "$ENGRAM_SHM_DIR/engram_stage.json" ]] && return 0
     size="$(stat -Lc %s "$table")"
-    avail_kb="$(awk '/^MemAvailable:/ {print $2}' "${MEMINFO:-/proc/meminfo}")"
-    (( avail_kb * 1024 - size >= ENGRAM_FLOOR_GIB * 1073741824 )) ||
-        dsv41_refuse "pinning the engram table ($((size >> 30)) GiB) would leave $(((avail_kb * 1024 - size) >> 30)) GiB of MemAvailable, under the floor of $ENGRAM_FLOOR_GIB GiB; free host memory first"
+    read -r avail_kb locked < <(awk '/^MemAvailable:/ {a = $2} /^Mlocked:/ {l = $2} END {print a, l * 1024}' \
+        "${MEMINFO:-/proc/meminfo}")
+    need="$size"
+    [[ "$BANZ_DSV41_ENGRAM_MODE" == "lock" ]] && need=$((size - (locked < size ? locked : size)))
+    (( avail_kb * 1024 - need >= ENGRAM_FLOOR_GIB * 1073741824 )) ||
+        dsv41_refuse "pinning the engram table ($((size >> 30)) GiB, $((need >> 30)) GiB of it new) would leave $(((avail_kb * 1024 - need) >> 30)) GiB of MemAvailable, under the floor of $ENGRAM_FLOOR_GIB GiB; free host memory first"
 }
 
 # Container flags for the engram residency: unlimited memlock for the holder, the mode and dirs for the wrapper, and
@@ -167,7 +173,7 @@ server_cmd() {
          -e "HABANA_VISIBLE_MODULES=$modules" -e "BANZ_ALLOWED_MODULES=$modules" -e "LD_LIBRARY_PATH=$RUNNER_LIB_DIR:/usr/lib/habanalabs"
          -e "DSV41_LAYOUT=$LAYOUT" -e "DSV41_COPY=$copy" -e "BANZ_DSV41_VISION=$BANZ_DSV41_VISION" -e "BANZ_DSV41_USE_BEST_CFG=${BANZ_DSV41_USE_BEST_CFG:-1}"
          -e "BANZ_DSV41_LONG_SLOT=$BANZ_DSV41_LONG_SLOT"
-         -v /mnt/fastmodels:/mnt/fastmodels:ro -v /mnt/data1/banz-packs:/mnt/data1/banz-packs:ro
+         -v /data/models:/data/models:ro -v /mnt/data1/banz-packs:/mnt/data1/banz-packs:ro
          -v "$MODEL_DIR:$MODEL_DIR:ro" -v "$LOG_DIR:/var/log/banz-f1")
     engram_flags
     forward_tuning_env
@@ -181,7 +187,8 @@ server_cmd() {
           --tp "$TP" --rank 0 --runner-bin "$RUNNER_WRAP" --runner-startup-timeout-secs 900 --runner-watchdog-timeout-secs 180 --runner-prefill-timeout-secs 900
           --max-context-tokens "$MAX_CONTEXT" --host-kv-gib "$server_kv_gib"
           --prefill-budget-tokens "${PREFILL_BUDGET_TOKENS:-8192}"
-          --enable-prefix-prefill-skip --preserve-thinking --reasoning-effort high)
+          --enable-prefix-prefill-skip --preserve-thinking --reasoning-effort high
+          --max-repeat-window 512)
 }
 
 router_cmd() {
@@ -190,7 +197,7 @@ router_cmd() {
         backends="${backends:+$backends,}http://127.0.0.1:$(dsv41_copy_var "$copy" PORT)"
     done
     CMD=(docker run -d --name "banz-f1-dsv41-router" --restart no --network host
-         -v /mnt/fastmodels:/mnt/fastmodels:ro "$IMAGE" python3 "$ROUTER_PY"
+         -v /data/models:/data/models:ro "$IMAGE" python3 "$ROUTER_PY"
          --host 0.0.0.0 --port "$ROUTER_PORT" --backends "$backends" --read-timeout 600 --health-interval 2.0)
 }
 

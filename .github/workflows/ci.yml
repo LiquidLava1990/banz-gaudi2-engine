@@ -12,7 +12,7 @@ permissions:
 
 jobs:
   cpp-compiler-ctest:
-    name: C++20 Compiler, 13 CTests & Runners (Ubuntu 24.04)
+    name: C++20 Engine, Common Core & CTest (Ubuntu 24.04)
     runs-on: ubuntu-24.04
     steps:
       - name: Checkout repository
@@ -21,35 +21,39 @@ jobs:
       - name: Install build toolchain
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends cmake ninja-build g++ python3-pytest
+          sudo apt-get install -y --no-install-recommends cmake ninja-build g++ python3 python3-pytest
+
+      - name: Run Common Core governance gates
+        run: |
+          python3 tools/check_model_names.py
+          python3 tools/lever_register.py check
 
       - name: Configure CMake (Release / Ninja)
         run: cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
 
-      - name: Build compiler library and test targets
+      - name: Build engine library, runners, and test targets
         run: cmake --build build -j "$(nproc)"
 
-      - name: Run all 13 CPU CTest suites
-        run: ctest --test-dir build --output-on-failure -E "^test_weight_upload$"
+      - name: Run CPU CTest suite
+        run: ctest --test-dir build --output-on-failure -j "$(nproc)" -E "^(test_weight_upload|core_engine_dry_.*|dirty_state_sim_.*)$"
 
       - name: Compile standalone C++20 model runners and unit test binaries
         run: |
           mkdir -p build/bin
-          for runner in banz_unified_runner banz_glm53_runner banz_qwen4_runner; do
-            echo "Building ${runner}..."
-            g++ -std=c++20 -O3 -march=native \
-              -Iengine/include -Itools \
-              "tools/${runner}.cpp" \
-              -Lbuild '-Wl,-rpath,$ORIGIN/..' \
-              -lbanz_f1 -ldl -lpthread -lrt \
-              -o "build/bin/${runner}"
-          done
+          cp build/banz_unified_runner build/banz_qwen4_runner build/banz_dsv41_runner build/banz_decoder_serve build/bin/
+          echo "Building banz_glm53_runner..."
+          g++ -std=c++20 -O3 -march=native \
+            -Iengine/include -Itools -Iaddons/dsv41/include -Iaddons/dsv41/runner \
+            tools/banz_glm53_runner.cpp \
+            -Lbuild '-Wl,-rpath,$ORIGIN/..' \
+            -lbanz_f1 -ldl -lpthread -lrt \
+            -o build/bin/banz_glm53_runner
           g++ -std=c++20 -O2 -Wall -Wextra -Wpedantic \
-            -Iengine/include -Itools tests/test_banz_wave_mme_moe.cpp \
+            -Iengine/include -Itools -Iaddons/dsv41/include -Iaddons/dsv41/runner tests/test_banz_wave_mme_moe.cpp \
             -Lbuild '-Wl,-rpath,$ORIGIN' -lbanz_f1 -ldl -lpthread -lrt \
             -o build/test_banz_wave_mme_moe
           g++ -std=c++20 -O2 -Wall -Wextra -Wpedantic -Werror \
-            -Iengine/include -Itools tests/test_banz_device_penalty.cpp \
+            -Iengine/include -Itools -Iaddons/dsv41/include -Iaddons/dsv41/runner tests/test_banz_device_penalty.cpp \
             -Lbuild '-Wl,-rpath,$ORIGIN' -lbanz_f1 -ldl -lpthread -lrt \
             -o build/test_banz_device_penalty
           ls -lh build/bin/
@@ -120,12 +124,12 @@ jobs:
 
       - name: Run Python pytest suites (Synth Lab, Fidelity Eval, Forge, VUART, DP4 Router)
         run: |
-          sudo mkdir -p "/mnt/data2/Deletable Test/gemini"
-          sudo chown -R "$USER:$USER" "/mnt/data2"
           pytest \
             tools/test_banz_synth_model_lab.py \
             tools/test_banz_fidelity_eval.py \
             tools/test_banz_forge.py \
             tools/test_banz_vuart_watch.py \
             tools/test_dp4_router.py \
+            tools/test_router_models.py \
+            tools/test_router_hash.py \
             tools/test_router_self_heal.py -v

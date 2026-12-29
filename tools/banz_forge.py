@@ -62,6 +62,7 @@ import subprocess
 import sys
 from pathlib import Path
 from typing import Any, Dict, FrozenSet, List, Optional, Sequence, Set, Tuple
+import banz_forge_open as forge_open  # what no config key says: asked, never filled in here
 forge_layouts = importlib.import_module("banz_forge_layouts")  # own module beside this file; BANZ_FORGE_LAYOUTS=0 is V1
 
 # Default repository paths (resolved relative to this script)
@@ -98,11 +99,15 @@ MME_BATCH_ROWS_P7: Tuple[int, ...] = (
 )
 SHORTLIST_VOCAB_SIZE: int = 32768
 CANONICAL_KV_BLOCK_TOKENS: int = 128
-# 185 mapped kernels on disk, 4 diagnostic companions and 36 runner variants in kernels/src, plus 7 standalone kernels.
-ELF_CATALOG_TOTAL: int = 225
+# Counted from the real catalog (get_85_elf_inventory): 207 mapped kernels on disk, 4 diagnostic companions, 82 runner
+# variants (29 of them not built in kernels/src; ep4_join6, decode_sink_lean, slut_ccv and the two x2 stream kernels since
+# round 14; rope_tail_bf16_v2 and banz_fp32_sumw_ordered since round 15; ep4_join6_ccv since cand3; banz_key_list_emit_i32
+# since idx40k; cand_union, cand_compact, idx_pick, list_route ops and the corecalls3 r4 merge variant since release 11; four pair walk ops since release 13;
+# the three fused launches of core/step_fusions and the row decoder's kernels; the block quant and hc_norm variants on the BF16 block grid since actquant; the dealt softmax since attn40, its vector mask form since vmaskbuild; the lean sink over FP4 pages since fp4fast; the vector key list since veclist; the squeeze key list since idxemit2; the scaled and the plain row quant since musefast2; the dense split-KV attention since q4two). W23 adds the 7 standalone kernels.
+ELF_CATALOG_TOTAL: int = 296
 ELF_CATALOG_TOTAL_W16: int = 85
 ELF_CATALOG_TOTAL_W20: int = 98
-ELF_CATALOG_TOTAL_W23: int = 232
+ELF_CATALOG_TOTAL_W23: int = 303
 DEFAULT_TPC_KERNELS_DIR = REPO_ROOT / "tpc_kernels"
 
 # Standalone Direct-SCAL TPC-C kernels in tpc_kernels/.
@@ -145,6 +150,51 @@ SCHEMA_ENUM_COMPAT: Dict[str, Set[str]] = {
 # Note: 75 mapped on-disk `.c` files + 4 `NOGO_COMPANION_KERNELS` = 79/79 `.c` sources
 # (`75` Wave-6 promoted ELFs + `3` Wave-7/8 + `1` Wave-10 staged `.c` kernels).
 OP_TO_KERNEL: Dict[str, Tuple[str, str]] = {
+    "pair_walk_part": ("banz_pair_walk_part_f32.c",
+                       "drafter pair walk, one position over the whole vocabulary: each box's best (score, id) of its "
+                       "span (core drafts/full_walk.hpp part_best, BANZ_DRAFT_FULL_WALK)"),
+    "pair_walk_part_fp8": ("banz_pair_walk_part_fp8.c",
+                           "drafter pair walk box part with FP8_143 succ rows and one FP32 scale a word"),
+    "pair_walk_part_wide": ("banz_pair_walk_part_wide.c",
+                            "drafter pair walk box part with 128 words across the lanes, same sums as the FP8 form"),
+    "pair_walk_slot": ("banz_pair_walk_slot_f32.c",
+                       "drafter pair walk exchange slots: the card's best with its pred row, other slots zero, so an "
+                       "all-reduce sum is an all-gather bit for bit"),
+    "pair_walk_slot_fp8": ("banz_pair_walk_slot_fp8.c",
+                           "drafter pair walk exchange slots with FP8_143 pred rows and one FP32 scale a word"),
+    "ring_attn_f8": ("banz_ring_attn_f8_bf16.c",
+                     "decode attention of grouped heads of 128, separate K and V in FP8, window ring or full context "
+                     "(core attention/ring_attn_plan.hpp)"),
+    "ring_kv_write_fp4": ("banz_ring_kv_write_fp4.c",
+                          "KV write of grouped heads of 128 into FP4 pages, a scale with 3 mantissa bits a 32 values "
+                          "(core/decoder)"),
+    "grouped_mme_tile": ("banz_grouped_mme_tile_bf16.c",
+                         "tiles, mask and merge of the same attention with scores and sums on the matrix engine "
+                         "(core attention/grouped_mme_attn.hpp)"),
+    "piece_attn": ("banz_piece_attn_bf16.c",
+                   "queries, weights and sums of a whole prompt piece on the matrix engine; row decoder with "
+                   "BANZ_CORE_DECODER_PIECE_ATTN=1 (core attention/piece_mme_attn.hpp)"),
+    "block_scale": ("banz_block_scale_bf16.c",
+                    "scale of an FP8 matrix product's FP32 output, one factor a 128 outputs and one a row (core/decoder)"),
+    "row_quant_cut": ("banz_row_quant_cut_bf16.c",
+                      "SwiGLU and FP8 codes of rows, each row cut into chunks over the cores (same bytes as "
+                      "banz_swiglu_f8quant_bf16.c); the graph names it when BANZ_CORE_FUSE_LAUNCHES lists quant"),
+    "scaled_row_quant": ("banz_scaled_swiglu_f8quant_f32.c",
+                         "scales of an FP8 gate and up matrix, SwiGLU and FP8 codes of whole rows in one launch (same bytes as "
+                         "banz_block_scale_bf16.c and banz_row_quant_cut_bf16.c; core/decoder/decoder_joins.hpp)"),
+    "row_quant_plain": ("banz_row_quant_plain_bf16.c",
+                        "FP8 codes of plain rows (same bytes as banz_swiglu_f8quant_bf16.c in mode 2); the graph names it when "
+                        "BANZ_CORE_FUSE_LAUNCHES lists plain"),
+    "cand_union": ("banz_cand_union_i32.c",
+                   "candidate list union: one ascending list without repeats a group of rows, keys scored once "
+                   "(host reference banz/core/cand_union.hpp)"),
+    "cand_compact": ("banz_cand_compact_bf16.c",
+                     "per row compact after a union score: each row's own scores in the per row layout, byte for byte"),
+    "idx_pick": ("banz_idx_pick_bf16.c",
+                 "indexer pick: a row's top-k of its reduced scores into its list in slot order, split over parts "
+                 "(idx_select then idx_emit in one kernel, same bytes)"),
+    "list_route": ("banz_list_route_i32.c",
+                   "list route: a step's expert picks and weights into the firmware job list (arc_fw/fw_list)"),
     # --- Core 25 baseline ops (preserved intact) ---
     "embedding_lookup": ("embedding_lookup_bf16.c", "Token ID -> BF16 hidden lookup"),
     "rms_norm": ("rms_norm_bf16.c", "RMSNorm / GemmaRMSNorm"),
@@ -236,6 +286,7 @@ OP_TO_KERNEL: Dict[str, Tuple[str, str]] = {
     # --- Promoted Wave 1..6 collective & sampler kernels ---
     "roce_reduce_bf16": ("banz_roce_reduce_bf16.c", "Deterministic fixed-order FP32 RNE RoCEv2 AllReduce kernel"),
     "fp32_sum4_ordered": ("banz_fp32_sum4_ordered.c", "Exact rank-order 4-rank FP32 sum kernel (no reassociation)"),
+    "fp32_sumw_ordered": ("banz_fp32_sumw_ordered.c", "Exact rank-order FP32 sum over 2 to 8 ranks, W an SRF (no reassociation)"),
     "batched_sampler_penalty": ("batched_sampler_penalty_bf16.c", "Batched repetition/presence penalty sampler kernel"),
     "vocab_seen_bitset": ("vocab_seen_bitset_update.c", "Batched vocab seen bitset updater"),
     # --- Wave 23 LUT-free TPC-C super-kernels (ELFs #86..#91 in `kernels/src/`) ---
@@ -301,12 +352,16 @@ OP_TO_KERNEL: Dict[str, Tuple[str, str]] = {
                          "Indexer K2: CUDA order top-k threshold by radix passes, bitmaps of the picked slots"),
     "dsv41_idx_emit": ("banz_dsv41_idx_emit_i32.c",
                        "Indexer K3: the picks in position order into the mode 3 list or the candidate blocks"),
+    "key_list_squeeze": ("banz_key_list_squeeze_i32.c",
+                         "the same list 64 slots a pass, same bytes as dsv41_idx_emit (BANZ_KEY_LIST_SQUEEZE)"),
     "dsv41_idx_q_to_f8": ("banz_dsv41_idx_q_to_f8.c",
                           "Indexer FP8_143 MME prep kernel: Mode 0 Q quant + w_eff and Mode 1 paged K gather/quant"),
     "dsv41_idx_mme_reduce": ("banz_dsv41_idx_mme_reduce_f32.c",
                              "Indexer FP8_143 MME epilogue: ReLU * k_scale * w_eff head reduction + causal mask"),
     "dsv41_idx_k_gather_bf16": ("banz_dsv41_idx_k_gather_bf16.c",
                                 "Indexer exact BF16 MME paged K gather and prefix-uniform candidate check"),
+    "dsv41_idx_cand_gather_bf16": ("banz_dsv41_idx_cand_gather_bf16.c",
+                                   "Indexer dense candidate path: dense BF16 scores to the per-row candidate layout"),
     "dsv41_idx_mme_reduce_bf16": ("banz_dsv41_idx_mme_reduce_bf16.c",
                                   "Indexer exact BF16 MME epilogue: ReLU * w_eff head reduction + causal mask"),
     "dsv4_compact_b8_route": ("banz_dsv4_compact_b8_route_i32.c",
@@ -337,6 +392,8 @@ OP_TO_KERNEL: Dict[str, Tuple[str, str]] = {
                              "DFlash2 2D-grid fused split top-k draft kernel"),
     "qwen4_df2_topk16": ("banz_qwen4_df2_topk16_bf16.c",
                          "DFlash2 zero-spill Top-16 draft selection kernel"),
+    "qwen4_df2_ring_attn": ("banz_qwen4_df2_ring_attn_bf16.c",
+                            "DFlash2 sliding window attention over the drafter ring"),
     "qwen4_embed_rep4_norm": ("banz_qwen4_embed_rep4_norm_bf16.c",
                               "Qwen4 fused embedding replicate-4 and RMSNorm"),
     "qwen4_gdn_tile4_cow_w2": ("banz_qwen4_gdn_tile4_cow_w2.c",
@@ -377,6 +434,9 @@ OP_TO_KERNEL: Dict[str, Tuple[str, str]] = {
                           "Fused decode mHC post-scatter + next-pre collapse + RMSNorm + FP8_143 quant + row_scale"),
     "dsv4_dec_hc_stage_q32": ("banz_dsv4_dec_hc_stage_q32_bf16.c",
                               "Fused decode mHC post-scatter + MS + pre-collapse + RMSNorm + Q32 + FP8_143"),
+    "dsv4_dec_hc_stage_q32_fast": ("banz_hc_stage_q32_fast_bf16.c",
+                                   "hc_stage_q32, same bits: norm weight batched to VLM, norm and FP8 loops 4 tiles "
+                                   "at a time (HCQ_PREFETCH=1 adds L0 prefetch, HCQ_STEER=1 the optional steering)"),
     "dsv4_dec_dq_sinkhorn": ("banz_dsv4_dec_dq_sinkhorn_bf16.c",
                              "Fused decode o_b FP8 dequant send + 4-stream mHC Sinkhorn"),
     "dsv4_ep4_reduce_sinkhorn": ("banz_dsv4_ep4_reduce_sinkhorn_f8.c",
@@ -385,6 +445,9 @@ OP_TO_KERNEL: Dict[str, Tuple[str, str]] = {
                                   "Fused 24-TPC DeepSeek-V4.1 router top-k + EP4 SRAM MoE pack + HBM QMAN patcher"),
     "dsv4_dd_kv_keylist": ("banz_dsv4_dd_kv_keylist.c",
                            "DeepSeek-V4.1 direct-decode KV keylist builder"),
+    "kv_slot_list": ("banz_kv_slot_list_i32.c",
+                     "key lists of the decode attention in vectors, same bytes as dsv4_dd_kv_keylist "
+                     "(BANZ_KV_SLOT_LIST_VECTOR)"),
     "dsv4_ep4_sram_pack_qman": ("banz_dsv4_ep4_sram_pack_qman.c",
                                 "DeepSeek-V4.1 EP4 SRAM MoE pack + HBM QMAN patcher"),
     "dsv4_mxfp4_deq_ep4_batched_f8": ("banz_dsv4_mxfp4_deq_ep4_batched_f8.c",
@@ -425,13 +488,132 @@ NOGO_COMPANION_KERNELS: Dict[str, str] = {
 # Runner-only builds of a mapped op kernel: same op and answers, a faster build one runner loads by name.
 # File -> (parent kernel file in OP_TO_KERNEL, description). Not an op of their own, so specs never require them.
 RUNNER_VARIANT_KERNELS: Dict[str, Tuple[str, str]] = {
+    "banz_shard_top16_bf16.c": (
+        "banz_qwen4_df2_topk16_bf16.c",
+        "The best 16 of a head row under its model free name; the parent file only includes it (same machine code). "
+        "Loaded by the block drafter of the row decoder",
+    ),
+    "rope_tail_bf16_v2.c": (
+        "rope_tail_bf16.c",
+        "Rotary tail that skips storing the unrotated head prefix back in place (same bytes); loaded through "
+        "BANZ_TPC_VARIANTS=rope_tail_bf16:rope_tail_bf16_v2 with BANZ_ROPE_TAIL_SKIP_PREFIX=1",
+    ),
+    "banz_dsv4_mxfp4_deq_ep4_slut_f8.c": (
+        "banz_dsv4_mxfp4_deq_ep4_fast_swz_f8.c",
+        "Scaled-LUT SWZ-0x100 MXFP4 EP4 ping-pong SRAM unpacker, full stores (same bytes); "
+        "banz_dsv41_chain loads it when BANZ_DSV41_DEQ_SLUT=1",
+    ),
+    "banz_dsv4_mxfp4_deq_ep4_slut_half_f8.c": (
+        "banz_dsv4_mxfp4_deq_ep4_fast_swz_f8.c",
+        "Scaled-LUT SWZ-0x100 MXFP4 EP4 ping-pong SRAM unpacker, half stores (same bytes); "
+        "banz_dsv41_chain loads it when BANZ_DSV41_DEQ_SLUT=2",
+    ),
+    "banz_dsv4_ep4_join6_f8.c": (
+        "banz_dsv4_mxfp4_deq_ep4_fast_swz_f8.c",
+        "DeepSeek V4.1 6-row expert loop in one program: the half store unpack, SwiGLU and the shared expert mid "
+        "picked by a mode word, each the live kernel's bytes (BANZ_DSV41_EP4_JOIN6=1; not loaded by anything yet)",
+    ),
+    "banz_qwen4_flash_rows4_bf16.c": (
+        "banz_mme_prefill_flash_bf16.c",
+        "Qwen4 prompt attention with the softmax four rows at a time (same bytes); its merge is the core's; "
+        "banz_qwen4_runner loads it when BANZ_PF_FLASH_ELF names it",
+    ),
+    "banz_qwen4_idx_rule_bf16.c": (
+        "banz_qwen4_qsa_sparse_idx_bf16.c",
+        "Qwen4 attention index keys and queries by the model's rule (mean, norm, rotary); "
+        "banz_qwen4_runner loads it when BANZ_QWEN4_IDX_RULE is on",
+    ),
+    "banz_qwen4_idx_rule_pick_f32.c": (
+        "banz_qwen4_qsa_sparse_idx_bf16.c",
+        "Qwen4 attention index scores and picks in FP32, no forced newest groups; "
+        "banz_qwen4_runner loads it when BANZ_QWEN4_IDX_RULE is on",
+    ),
+    "qwen4_flash_v3_h8_deg2.c": (
+        "banz_mme_prefill_flash_bf16.c",
+        "Qwen4 prompt attention as live since 12-19; includes the four-row paths only when QWEN4_FLASH_ROWS4 is defined",
+    ),
+    "banz_qwen4_qsa_sparse_idx_pipe_bf16.c": (
+        "banz_qwen4_qsa_sparse_idx_bf16.c",
+        "Qwen4 QSA sparse indexer with a scheduled mode 1 pool scorer (about 3x fewer TPC steps) and a vector-store "
+        "mode 3 (same bytes); "
+        "banz_qwen4_runner loads it when BANZ_QWEN4_IDX_PIPE is on",
+    ),
+    "banz_attn_gather_int4_bf16.c": (
+        "banz_qwen4_splitkv_int4_bf16.c",
+        "Common gather attention, INT4 slab KV, scales read as vectors (same bytes); "
+        "banz_qwen4_runner loads it when BANZ_ATTN_GATHER is exact",
+    ),
+    "banz_attn_gather_block_int4_bf16.c": (
+        "banz_qwen4_splitkv_int4_bf16.c",
+        "Common gather attention, keys 128 at a time (other rounding); banz_qwen4_runner loads it when BANZ_ATTN_GATHER is block",
+    ),
+    "banz_gated_mean4_x2_bf16.c": (
+        "qwen4_hc_ops_bf16.c",
+        "Common gated mean of four streams, two vectors an instruction (same bytes, about 1.8x fewer TPC steps); "
+        "a runner loads it when BANZ_HC_MEAN_ELF names it",
+    ),
+    "banz_stream_add_norm_x2_bf16.c": (
+        "qwen4_hc_post_norm_fused_bf16.c",
+        "Common stream add with RMS norm, four streams side by side (same bytes, about 2x fewer TPC steps from 24 rows up); "
+        "a runner loads it when BANZ_HC_POST_NORM_ELF names it",
+    ),
+    "banz_qwen4_splitkv_int4_pipe_bf16.c": (
+        "banz_qwen4_splitkv_int4_bf16.c",
+        "Qwen4 split-KV INT4 attention with a scheduled token loop (same bytes, about 3x fewer TPC steps); "
+        "banz_qwen4_runner loads it when BANZ_QWEN4_SKV_PIPE is on",
+    ),
+    "banz_norm_add_norm_bf16.c": (
+        "residual_add_rms_norm_bf16.c",
+        "Common post norm, residual add and next pre norm in one launch (same bytes); "
+        "the graph names it when BANZ_CORE_FUSE_LAUNCHES is on (banz/core/step_fusions.hpp)",
+    ),
+    "banz_head_norm_rope_bf16.c": (
+        "rope_tail_bf16.c",
+        "Common weightless q and k norm with the rope turn, optionally the K and V ring writes, in one launch (same "
+        "bytes); the graph names it when BANZ_CORE_FUSE_LAUNCHES is on",
+    ),
+    "mla_dsa_attn_decode_gated_bf16.c": (
+        "mla_dsa_attn_decode_bf16.c",
+        "Paged decode attention with the sigmoid output gate in the same launch (same bytes); "
+        "the graph names it when BANZ_CORE_FUSE_LAUNCHES is on",
+    ),
     "mla_dsa_attn_decode_sink_fp4.c": (
         "mla_dsa_attn_decode_sink_bf16.c",
         "DeepSeek V4.1 decode attention over FP4 KV pages; banz_dsv41_runner with BANZ_DSV41_KV_QUANT=1",
     ),
+    "mla_dsa_attn_decode_sink_lean_bf16.c": (
+        "mla_dsa_attn_decode_sink_bf16.c",
+        "DeepSeek V4.1 decode attention, lean build for the decode launch only (same bytes); "
+        "banz_dsv41_runner with BANZ_DSV41_SINK_LEAN (banz/dsv41_sink_lean.hpp)",
+    ),
+    "mla_dsa_attn_decode_sink_lean_fp4.c": (
+        "mla_dsa_attn_decode_sink_bf16.c",
+        "decode attention over FP4 KV pages, lean build for the decode launch only (same bytes as the FP4 sink build); "
+        "banz_dsv41_runner with BANZ_DSV41_SINK_LEAN and BANZ_DSV41_KV_QUANT",
+    ),
     "banz_dsv41_kv_write_fp4.c": (
         "banz_dsv41_kv_write_bf16.c",
         "DeepSeek V4.1 KV write into FP4 pages; banz_dsv41_runner with BANZ_DSV41_KV_QUANT=1",
+    ),
+    "banz_grouped_mme_tile_fp4_bf16.c": (
+        "banz_grouped_mme_tile_bf16.c",
+        "tiles and merge of the matrix engine's grouped head attention over FP4 pages "
+        "(core attention/grouped_mme_attn.hpp)",
+    ),
+    "banz_grouped_mme_lines_fp4_bf16.c": (
+        "banz_grouped_mme_tile_bf16.c",
+        "the same over FP4 pages, its merge 16 heads a vector; row decoder with BANZ_CORE_DECODER_MERGE_LINES=1 "
+        "(core attention/grouped_mme_attn.hpp)",
+    ),
+    "banz_grouped_mme_pairs_fp4_bf16.c": (
+        "banz_grouped_mme_tile_bf16.c",
+        "key tiles as pairs of rows for whole prompt pieces on the matrix engine over FP4 pages "
+        "(core attention/piece_mme_attn.hpp)",
+    ),
+    "banz_ring_attn_fp4_bf16.c": (
+        "banz_ring_attn_f8_bf16.c",
+        "decode attention of grouped heads of 128 over FP4 pages, window ring or full context; row decoder "
+        "(core/decoder)",
     ),
     "banz_dsv4_kv_gather_fp4.c": (
         "banz_dsv4_kv_gather_bf16.c",
@@ -449,6 +631,11 @@ RUNNER_VARIANT_KERNELS: Dict[str, Tuple[str, str]] = {
         "banz_splitkv_int4_attn_bf16.c",
         "GLM-only split-KV INT4 attention build (D=512, shared latent K==V, 4 token turbo run); "
         "banz_glm53_runner loads it when BANZ_GLM_SKV_TURBO is on",
+    ),
+    "banz_splitkv_int4_attn_dense_bf16.c": (
+        "banz_splitkv_int4_attn_bf16.c",
+        "split-KV INT4 attention that reads eight keys at a time (D=256, 4 query heads a box, one scale a row, swizzled); "
+        "banz_qwen4_tp_runner loads it with --splitkv-elf beside BANZ_CORE_KEY_SPLIT",
     ),
     "banz_mme_flash_stage_i4_bf16.c": (
         "banz_mme_prefill_flash_bf16.c",
@@ -570,6 +757,111 @@ RUNNER_VARIANT_KERNELS: Dict[str, Tuple[str, str]] = {
         "banz_moe_mme_ops_bf16.c",
         "Q4.30/Q4.32 0-ULP 2-row pipelined L2-cached (no SW_L0CS) 2048B-burst MoE gather kernel; banz_qwen4_runner only",
     ),
+    "banz_dsv4_mxfp4_unpack_sram_f8_slut.c": (
+        "banz_dsv4_mxfp4_unpack_sram_f8_fast_swz.c",
+        "Scaled-LUT SWZ-0x100 MXFP4 CompactMoE SRAM unpacker (same ABI and bytes); "
+        "banz_dsv41_runner loads it when BANZ_DSV41_CM_UNPACK_SLUT=1",
+    ),
+    "banz_mme_prefill_flash_sink_v16_bf16.c": (
+        "banz_mme_prefill_flash_sink_bf16.c",
+        "DeepSeek V4.1 attention merge with refused 16-row groups in vector form (same bytes, no scalar "
+        "reads in the general path); a release swaps it in as banz_mme_prefill_flash_sink_bf16.o",
+    ),
+    "banz_mme_prefill_flash_sink_r4_bf16.c": (
+        "banz_mme_prefill_flash_sink_bf16.c",
+        "core attention merge: the live build plus four rows at a time on D=256 (kernels/common/banz_merge_rows4.h, "
+        "same bytes); the merge of a prompt attention kernel that has none, loaded beside it",
+    ),
+    "banz_mme_dsa_softmax_quad_bf16.c": (
+        "banz_mme_dsa_softmax_bf16.c",
+        "Bitmask softmax 4 heads a pass (the live file built with DSA_SM_QUAD 1, same ABI and bytes); every "
+        "loader of the live softmax takes it when BANZ_ATTN_SOFTMAX4=1 (engine/include/banz/attn_softmax4.hpp)",
+    ),
+    "banz_mme_dsa_softmax_deal_bf16.c": (
+        "banz_mme_dsa_softmax_bf16.c",
+        "core attention softmax with its rows dealt over the cores in groups of 8 (own main, member count in the flags, "
+        "same output bytes), mask by scalar reads; card bench only (tools/banz_core_softmax_mask_probe.cpp)",
+    ),
+    "banz_mme_dsa_softmax_deal_vmask_bf16.c": (
+        "banz_mme_dsa_softmax_bf16.c",
+        "the dealt core attention softmax with its mask read as vectors and a word of step kinds a query row (tensor t4, "
+        "same output bytes); the prompt chain loads it when BANZ_CORE_ATTN_DEAL=1 "
+        "(engine/include/banz/core/attention/softmax_deal.hpp)",
+    ),
+    "banz_dsv41_cm_mid_ahead_bf16.c": (
+        "banz_moe_mme_ops_bf16.c",
+        "ds8u CompactMoE fused mid body, loads ahead (BANZ_DSV41_CM_MID_AHEAD=1)",
+    ),
+    "banz_dsv41_cm_mid_inline_bf16.c": (
+        "banz_moe_mme_ops_bf16.c",
+        "ds8u CompactMoE fused mid body, inline (BANZ_DSV41_CM_MID_AHEAD=2)",
+    ),
+    "banz_dsv4_bf16_to_f8_row_v2.c": (
+        "banz_dsv4_bf16_to_f8_row.c",
+        "v2: rescale fast rows above 48 rows, quant on the live loops, under 64 KiB (same bytes)",
+    ),
+    "banz_key_list_emit_i32.c": (
+        "banz_dsv41_idx_emit_i32.c",
+        "key list emit, short entry path a value form (kernels/common/banz_key_list_emit.h, same bytes); loaded through "
+        "BANZ_TPC_VARIANTS=banz_dsv41_idx_emit_i32:banz_key_list_emit_i32",
+    ),
+    "fp8_fake_quant_b32_bf16_v2.c": (
+        "fp8_fake_quant_b32_bf16.c",
+        "block grid and FP8 emit in BF16, two rows a trip (kernels/common/banz_block_grid.h, same bytes); loaded through "
+        "BANZ_TPC_VARIANTS=fp8_fake_quant_b32_bf16:fp8_fake_quant_b32_bf16_v2",
+    ),
+    "banz_key_score_reduce_bf16.c": (
+        "banz_dsv41_idx_mme_reduce_bf16.c",
+        "key score reduce, 4 heads in flight a group and branch free row weights (same bytes); loaded through "
+        "BANZ_TPC_VARIANTS=banz_dsv41_idx_mme_reduce_bf16:banz_key_score_reduce_bf16",
+    ),
+    "banz_key_score_exact_bf16.c": (
+        "banz_dsv41_idx_score_bf16.c",
+        "decode key score with slots on the lanes, a guard sends a tile whose dots could depend on the order to the live "
+        "lane tree (same bytes); loaded through BANZ_TPC_VARIANTS=banz_dsv41_idx_score_bf16:banz_key_score_exact_bf16",
+    ),
+    "banz_dsv4_hc_norm_q32_bf16_v2.c": (
+        "banz_dsv4_hc_norm_q32_bf16.c",
+        "v2: FP8 norm and emit 4 chunks a trip, rest and 48-row q_norm live, under 64 KiB (same bytes)",
+    ),
+    "banz_hc_norm_grid_bf16.c": (
+        "banz_dsv4_hc_norm_q32_bf16.c",
+        "v2's first pass, normed row, block grid and FP8 emit in BF16 (kernels/common/banz_hc_norm_grid.h, same bytes); "
+        "loaded through BANZ_TPC_VARIANTS=banz_dsv4_hc_norm_q32_bf16:banz_hc_norm_grid_bf16",
+    ),
+    "mhc_ms_post_bf16_v2.c": (
+        "mhc_ms_post_bf16.c",
+        "dssplit v2: mode 3 sub-op 0 peeled tile loop above 48 tokens (same bytes); a release swaps it in",
+    ),
+    "banz_dsv4_mxfp4_unpack_sram_f8_slut_lu.c": (
+        "banz_dsv4_mxfp4_unpack_sram_f8_fast_swz.c",
+        "CompactMoE unpack, nibble split in the load unit, K permuted in each 256 tile (BANZ_DSV41_CM_SLUT_LU=1)",
+    ),
+    "banz_dsv4_mxfp4_unpack_sram_f8_slut_ccv.c": (
+        "banz_dsv4_mxfp4_unpack_sram_f8_fast_swz.c",
+        "CompactMoE scaled-LUT unpack, column scale code by one vector read (same ABI and bytes); "
+        "banz_dsv41_runner loads it when BANZ_DSV41_CM_UNPACK_CCV=1 beside BANZ_DSV41_CM_UNPACK_SLUT=1",
+    ),
+    "banz_moe_mme_ops_kperm_bf16.c": (
+        "banz_moe_mme_ops_bf16.c",
+        "CompactMoE gather and mid, FP8 rows in the SLUT_LU K order (BANZ_DSV41_CM_SLUT_LU=1)",
+    ),
+    "banz_dsv41_cm_mid_ahead_kperm_bf16.c": (
+        "banz_moe_mme_ops_bf16.c",
+        "CompactMoE fused mid body ahead, FP8 rows in the SLUT_LU K order (BANZ_DSV41_CM_SLUT_LU=1)",
+    ),
+    "banz_dsv41_cm_mid_inline_kperm_bf16.c": (
+        "banz_moe_mme_ops_bf16.c",
+        "CompactMoE fused mid body inline, FP8 rows in the SLUT_LU K order (BANZ_DSV41_CM_SLUT_LU=1)",
+    ),
+    "banz_dsv4_bf16_to_f8_row_kperm.c": (
+        "banz_dsv4_bf16_to_f8_row.c",
+        "CompactMoE row quant, FP8 rows in the SLUT_LU K order, tails NaN (BANZ_DSV41_CM_SLUT_LU=1)",
+    ),
+    "banz_moe_mme_ops_bf16_v2.c": (
+        "banz_moe_mme_ops_bf16.c",
+        "dssplit v2: modes 7 and 2 two chunks a trip above 48 slots (same bytes); a release swaps it in",
+    ),
 }
 
 # Queued standalone `.c` kernels: EMPTY since `gdn_recurrent.c` and `sigmoid_mul_bf16.c`
@@ -667,6 +959,9 @@ ACCEPTED_LEVERS_QWEN4_TP1: FrozenSet[str] = CANONICAL_LEVERS_76 | frozenset({
     # v1.10 serving levers (tools/banz_qwen4_runner.cpp EngineLevers::set_kv)
     "chain_slab_mib", "df2_yield_to_prefix", "fair_mixed_steps", "mixed_piggyback_tokens",
     "prefill_shortest_first", "wy_pool_headroom_mib",
+    # round 14 serving keys (tools/banz_qwen4_runner.cpp EngineLevers::set_kv)
+    "batched_dflash2_max_b", "fused_spec_any_slot", "fused_spec_sampled", "mixed_keep_df2", "row_sampler",
+    "row_sampler_oracle", "wy_one_plan",
 })
 
 ACCEPTED_LEVERS_QWEN4_TP: FrozenSet[str] = CANONICAL_LEVERS_76 | frozenset({
@@ -736,6 +1031,7 @@ ACCEPTED_LEVERS_UNIFIED: FrozenSet[str] = CANONICAL_LEVERS_76 | CANONICAL_EXPERI
 
 # Audited Day-1 DeepSeek V4.1 / MLA+Engram serving environment levers.
 # Entries with `opt_in_only=True` default to "0" and are ready to enable with `opt_in_value` ("1").
+# Entries with `refused` are refused at boot; never offered, the reason names the web row.
 DAY1_DSV41_ENV_LEVERS: Dict[str, Dict[str, Any]] = {
     "BANZ_DSV41_CONC_PREFILL_BUDGET": {
         "default": "512", "opt_in_only": False,
@@ -758,8 +1054,9 @@ DAY1_DSV41_ENV_LEVERS: Dict[str, Dict[str, Any]] = {
         "description": "Maximum concurrent MTP speculative decode slots (raised from 8 to 24)",
     },
     "BANZ_DSV41_MTP_TREE": {
-        "default": "0", "opt_in_only": True, "opt_in_value": "1",
-        "description": "Enable single-user confidence-guided speculative tree drafting inside b=8 (depth-0/depth-1 branching)",
+        "default": "0", "opt_in_only": False,
+        "refused": "the boot refuses it (parse_nextn, ds1treeoff f7b1b8f): the session step draft tree pools rejected branch rows into the compressed keys at a block border (web GW_DSV41_TREE_BORDER_FAULT); the direct chain tree replaces it",
+        "description": "Single-user confidence-guided speculative tree drafting inside b=8 (depth-0/depth-1 branching)",
     },
     "BANZ_DSV41_MTP_TREE_SPLIT_P": {
         "default": "0.65", "opt_in_only": True, "opt_in_value": "0.65",
@@ -1105,14 +1402,6 @@ DAY1_DSV41_ENV_LEVERS: Dict[str, Dict[str, Any]] = {
         "default": "1", "opt_in_only": True, "opt_in_value": "1",
         "description": "Fuse cold expert w1+w3 MXFP4->FP8 SRAM unpack into one 24-TPC mode 3 launch (-1,080 launches/step on b=96, -2,040 on b=2048)",
     },
-    "BANZ_DSV41_COMPACT_MOE_ARC_WAVE": {
-        "default": "0", "opt_in_only": True, "opt_in_value": "1",
-        "description": "Persistent Template ECB Wave-Loop (24.1x faster host MoE patch on stock SCAL) + ARC v17 ABI v5 auto-upgrade when present",
-    },
-    "BANZ_DSV41_COMPACT_MOE_ONCHIP_PATCH": {
-        "default": "0", "opt_in_only": True, "opt_in_value": "1",
-        "description": "Enable on-chip TPC banz_patch_mme_ecb pass for CompactMoE template ECB patching (0=host AVX-512/AVX2 streaming)",
-    },
     "BANZ_DSV41_COMPACT_MOE_SMALL_M8": {
         "default": "0", "opt_in_only": True, "opt_in_value": "1",
         "description": "Enable M=4 small-expert Tight-M sub-bucket, M_exp<=8 cap, and k_up=2/4 zero-gap kickoff on rows<=96 (-25% packed rows on b=96)",
@@ -1132,18 +1421,6 @@ DAY1_DSV41_ENV_LEVERS: Dict[str, Dict[str, Any]] = {
     "BANZ_DSV41_HC_MIXES_FUSE_MS_POST": {
         "default": "1", "opt_in_only": True, "opt_in_value": "1",
         "description": "Upgrade immediate mhc_ms_post_bf16 producers (rows >= 1) to mode=3 (P6-15 fused ms_out), eliminating 77/80 mhc_ms_bf16 launches & 6.4 GiB HBM re-reads",
-    },
-    "BANZ_DSV41_HC_MIXES_SUPER_POST_NORM": {
-        "default": "0", "opt_in_only": True, "opt_in_value": "0",
-        "description": "Experimental Post-to-Next-Pre Super-Kernel (keep 0: reads next-sublayer pre before dynamic hc_mixes+Sinkhorn updates it; use FUSE_MS_POST=1 instead)",
-    },
-    "BANZ_DSV41_HC_MIXES_SUPER_MIN_ROWS": {
-        "default": "1", "opt_in_only": True, "opt_in_value": "1",
-        "description": "Minimum row bucket for Post-to-Next-Pre Super-Kernel activation (range 1..4096)",
-    },
-    "BANZ_DSV41_HC_MIXES_SUPER_FUSE_Q_SINK": {
-        "default": "1", "opt_in_only": True, "opt_in_value": "1",
-        "description": "Fuse absorbed mhc_pre_attn_collapse Sinkhorn into mla_q_norm (flags |= 16) when Super-Kernel is active",
     },
     "BANZ_DSV41_ROCE_FUSED_REDUCE": {
         "default": "1", "opt_in_only": True, "opt_in_value": "1",
@@ -1165,17 +1442,9 @@ DAY1_DSV41_ENV_LEVERS: Dict[str, Dict[str, Any]] = {
         "default": "0", "opt_in_only": True, "opt_in_value": "1",
         "description": "Single-loop 3-OP SRAM pipelined MoE (keeps gu & act in SRAM, overlaps w2 MME with next-expert unpack_w13 on b=6..96)",
     },
-    "BANZ_DSV41_COMPACT_MOE_DECODE_WAVE": {
-        "default": "1", "opt_in_only": True, "opt_in_value": "1",
-        "description": "Enable Persistent Template ECB Wave-Loop (Path A) on small-batch decode (rows<=128) to cut CompactMoE host ECB compile from ~5 ms to <1.5 ms",
-    },
     "BANZ_DSV41_FAST_SHM_AR_MAX_BYTES": {
         "default": "0", "opt_in_only": True, "opt_in_value": "131072",
         "description": "Byte ceiling for Lock-Free AVX-512 PCIe-SHM Fast AllReduce on small decode buckets (e.g. 131072 puts b<=6 on ~18 us PCIe-SHM instead of RoCE)",
-    },
-    "BANZ_DSV41_DENSE_FP8_FFN_DUAL_F8": {
-        "default": "0", "opt_in_only": True, "opt_in_value": "1",
-        "description": "Dual-emit FP8_143 + FP32 row_scale to trailing T12 inside mhc_pre_ffn_collapse alongside BF16 out_q (-40 shared_up quant launches/step)",
     },
     "BANZ_PREFIX_TOK_CACHE": {
         "default": "1", "opt_in_only": True, "opt_in_value": "1",
@@ -1192,30 +1461,6 @@ DAY1_DSV41_ENV_LEVERS: Dict[str, Dict[str, Any]] = {
     "BANZ_DSV41_MME_ATTN_DONOR_ECB_PATCH": {
         "default": "1", "opt_in_only": True, "opt_in_value": "1",
         "description": "Compiled Donor Static ECB binary VA patcher for BF16 MME FlashAttention reader layers (67x faster reader dispatch, -35 to -50 ms on 8K prefill)",
-    },
-    "BANZ_DSV41_CP4_PREFILL": {
-        "default": "0", "opt_in_only": True, "opt_in_value": "1",
-        "description": "Enable 4-way Context-Parallel (CP4) long-prompt prefill on TP4 (splits 8K+ prompts 2K/card in FP8, <3.8 GiB/card, 0 attention AllReduces)",
-    },
-    "BANZ_DSV41_CP4_MIN_TOKENS": {
-        "default": "4096", "opt_in_only": True, "opt_in_value": "4096",
-        "description": "Minimum contiguous uncached single-slot prefill tokens to trigger CP4 prefill (range 256..131072)",
-    },
-    "BANZ_DSV41_CP4_SLICE_ROWS": {
-        "default": "512", "opt_in_only": True, "opt_in_value": "512",
-        "description": "Per-rank CP4 prefill attention/FFN slice height R (allowed 128, 256, 512, 1024)",
-    },
-    "BANZ_DSV41_CP4_OVERLAP_UNPACK": {
-        "default": "1", "opt_in_only": True, "opt_in_value": "1",
-        "description": "Overlap CP4 weight gather/unpack with compute on TP4 prefill",
-    },
-    "BANZ_DSV41_CP4_TRACE_LAYER": {
-        "default": "-1", "opt_in_only": True, "opt_in_value": "-1",
-        "description": "Diagnostic layer index for CP4 prefill per-op trace logging (-1 disables)",
-    },
-    "BANZ_DSV41_CP4_TRACE_SPLIT": {
-        "default": "0", "opt_in_only": True, "opt_in_value": "1",
-        "description": "Split CP4 traced layer indexer sub-steps into synchronous chains for diagnostics",
     },
     "BANZ_DSV41_FANOUT_SPIN_US": {
         "default": "0", "opt_in_only": True, "opt_in_value": "0",
@@ -1252,10 +1497,6 @@ DAY1_DSV41_ENV_LEVERS: Dict[str, Dict[str, Any]] = {
     "BANZ_DSV41_DIRECT_DECODE_HOOK_STAGE": {
         "default": "", "opt_in_only": True,
         "description": "Direct decode hook stage. Leave unset for the runner default.",
-    },
-    "BANZ_DSV41_DIRECT_DECODE_PCIE_IO": {
-        "default": "0", "opt_in_only": True, "opt_in_value": "1",
-        "description": "Opt-in direct TPC PCIe map_host I/O for DirectDecodeEngine (default 0 keeps all TPC I/O on HBM with RoCE and PDMA D2H)",
     },
     "BANZ_ONDEV_SPEC_LOOP": {
         "default": "0", "opt_in_only": True, "opt_in_value": "1",
@@ -1318,8 +1559,9 @@ DAY1_DSV41_ENV_LEVERS: Dict[str, Dict[str, Any]] = {
         "description": "Isolate SuffixDrafter trie and 4-grams strictly per chat_id (wiped on forget_chat so prose chats never cross-pollute)",
     },
     "BANZ_DSV41_MTP_TREE_MAX_ROWS": {
-        "default": "6", "opt_in_only": True, "opt_in_value": "6",
-        "description": "Maximum total verify rows for BANZ_DSV41_MTP_TREE=1 (6=in-bucket b=6 3+2/1+2+2 tree; 8=opt-in b=8 4+3 tree)",
+        "default": "", "opt_in_only": False,
+        "refused": "set at all, the boot refuses it (parse_nextn, ds1treeoff f7b1b8f): the session step draft tree pools rejected branch rows into the compressed keys at a block border (web GW_DSV41_TREE_BORDER_FAULT); the direct chain tree replaces it",
+        "description": "Maximum total verify rows of the refused BANZ_DSV41_MTP_TREE (6=b=6 3+2/1+2+2 tree; 8=b=8 4+3 tree)",
     },
     "BANZ_DSV41_MME_ATTN_DEEP_KS": {
         "default": "1", "opt_in_only": True, "opt_in_value": "1",
@@ -1349,29 +1591,9 @@ DAY1_DSV41_ENV_LEVERS: Dict[str, Dict[str, Any]] = {
         "default": "0", "opt_in_only": True, "opt_in_value": "0",
         "description": "Chunk row count for double-buffered async PDMA logits readback (0=auto >=1.5 MiB / 13 rows)",
     },
-    "BANZ_DSV41_EPLB_REBALANCE_INTERVAL": {
-        "default": "0", "opt_in_only": True, "opt_in_value": "0",
-        "description": "Steps between EPLB expert rebalances (0=one-shot after warmup for zero periodic 460 ms stalls)",
-    },
-    "BANZ_DSV41_EPLB_WARMUP_STEPS": {
-        "default": "1", "opt_in_only": True, "opt_in_value": "1",
-        "description": "Minimum completed steps before initial one-shot EPLB replica install",
-    },
     "BANZ_DSV41_COMPACT_MOE_KICKOFF_E": {
         "default": "auto", "opt_in_only": True, "opt_in_value": "auto",
         "description": "2-stage kickoff async pipelining in CompactMoE (auto=16-expert kickoff + overlapped tail compile, 0=monolithic)",
-    },
-    "BANZ_DSV41_MHC_PRE_FUSED": {
-        "default": "0", "opt_in_only": True, "opt_in_value": "0",
-        "description": "Opt-in fused 3-in-1 mHC pre-layer kernel (keep 0: non-coherent TPC L1D partial stores on dim0=T)",
-    },
-    "BANZ_DSV41_MHC_PRE_FUSED_MIN_ROWS": {
-        "default": "1", "opt_in_only": True, "opt_in_value": "1",
-        "description": "Minimum row bucket for fused 3-in-1 mhc_pre TPC kernel",
-    },
-    "BANZ_DSV41_MHC_PRE_FUSED_MAX_ROWS": {
-        "default": "128", "opt_in_only": True, "opt_in_value": "128",
-        "description": "Maximum row bucket for fused 3-in-1 mhc_pre TPC kernel (larger buckets use MME hc_mixes)",
     },
     "BANZ_DSV41_MME_ATTN_DEEP_BQ": {
         "default": "auto", "opt_in_only": True, "opt_in_value": "auto",
@@ -1388,10 +1610,6 @@ DAY1_DSV41_ENV_LEVERS: Dict[str, Dict[str, Any]] = {
     "BANZ_DSV41_MME_ATTN_ASYNC_LAUNCH": {
         "default": "0", "opt_in_only": True, "opt_in_value": "1",
         "description": "Background async reader pre-patching and lowered 1 MiB / 4-qc sharded pipe_d2h overlap for MME FlashAttention",
-    },
-    "BANZ_DSV41_SWARM_PREFIX_SHARE": {
-        "default": "0", "opt_in_only": True, "opt_in_value": "1",
-        "description": "Enable zero-copy reference-counted shared physical KV prefix blocks with Copy-on-Write partial tail across concurrent slots",
     },
     "BANZ_DSV41_CASCADE_PREFIX_ATTN": {
         "default": "0", "opt_in_only": True, "opt_in_value": "1",
@@ -1434,8 +1652,8 @@ DAY1_DSV41_ENV_LEVERS: Dict[str, Dict[str, Any]] = {
         "description": "Opt-in enable_tpc_icache_prefetch on mme_attn chains",
     },
     "BANZ_ENGRAM_RESIDENCY": {
-        "default": "off", "opt_in_only": True, "opt_in_value": "keeper",
-        "description": "Persistent host-RAM Engram table residency policy (off, prewarm, mlock, keeper)",
+        "default": "off", "opt_in_only": True, "opt_in_value": "mlock",
+        "description": "mlock pins the warmed Engram table in host RAM; off, prewarm and keeper warm it alone",
     },
     "BANZ_ENGRAM_RESERVE_GIB": {
         "default": "32", "opt_in_only": True, "opt_in_value": "32",
@@ -1452,26 +1670,6 @@ DAY1_DSV41_ENV_LEVERS: Dict[str, Dict[str, Any]] = {
     "BANZ_SHORT_TAIL_COALESCE_US": {
         "default": "500", "opt_in_only": True, "opt_in_value": "500",
         "description": "Coalescing window in microseconds for short-tail warm-prefix batch prefill",
-    },
-    "BANZ_DSV41_DIRECT_MTP": {
-        "default": "0", "opt_in_only": True, "opt_in_value": "1",
-        "description": "Enable unbroken-chain 1-layer Direct-SCAL MTP drafter on TP4 (Host-ECB patching, BF16 MLA)",
-    },
-    "BANZ_DSV41_DIRECT_MTP_MAX_ROWS": {
-        "default": "24", "opt_in_only": True, "opt_in_value": "24",
-        "description": "Maximum padded row bucket eligible for BANZ_DSV41_DIRECT_MTP (clamped 1..24)",
-    },
-    "BANZ_DSV41_CP4_DIRECT_CHAIN": {
-        "default": "0", "opt_in_only": True, "opt_in_value": "1",
-        "description": "Enable unbroken-chain Direct-SCAL per-layer executor inside CP4 prefill (strict BF16 MME, <=47 MiB SRAM)",
-    },
-    "BANZ_DSV41_TP4_MOE": {
-        "default": "0", "opt_in_only": True, "opt_in_value": "1",
-        "description": "Enable TP4 intermediate-sharded MoE (384x576) for low-latency small-batch decode",
-    },
-    "BANZ_DSV41_TP4_MOE_MAX_ROWS": {
-        "default": "8", "opt_in_only": True, "opt_in_value": "8",
-        "description": "Maximum decode row count eligible for BANZ_DSV41_TP4_MOE before handing back to EP4 (clamped 1..16)",
     },
     "BANZ_UNIFIED_KV_POOL": {
         "default": "0", "opt_in_only": True, "opt_in_value": "1",
@@ -1513,7 +1711,7 @@ DAY1_QWEN4_ENV_DEFAULTS: Dict[str, str] = {
     "BANZ_BATCHED_DFLASH2_MAX_B": "2",
 }
 
-RUNNER_BIN_DIR = "/mnt/fastmodels/banz-f1/build/bin"
+RUNNER_BIN_DIR = "/opt/banz-f1/build/bin"
 UNIFIED_RUNNER_NAME = "banz_unified_runner"
 # Dedicated runners compile their model's dims in, so each one routes only the model it was built for:
 # (binary, reference spec in models/, needs the MLA or KDA family, lowest TP, highest TP).
@@ -1582,7 +1780,7 @@ PROVEN_NOGO_LEVERS: Dict[str, Dict[str, Any]] = {
     },
     "mme_attn_fast_f8": {
         "value": False, "scope": "runner_q_shared", "tier": "nogo",
-        "receipt": "OPUS_VET_P7_QWEN4.md",
+        "receipt": "review-receipt.md",
         "reason": "Rejected fail-closed in runner set_kv.",
     },
     "mme_prefill_flash_sm1p": {
@@ -1627,7 +1825,7 @@ PROVEN_NOGO_LEVERS: Dict[str, Dict[str, Any]] = {
     },
     "swz_f8": {
         "value": False, "scope": "runner_q_shared", "tier": "nogo",
-        "receipt": "OPUS_VET_P7_PERF_INQUISITOR.md (P0-2)",
+        "receipt": "review-receipt.md (P0-2)",
         "reason": "Corrupts decode when prepared_chain=off (cos=0.721); loses 98.0 vs 109.1 t/s even when on.",
     },
     "mme_prefill_flash_fp8": {
@@ -1637,12 +1835,12 @@ PROVEN_NOGO_LEVERS: Dict[str, Dict[str, Any]] = {
     },
     "sub4_weight_unpack": {
         "value": "off", "scope": "canonical", "tier": "policy_lock",
-        "receipt": "OPUS_VET_P5_HUB_AND_REG.md (P1-1)",
+        "receipt": "review-receipt.md (P1-1)",
         "reason": "Permanent full-FP8 weight policy lock (experimental; requires explicit opt-in).",
     },
     "fp6_weight_unpack": {
         "value": "off", "scope": "canonical", "tier": "policy_lock",
-        "receipt": "OPUS_VET_P5_HUB_AND_REG.md (P1-1)",
+        "receipt": "review-receipt.md (P1-1)",
         "reason": "Permanent full-FP8 weight policy lock (experimental; requires explicit opt-in).",
     },
     "mhc_sink_norm_f8": {
@@ -2086,10 +2284,13 @@ def _build_norm_config(
     use_gemma_norm = bool(text_cfg.get("use_gemma_norm", False)) or is_gemma_family
     norm_type = "GemmaRMSNorm" if use_gemma_norm else "RMSNorm"
     norm_eps = float(text_cfg.get("rms_norm_eps", text_cfg.get("layer_norm_eps", 1e-6)))
-    norm_placement = "pre_and_post" if is_gemma_family else "pre"
-    qk_norm = bool(text_cfg.get("use_qk_norm", False)) or (arch_family in ("gemma", "gemma4", "minimax")) or any(
-        ".q_norm." in k or ".k_norm." in k for k in weight_keys[:3000]
-    )
+    post_block_norms = any(".post_feedforward_layernorm." in k or ".pre_feedforward_layernorm." in k
+                           for k in weight_keys[:3000])
+    norm_placement = "pre_and_post" if (is_gemma_family or post_block_norms) else "pre"
+    qk_norm_weights = any(".q_norm." in k or ".k_norm." in k for k in weight_keys[:3000])
+    weightless_qk = text_cfg.get("qk_scale_factor") is not None and not qk_norm_weights
+    qk_norm = (bool(text_cfg.get("use_qk_norm", False)) or (arch_family in ("gemma", "gemma4", "minimax"))
+               or qk_norm_weights or weightless_qk)
     qk_norm_type = str(text_cfg.get("qk_norm_type", "per_head" if qk_norm else "none"))
     if qk_norm_type not in ("none", "per_head", "per_dim"):
         qk_norm_type = "per_head" if qk_norm else "none"
@@ -2100,6 +2301,10 @@ def _build_norm_config(
         "qk_norm": qk_norm,
         "qk_norm_type": qk_norm_type,
     }
+    if weightless_qk:  # q and k normed a head without a weight, then q times qk_scale_factor (query_scale)
+        norm_dim.update({"qk_norm_type": "per_head_no_weight", "qk_norm_eps": norm_eps})
+    if text_cfg.get("post_norm_eps") is not None:
+        norm_dim["post_eps"] = float(text_cfg["post_norm_eps"])
     return (norm_dim, use_gemma_norm, qk_norm)
 
 
@@ -2262,13 +2467,14 @@ def _build_rope_config(
         partial_rf = float(raw_partial_rf if raw_partial_rf is not None else 1.0)
         raw_rdim = text_cfg.get("rotary_dim") if text_cfg.get("rotary_dim") is not None else rope_params.get("rotary_dim")
         rotary_dim = int(raw_rdim) if raw_rdim is not None else int(round((head_dim or 128) * partial_rf))
-    rope_interleaved = bool(
-        text_cfg.get(
-            "indexer_rope_interleave",
-            rope_params.get("mrope_interleaved", rope_params.get("interleaved", is_mla)),
-        )
-    )
-    rope_dict: Dict[str, Any] = {"enabled": rope_enabled, "rotary_dim": rotary_dim, "interleaved": rope_interleaved}
+    # Which two values of a head turn together. Not mrope_interleaved: that orders the time, height and width
+    # frequencies of an image position, its models turn halves (rotate_half).
+    # No key says it: the field stays out and banz_forge_open.py asks.
+    rope_interleaved = text_cfg.get(
+        "indexer_rope_interleave", text_cfg.get("rope_interleave", rope_params.get("interleaved")))
+    rope_dict: Dict[str, Any] = {"enabled": rope_enabled, "rotary_dim": rotary_dim}
+    if rope_interleaved is not None:
+        rope_dict["interleaved"] = bool(rope_interleaved)
     if rope_enabled:
         rope_dict["theta"] = rope_theta
         if raw_partial_rf is not None:
@@ -2297,6 +2503,27 @@ def _select_attn_kind(
     if sliding_window > 0 and all_sliding:
         return "Sliding"
     return "Causal"
+
+
+def _layer_rope_theta(text_cfg: Dict[str, Any], num_layers: int, theta: float) -> Optional[List[float]]:
+    """Rope theta a layer: a `layer_rope_theta` list (one theta a layer, 0 = no position encoding), else from
+    `no_rope_layers` (one flag a layer, 1 = rotate, 0 = none), else None (every layer then uses `rope.theta`)."""
+    listed = text_cfg.get("layer_rope_theta")
+    if listed is not None:
+        if not isinstance(listed, list) or len(listed) != num_layers:
+            got = len(listed) if isinstance(listed, list) else type(listed).__name__
+            raise ValueError(f"layer_rope_theta: want one theta for each of {num_layers} layers, got {got}")
+        values = [float(t) for t in listed]
+        if any(not math.isfinite(t) or t < 0.0 for t in values):
+            raise ValueError(f"layer_rope_theta: every theta must be a finite value >= 0, got {values}")
+        return values
+    flags = text_cfg.get("no_rope_layers")
+    if flags is None:
+        return None
+    if not isinstance(flags, list) or len(flags) != num_layers:
+        got = len(flags) if isinstance(flags, list) else type(flags).__name__
+        raise ValueError(f"no_rope_layers: want one flag for each of {num_layers} layers, got {got}")
+    return [theta if int(flag) else 0.0 for flag in flags]
 
 
 def _build_attention_dim(
@@ -2334,7 +2561,9 @@ def _build_attention_dim(
         all_sliding=(len(sched["sliding_layers"]) == len(sched["attention_layers"])),
     )
     rope_dict = _build_rope_config(text_cfg, is_mla, qk_rope_hd, head_dim, mla_use_nope=mla_use_nope)
-    has_attn_gate = bool(text_cfg.get("attention_output_gate", False))
+    # A gate weight a layer ([heads x head_dim, hidden]) is the gate a query channel even when the config is silent.
+    has_attn_gate = bool(text_cfg.get("attention_output_gate", False)) or any(
+        ".self_attn.gate_proj." in k for k in weight_keys[:3000])
     attn_dim: Dict[str, Any] = {
         "kind": attn_kind,
         "num_attention_heads": num_attn_heads,
@@ -2345,8 +2574,8 @@ def _build_attention_dim(
         "rope": rope_dict,
         "sparse_indexer": sparse_indexer,
     }
-    if has_attn_gate:
-        attn_dim["output_gate_type"] = str(text_cfg.get("output_gate_type", "sigmoid"))
+    if has_attn_gate and text_cfg.get("output_gate_type") is not None:  # else asked by banz_forge_open.py
+        attn_dim["output_gate_type"] = str(text_cfg["output_gate_type"])
     if is_mla:
         attn_dim.update({
             "q_lora_rank": int(text_cfg.get("q_lora_rank", 0) or 0),
@@ -2358,6 +2587,11 @@ def _build_attention_dim(
         })
     if sliding_window > 0:
         attn_dim["sliding_window_size"] = sliding_window
+    layer_theta = _layer_rope_theta(text_cfg, num_layers, float(rope_dict.get("theta", 0.0)))
+    if layer_theta is not None:
+        attn_dim["layer_rope_theta"] = layer_theta
+    if text_cfg.get("qk_scale_factor") is not None:  # q times this after its norm; 1 / sqrt(head_dim) stays
+        attn_dim["query_scale"] = float(text_cfg["qk_scale_factor"])
     raw_attn_cap = text_cfg.get("attn_logit_softcapping")
     if raw_attn_cap is None:
         raw_attn_cap = text_cfg.get("attn_logit_softcap")
@@ -2720,6 +2954,8 @@ def _build_arch_block(
         raw_final_cap = text_cfg.get("final_logit_softcap")
     if raw_final_cap is not None and float(raw_final_cap) > 0.0:
         arch_block["final_logit_softcap"] = float(raw_final_cap)
+    if text_cfg.get("output_multiplier") is not None:  # head output times this, before the cap
+        arch_block["final_logit_multiplier"] = float(text_cfg["output_multiplier"])
     return arch_block
 
 
@@ -2731,9 +2967,11 @@ def _attach_spec_levers(
     is_mla: bool,
     is_kda_spec: bool,
 ) -> None:
-    """Auto-embed architecture-driven levers and TP runner bags into `spec`."""
+    """Auto-embed architecture-driven levers, and the runner bags of a model that has a dedicated runner, into `spec`."""
     rec_profile = recommend_lever_profile(spec, tp=default_tp)
     spec["levers"] = dict(rec_profile["levers"])
+    if not _has_dedicated_runner(spec, supported_tp, attn_family=is_mla or is_kda_spec):
+        return  # only the dedicated runners read runner levers; a key nobody reads fails a strict compile
     if (not is_mla) and (not is_kda_spec) and (1 in supported_tp) and any(t >= 2 for t in supported_tp):
         # Keep shared `runner_levers` accepted by BOTH TP1 and multi-card TP runners; put TP1-only
         # promoted flags in `tp1_runner_levers` so `banz_qwen4_tp_runner` never rejects unknown keys.
@@ -2904,6 +3142,7 @@ def build_model_spec(
     }
     spec = forge_layouts.apply(spec, root_cfg, text_cfg, weight_index, hf_dir, build_tp_topology)
     is_mla, supported_tp, default_tp = forge_layouts.lever_inputs(spec, is_mla)
+    forge_open.put_answers(spec, text_cfg)
     _attach_spec_levers(
         spec,
         supported_tp,
@@ -5052,6 +5291,12 @@ def _select_runner_binary_hint(spec: Dict[str, Any], is_mla: bool, is_kda: bool,
     return f"{RUNNER_BIN_DIR}/{UNIFIED_RUNNER_NAME}"
 
 
+def _has_dedicated_runner(spec: Dict[str, Any], supported_tp: Sequence[int], *, attn_family: bool) -> bool:
+    """True when a dedicated runner (the readers of `runner_levers`) was built for this model at a supported TP."""
+    return any(Path(_select_runner_binary_hint(spec, attn_family, False, int(tp))).name != UNIFIED_RUNNER_NAME
+               for tp in supported_tp)
+
+
 def _accepted_levers_for_runner(runner_bin: str) -> FrozenSet[str]:
     """Return the exact accepted `--lever` key set for a target Banz F1 runner binary."""
     base = Path(runner_bin).name
@@ -5786,7 +6031,7 @@ def recommend_lever_profile(
         "allow_experimental_reason": allow_exp_reason,
         "lm_head_fp8_143": use_lm_head_fp8,
         "lm_head_fp8_reason": lm_head_fp8_reason,
-        "mme_plan_hint": f"/mnt/fastmodels/banz-f1/build/mme_caches/{slug}_mme_tp{eff_tp}_p7.bzf1",
+        "mme_plan_hint": f"/opt/banz-f1/build/mme_caches/{slug}_mme_tp{eff_tp}_p7.bzf1",
         "mme_bucket_profile": "p7",
         "mme_p7_bucket_count": len(MME_BATCH_ROWS_P7),
         "mme_p7_notes": (
@@ -5840,9 +6085,9 @@ def recommend_lever_profile(
 
 def _common_pack_mme_tpc_args(slug: str, tp: int, plan: Dict[str, Any]) -> List[str]:
     return [
-        f"  --pack-dir /mnt/fastmodels/banz-packs/{slug}_tp{tp}",
+        f"  --pack-dir /data/banz-packs/{slug}_tp{tp}",
         f"  --mme-cache {plan['mme_plan_hint']}",
-        "  --tpc-dir /mnt/fastmodels/banz-f1/build/tpc_elfs",
+        "  --tpc-dir /opt/banz-f1/build/tpc_elfs",
     ]
 
 
@@ -5854,7 +6099,7 @@ def _unified_runner_cmd_args(slug: str, tp: int, plan: Dict[str, Any]) -> List[s
     """
     args = [
         f"  --tp {tp}",
-        f"  --model-spec /mnt/fastmodels/banz-f1/models/{slug}.json",
+        f"  --model-spec /opt/banz-f1/models/{slug}.json",
         *_common_pack_mme_tpc_args(slug, tp, plan),
         '  --context-len "${KV_TOKS}"',
         '  --max-seqs "${MAX_SEQS}"',
@@ -5912,10 +6157,10 @@ def _render_fw_v13_auto_mount_block(runner_name: str, plan: Dict[str, Any], acce
     )
     block: List[str] = [
         "# Wave-28 auto-opt: mount fw_v1.7 (ARC Turbo + WaveLoop + Even/Odd 2-MME) or fw_v1.5/v1.4/v1.3 automatically when present.",
-        'FW_V17_DIR="${BANZ_FW_V17_DIR:-/mnt/fastmodels/banz-f1/build/arc_fw/fw_v17}"',
-        'FW_V15_DIR="${BANZ_FW_V15_DIR:-/mnt/fastmodels/banz-f1/build/arc_fw/fw_v15}"',
-        'FW_V14_DIR="${BANZ_FW_V14_DIR:-/mnt/fastmodels/banz-f1/build/arc_fw/fw_v14}"',
-        'FW_V13_DIR="${BANZ_FW_V13_DIR:-/mnt/fastmodels/banz-f1/build/arc_fw/fw_v13}"',
+        'FW_V17_DIR="${BANZ_FW_V17_DIR:-/opt/banz-f1/build/arc_fw/fw_v17}"',
+        'FW_V15_DIR="${BANZ_FW_V15_DIR:-/opt/banz-f1/build/arc_fw/fw_v15}"',
+        'FW_V14_DIR="${BANZ_FW_V14_DIR:-/opt/banz-f1/build/arc_fw/fw_v14}"',
+        'FW_V13_DIR="${BANZ_FW_V13_DIR:-/opt/banz-f1/build/arc_fw/fw_v13}"',
         "FW_V13_ARGS=()",
     ]
     for kw, env_gate, dir_var, extra in branches:
@@ -5989,15 +6234,15 @@ def _render_runner_base_cmd_args(runner_name: str, slug: str, tp: int, plan: Dic
     if runner_name == "banz_qwen4_runner":
         return [
             '  --module "${MOD}"',
-            f"  --model-spec /mnt/fastmodels/banz-f1/models/{slug}.json",
-            f"  --pack /mnt/fastmodels/banz-packs/{slug}_tp1_g2fp8_nfast",
-            f"  --mme-fp8 /mnt/fastmodels/banz-f1/build/mme_caches/{slug}_mme_tp1_allfp8_p7.bzf1",
+            f"  --model-spec /opt/banz-f1/models/{slug}.json",
+            f"  --pack /data/banz-packs/{slug}_tp1_g2fp8_nfast",
+            f"  --mme-fp8 /opt/banz-f1/build/mme_caches/{slug}_mme_tp1_allfp8_p7.bzf1",
             f"  --mme-moe-cache {mme_hint}",
             f"  --mme-wy-cache {mme_hint}",
             f"  --mme-flash-cache {mme_hint}",
-            "  --mme-flash-elf /mnt/fastmodels/banz-f1/build/tpc_elfs/banz_mme_prefill_flash_bf16.o",
-            "  --tpc-dir /mnt/fastmodels/banz-f1/build/tpc_elfs",
-            "  --qwen4-tpc-dir /mnt/fastmodels/banz-f1/build/tpc_elfs",
+            "  --mme-flash-elf /opt/banz-f1/build/tpc_elfs/banz_mme_prefill_flash_bf16.o",
+            "  --tpc-dir /opt/banz-f1/build/tpc_elfs",
+            "  --qwen4-tpc-dir /opt/banz-f1/build/tpc_elfs",
             "  --moe-scale-mode sram_bf16",
             "  --skip-crc",
             '  --max-seq "${MAX_SEQ}"',
@@ -6009,16 +6254,16 @@ def _render_runner_base_cmd_args(runner_name: str, slug: str, tp: int, plan: Dic
         return [
             f"  --tp {tp}",
             '  --modules "${MODULES}"',
-            f"  --model-spec /mnt/fastmodels/banz-f1/models/{slug}.json",
-            f"  --pack /mnt/fastmodels/banz-packs/{slug}_tp{tp}_g2fp8_nfast",
+            f"  --model-spec /opt/banz-f1/models/{slug}.json",
+            f"  --pack /data/banz-packs/{slug}_tp{tp}_g2fp8_nfast",
             f"  --mme-cache {mme_hint}",
             f"  --mme-moe-cache {mme_hint}",
             f"  --mme-wy-cache {mme_hint}",
             f"  --mme-flash-cache {mme_hint}",
-            "  --mme-flash-elf /mnt/fastmodels/banz-f1/build/tpc_elfs/banz_mme_prefill_flash_bf16.o",
-            "  --roce-reduce-elf /mnt/fastmodels/banz-f1/build/tpc_elfs/banz_roce_reduce_bf16.o",
-            "  --tpc-dir /mnt/fastmodels/banz-f1/build/tpc_elfs",
-            "  --qwen4-tpc-dir /mnt/fastmodels/banz-f1/build/tpc_elfs",
+            "  --mme-flash-elf /opt/banz-f1/build/tpc_elfs/banz_mme_prefill_flash_bf16.o",
+            "  --roce-reduce-elf /opt/banz-f1/build/tpc_elfs/banz_roce_reduce_bf16.o",
+            "  --tpc-dir /opt/banz-f1/build/tpc_elfs",
+            "  --qwen4-tpc-dir /opt/banz-f1/build/tpc_elfs",
             "  --moe-scale-mode sram_bf16",
             '  --max-seq "${MAX_SEQ}"',
             "  --max-m 2048",
@@ -6031,9 +6276,9 @@ def _render_runner_base_cmd_args(runner_name: str, slug: str, tp: int, plan: Dic
         *_common_pack_mme_tpc_args(slug, tp, plan),
     ]
     if tp >= 2:
-        args.append("  --roce-reduce-elf /mnt/fastmodels/banz-f1/build/tpc_elfs/banz_roce_reduce_bf16.o")
+        args.append("  --roce-reduce-elf /opt/banz-f1/build/tpc_elfs/banz_roce_reduce_bf16.o")
     args.extend([
-        f"  --model-spec /mnt/fastmodels/banz-f1/models/{slug}.json",
+        f"  --model-spec /opt/banz-f1/models/{slug}.json",
         '  --kv-tokens "${KV_TOKS}"',
         '  --max-seqs "${MAX_SEQS}"',
         '  --max-spec-seqs "${MAX_SPEC_SEQS}"',
@@ -6184,7 +6429,7 @@ def render_deploy_wrapper_sh(spec: Dict[str, Any], plan: Dict[str, Any]) -> str:
         f"moe={bool(traits.get('moe_enabled'))} mhc={bool(traits.get('residual_mhc'))} drafter={safe_drafter}",
         "# Pure architecture-driven defaults; permanent locks: INT4 KV, full FP8 weights, reasoning_effort=high.",
         "set -euo pipefail",
-        'export LD_LIBRARY_PATH="/mnt/fastmodels/banz-f1/build/cmake:/usr/lib/habanalabs:${LD_LIBRARY_PATH:-}"',
+        'export LD_LIBRARY_PATH="/opt/banz-f1/build/cmake:/usr/lib/habanalabs:${LD_LIBRARY_PATH:-}"',
         "export SCAL_DISABLE_HOST_WAIT_LOG=1",
         'export BANZ_PREFIX_CACHE_MIB="${BANZ_PREFIX_CACHE_MIB:-4096}"',
         'export BANZ_PREFIX_L2_NVME_DIR="${BANZ_PREFIX_L2_NVME_DIR:-}"',
@@ -6201,8 +6446,8 @@ def render_deploy_wrapper_sh(spec: Dict[str, Any], plan: Dict[str, Any]) -> str:
         'export BANZ_CHAIN_HOST_SPILL="${BANZ_CHAIN_HOST_SPILL:-1}"',
         'export BANZ_DSV41_ROCE_SINGLE_LINK_BYTES="${BANZ_DSV41_ROCE_SINGLE_LINK_BYTES:-262144}"',
         "# Auto-mount 512 MiB SCAL host_shared pool when available (0 HBM cost -> 712 MiB chain pool, 0 evictions).",
-        'if [ -z "${BANZ_DSV41_SCAL_CFG:-}" ] && [ -f "/mnt/fastmodels/banz-f1/deploy/dsv41/scal-ep4-direct.json" ]; then',
-        '  export BANZ_DSV41_SCAL_CFG="/mnt/fastmodels/banz-f1/deploy/dsv41/scal-ep4-direct.json"',
+        'if [ -z "${BANZ_DSV41_SCAL_CFG:-}" ] && [ -f "/opt/banz-f1/deploy/dsv41/scal-ep4-direct.json" ]; then',
+        '  export BANZ_DSV41_SCAL_CFG="/opt/banz-f1/deploy/dsv41/scal-ep4-direct.json"',
         "fi",
         "# NO-GO env lock: keep host 4-way striped sampler (BANZ_GLM53_DEVICE_SAMPLER=1 proven slower).",
         "unset BANZ_GLM53_DEVICE_SAMPLER || true",
@@ -7274,7 +7519,7 @@ def _selftest_qwen4_and_oracle(schema_path: Path) -> Tuple[int, Dict[str, Any]]:
         and q4_spec["dimensions"]["residual"]["hc_lowrank"] == 256
         and q4_spec["dimensions"]["attention"]["sparse_indexer"]["topk_tokens"] == 2048
         and q4_spec["dimensions"]["attention"]["rope"]["rotary_dim"] == 64
-        and q4_spec["dimensions"]["attention"]["rope"]["interleaved"] is True
+        and q4_spec["dimensions"]["attention"]["rope"]["interleaved"] is False
         and q4_spec["dimensions"]["attention"]["rope"]["mrope_section"] == [11, 11, 10]
         and q4_spec["dimensions"]["recurrent"]["num_key_heads"] == 16
         and q4_spec["decode_loop"]["speculation"]["native_mtp_layers"] == 1
@@ -7285,9 +7530,9 @@ def _selftest_qwen4_and_oracle(schema_path: Path) -> Tuple[int, Dict[str, Any]]:
         print(f"  [FAIL] qwen4_inspect_heuristics errs={q4_errs}")
 
     if os.name == "nt":
-        oracle_tmp = Path("C:/AI Test/Gemini Test/Temporary/worker_b1/forge_oracle_st")
-    elif Path("/mnt/data2/Deletable Test").exists():
-        oracle_tmp = Path("/mnt/data2/Deletable Test/gemini/worker_b1/forge_oracle_st")
+        oracle_tmp = Path("./build/scratch")
+    elif Path("/opt/banz-work").exists():
+        oracle_tmp = Path("/opt/banz-work")
     else:
         import tempfile as _tf
         oracle_tmp = Path(_tf.gettempdir()) / "banz_forge_oracle_st"
@@ -7733,16 +7978,20 @@ def _cmd_inspect(args: argparse.Namespace) -> int:
         compute_fp4_weight_plan(spec, tp=int(spec.get("sharding", {}).get("default_tp", 4)))
         if args.quant in ("fp4", "mxfp4") else None
     )
+    import banz_forge_ready  # it imports this file
+    open_rows = banz_forge_ready.open_of(spec, root_cfg, widx, Path(model_dir))
     if args.out is not None:
-        _write_json_lf(args.out, forge_layouts.split_to_layouts_file(spec, args.out))
+        target = forge_open.draft_path(args.out) if open_rows else args.out
+        written = forge_open.write_spec(forge_layouts.split_to_layouts_file(spec, target), open_rows, args.out)
     if args.json:
         payload: Dict[str, Any] = {"spec": spec, "arch_family": arch_family, "schema_errors": errs, "kernel_gap": gap,
-                                   "roofline": analyze_spec_roofline(spec)}
+                                   "open": open_rows, "roofline": analyze_spec_roofline(spec)}
         if fp4_plan is not None:
             payload["fp4_weight_plan"] = fp4_plan
         print(json.dumps(payload, indent=2))
     else:
         print_inspect_report(spec, arch_family, gap, errs)
+        forge_open.print_open(open_rows)
         if fp4_plan is not None:
             print(
                 f"\n[FP4/MXFP4 SRAM Weight Plan] {fp4_plan['mxfp4_total_gib']:.2f} GiB total "
@@ -7751,8 +8000,8 @@ def _cmd_inspect(args: argparse.Namespace) -> int:
                 f"kernel={fp4_plan['tpc_unpack_kernel_fp8_sram']})"
             )
         if args.out is not None:
-            print(f"\nWrote ModelSpec JSON -> {args.out}")
-    return 0 if not errs else 1
+            print("\nModelSpec JSON: " + forge_open.told(written, open_rows, args.out))
+    return 0 if not errs and not (args.out is not None and open_rows) else 1  # only a written draft is a failure
 
 
 def _cmd_mme_plan(args: argparse.Namespace) -> int:
@@ -7903,6 +8152,10 @@ def _cmd_pack_fp4(args: argparse.Namespace) -> int:
 
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
+    argv = list(sys.argv[1:] if argv is None else argv)
+    if argv[:1] == ["tune"]:  # the automatic tuner lives in its own module
+        import banz_forge_tune
+        return banz_forge_tune.main(argv[1:])
     parser, b7_commands = _build_cli_parser()
     args = parser.parse_args(argv)
     if args.self_test:

@@ -12,7 +12,7 @@
 //   (6) DB FIFO credit guard (wave cap <= 61, HW CI lag guard), WQ depth headroom (>= 256),
 //       and `KsobCcbKey` class disambiguation across all 128 banks.
 
-#include "banz_dsv41_roce_ksob.hpp"
+#include "banz/core/exchange_ksob.hpp"
 
 #include <atomic>
 #include <bitset>
@@ -65,7 +65,7 @@ void test_env_and_hbm_budget() {
     REQUIRE(banz::dsv41::roce_ksob_small_ring128_on());
     set_env_var("BANZ_DSV41_ROCE_KSOB_SMALL_RING128", nullptr);
 
-    const auto budget = banz::dsv41::ksob_detail::compute_small_ring128_hbm_budget();
+    const auto budget = banz::dsv41::ksob_detail::kKsobSmallRingBudget;
     REQUIRE(budget.rx_bytes == 24ULL * 1024ULL * 1024ULL);
     REQUIRE(budget.tx_bytes == 8ULL * 1024ULL * 1024ULL);
     REQUIRE(budget.total_bytes == 32ULL * 1024ULL * 1024ULL);
@@ -95,13 +95,13 @@ void test_sob_pool_bounds_and_fallback() {
         ksob_detail::KsobSmallRingSobLayout layout{};
         REQUIRE(ksob_detail::validate_and_plan_small_ring128_sobs(dcore, base, 202u, layout));
         REQUIRE(layout.valid);
-        REQUIRE(layout.small_sob_first == base + 49u);
-        REQUIRE(layout.small_sob_last == base + 176u);
-        REQUIRE(layout.small_pre_sob == base + 177u);
+        REQUIRE(layout.ring_sob_first == base + 49u);
+        REQUIRE(layout.ring_sob_last == base + 176u);
+        REQUIRE(layout.ring_pre_sob == base + 177u);
         // Top-24 PChain guard starts at base + 202 - 24 = base + 178 -> strictly > small_pre_sob.
-        REQUIRE(layout.small_pre_sob < base + 202u - kKsobPchainTopSobs);
+        REQUIRE(layout.ring_pre_sob < base + 202u - kKsobPchainTopSobs);
         // Large-16 occupies [base+16 .. base+48] (16 RX + 1 pre + 16 AG) -> strictly < small_sob_first.
-        REQUIRE(layout.small_sob_first == base + 16u + 16u + 1u + 16u);
+        REQUIRE(layout.ring_sob_first == base + 16u + 16u + 1u + 16u);
 
         const uint32_t expected_group = (base + 16u) >> banz::inchain_roce::kG2SobBankGroupShift;
         REQUIRE((layout.pre_sob_id >> banz::inchain_roce::kG2SobBankGroupShift) == expected_group);
@@ -161,25 +161,30 @@ void test_sob_pool_bounds_and_fallback() {
     std::printf("[PASS] (2) SM1 SOB pool bounds (202 SOB floor, 2048 group, 8191 cap, forbidden LBW) verified\n");
 }
 
+// kSob's small ring choice: the core rule at kSob's 64 KiB ceiling.
+bool ksob_small_ring(uint64_t wire_bytes, bool rs_ag, bool active) {
+    return banz::core::exchange_small_ring(wire_bytes, rs_ag, active, banz::dsv41::kKsobSmallMaxBytes);
+}
+
 void test_lockstep_class_selection() {
     using namespace banz::dsv41::ksob_detail;
 
     // Disabled -> always Large-16.
-    REQUIRE(!select_ksob_small_ring128(4096ULL, false, false));
-    REQUIRE(!select_ksob_small_ring128(61440ULL, false, false));
-    REQUIRE(!select_ksob_small_ring128(65536ULL, false, false));
+    REQUIRE(!ksob_small_ring(4096ULL, false, false));
+    REQUIRE(!ksob_small_ring(61440ULL, false, false));
+    REQUIRE(!ksob_small_ring(65536ULL, false, false));
 
     // Active -> <= 65536 && !rs_ag selects Small-128; > 65536 or rs_ag selects Large-16.
-    REQUIRE(!select_ksob_small_ring128(0ULL, false, true));
-    REQUIRE(select_ksob_small_ring128(4096ULL, false, true));
-    REQUIRE(select_ksob_small_ring128(12288ULL, false, true));
-    REQUIRE(select_ksob_small_ring128(61440ULL, false, true)); // b=6 decode (6 * 5120 * 2)
-    REQUIRE(select_ksob_small_ring128(65536ULL, false, true)); // exact 64 KiB boundary
-    REQUIRE(!select_ksob_small_ring128(65538ULL, false, true)); // just above 64 KiB
-    REQUIRE(!select_ksob_small_ring128(81920ULL, false, true)); // b=8 BF16
-    REQUIRE(!select_ksob_small_ring128(122880ULL, false, true)); // b=6 FP32 wire
-    REQUIRE(!select_ksob_small_ring128(262144ULL, false, true));
-    REQUIRE(!select_ksob_small_ring128(61440ULL, true, true)); // RS+AG forced to Large-16
+    REQUIRE(!ksob_small_ring(0ULL, false, true));
+    REQUIRE(ksob_small_ring(4096ULL, false, true));
+    REQUIRE(ksob_small_ring(12288ULL, false, true));
+    REQUIRE(ksob_small_ring(61440ULL, false, true)); // b=6 decode (6 * 5120 * 2)
+    REQUIRE(ksob_small_ring(65536ULL, false, true)); // exact 64 KiB boundary
+    REQUIRE(!ksob_small_ring(65538ULL, false, true)); // just above 64 KiB
+    REQUIRE(!ksob_small_ring(81920ULL, false, true)); // b=8 BF16
+    REQUIRE(!ksob_small_ring(122880ULL, false, true)); // b=6 FP32 wire
+    REQUIRE(!ksob_small_ring(262144ULL, false, true));
+    REQUIRE(!ksob_small_ring(61440ULL, true, true)); // RS+AG forced to Large-16
 
     std::printf("[PASS] (3) Lockstep class selection (<= 64 KiB DirectFullMesh vs > 64 KiB / RS+AG) verified\n");
 }
@@ -356,7 +361,7 @@ void test_multithreaded_mesh_wraps_and_interleaving() {
                 const bool want_large = (l_done < kLargeOps) &&
                                         ((s_done >= kSmallOps) || ((step % 7u) == 6u));
                 const uint64_t wire_bytes = want_large ? 131072ULL : 61440ULL;
-                const bool is_small = ksob_detail::select_ksob_small_ring128(
+                const bool is_small = ksob_small_ring(
                     wire_bytes, /*is_rs_ag=*/false, /*small_ring128_active=*/true);
                 if (is_small == want_large) {
                     ok = false;

@@ -1,0 +1,26 @@
+# Case B: 1 card, nothing split. Figures from existing logs; M measured, E estimate.
+#   speed4-q4long batch_draft_today_20261222_182217 runner log (12-22 build):
+#     plain steps of several chats: 2,397 steps, 2.98 chats and 3.99 padded rows a step, 15.25 ms a step (M, wall)
+#     one chat with drafts: 1,526 steps of 8 rows, 4.59 tokens a step, 23.8 ms a step with the drafter (M, wall)
+#   web of record: drafter 2.26 ms of a one chat step (M); 1 row 8.48 ms and 16 rows 25.0 ms (M, older build)
+#   so the measured steps are: 1 row 8.48, 3 rows in bucket 4 15.25, 8 rows 21.54 (23.8 less the drafter),
+#     16 rows 25.0; they mix builds and wall with device time, the residuals carry the difference
+#   decode buckets: the engine's direct decode list; 6 are built at boot up to 32 rows (M boot line), which 6 (E)
+#   parts: fixed, small kernels, TPC attention and the expert terms (E), set near the measured steps
+#   distinct experts a layer (256, 8 a row): 8 at 1 row, about 30 at 8 rows of one chat (M), E elsewhere;
+#     they follow real rows, so rows of one chat and rows of separate chats count alike (E)
+#   no matrix engine attention choice; arenas 1 MB a row and 150 ms a warm build (E)
+layout cards=1 dense=1 expert=1
+fixed ms=6.0
+part name=small_kernels follows=bucket scale=copied pts=1:0.6,4:3.0,8:6.5,16:7.5,32:9.5,64:13.5
+attn path=tpc follows=bucket scale=dense pts=1:0.9,4:1.5,8:2.2,16:3.2,32:5.2,64:9.0
+experts total=256 ms_per_expert=0.12 imbalance=0 distinct=1:8,4:18,8:30,16:56.5,24:80,32:101,64:163
+draft name=s8 rows=8 tokens=4.59 host=1:2.26,8:6.0
+draft name=plain rows=1 tokens=1 host=1:0,8:0
+memory arena_bytes_per_row=1000000 warm_ms=150
+allowed buckets=1,2,4,5,6,8,12,16,24,32
+live buckets=1,2,4,8,16,32 warm=1,2,4,8,16,32 attn_mme_min_rows=0
+measured bucket=1 rows=1 attn=tpc ms=8.48
+measured bucket=4 rows=3 attn=tpc ms=15.25
+measured bucket=8 rows=8 attn=tpc ms=21.54
+measured bucket=16 rows=16 attn=tpc ms=25.0

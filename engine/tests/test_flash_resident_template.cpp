@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 // CPU-only unit test & 64K/128K host-CPU benchmark for Fable Wave 2 #14:
-// Resident Reusable FlashAttention Template (`tools/banz_mme_prefill_flash_dispatch.hpp`).
+// Resident Reusable FlashAttention Template (`engine/include/banz/core/attention/prefill_flash_dispatch.hpp`).
 //
 // Verifies with ZERO GPU access (`ACCEL_CNT=0`):
 //   1. Exact parity of O(1) `count_active_tiles` vs naive inner loop (10,000+ cases).
@@ -23,7 +23,7 @@
 #include "banz/hw_direct_scal.hpp"
 #include "banz/mme_cache.hpp"
 #include "banz/scal_packets.hpp"
-#include "banz_mme_prefill_flash_dispatch.hpp"
+#include "banz/core/attention/prefill_flash_dispatch.hpp"
 
 #include <algorithm>
 #include <array>
@@ -845,7 +845,7 @@ void test_aligned_buf_memo_and_fail_closed_api() {
             }
         }
     }
-    // Declare `card` BEFORE `tc` so reverse destruction destroys the cache first (Opus 5.5 P2-1).
+    // Declare `card` BEFORE `tc` so reverse destruction destroys the cache first (Review 5.5 P2-1).
     ge::DirectScalCard card;
     banz_mme_flash::PrefillFlashTemplateCache tc(24ULL << 20);
     for (uint32_t q_off : {0u, 1024u, 16384u, 64512u, 130048u}) {
@@ -904,7 +904,7 @@ void test_opus_p1_context_guard_mme_hash_and_p2_fixes() {
 
     // Normal ELF reload (`invalidate_tpc_icache()`) increments `kernel_epoch()` (triggering
     // `clear()` on next `execute_sync`) while leaving `scal_instance_id()` UNCHANGED so
-    // `free_slot` still frees SCAL HBM and calls `unmap_host` with zero leak (Opus 5.5 R2).
+    // `free_slot` still frees SCAL HBM and calls `unmap_host` with zero leak (Review 5.5 R2).
     ge::DirectScalCard card;
     banz_mme_flash::PrefillFlashTemplateCache tc(24ULL << 20);
     const uint64_t e0 = card.kernel_epoch();
@@ -1012,7 +1012,7 @@ void test_opus_p1_context_guard_mme_hash_and_p2_fixes() {
     REQUIRE(st.map_host_fallbacks == 0ULL);
 
     ++g_passed;
-    std::printf("[PASS] Opus 5.5 P1-1 (+R2) scal_instance_id guard, P1-2 MME FNV-1a key hash, P2-4/5/7 checks\n");
+    std::printf("[PASS] Review 5.5 P1-1 (+R2) scal_instance_id guard, P1-2 MME FNV-1a key hash, P2-4/5/7 checks\n");
 }
 
 void bench_qwen4_64k_host_cpu() {

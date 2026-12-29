@@ -912,10 +912,10 @@ static inline void cb_final1_rx3_bf16(tensor y, tensor rx0, tensor rx1, tensor r
   v_bf16_st_tnsr((int5){col, tok, 0, 0, 0}, out, convert_float128_to_bfloat128(o, SW_LINEAR | SW_RHNE));
 }
 
-// Mode 113 (1 | 16 | 32 | 64, Direct-RX TP4 BF16-wire reduce + shared post-MME rescale) single-chunk helper.
-static inline void cb_final1_rx3_bf16_rsc(tensor y, tensor rx0, tensor rx1, tensor rx2,
-                                          tensor shared, tensor sh_col_scale, tensor out,
-                                          float64 rs_v, int col, int tok, int y_l0cs, int sh_l0cs) {
+// Mode 113 (1 | 16 | 32 | 64, Direct-RX TP4 BF16-wire reduce + shared post-MME rescale), the value of one chunk.
+static inline bfloat128 cb_rx3_bf16_rsc_value(tensor y, tensor rx0, tensor rx1, tensor rx2, tensor shared,
+                                              tensor sh_col_scale, float64 rs_v, int col, int tok, int y_l0cs,
+                                              int sh_l0cs) {
   const bfloat128 sh  = sh_l0cs ? cb_ld_bf16_l0cs(col, tok, shared) : cb_ld_bf16_safe(col, tok, shared);
   const bfloat128 y0b = y_l0cs ? cb_ld_bf16_l0cs(col, tok, y) : cb_ld_bf16_safe(col, tok, y);
   const bfloat128 p0b = y_l0cs ? cb_ld_bf16_l0cs(col, tok, rx0) : cb_ld_bf16_safe(col, tok, rx0);
@@ -931,8 +931,46 @@ static inline void cb_final1_rx3_bf16_rsc(tensor y, tensor rx0, tensor rx1, tens
   float128 o;
   o.v1 = v_f32_add_b(cb_add4_ordered(y0.v1, p0.v1, p1.v1, p2.v1), (s.v1 * csl) * rs_v);
   o.v2 = v_f32_add_b(cb_add4_ordered(y0.v2, p0.v2, p1.v2, p2.v2), (s.v2 * csh) * rs_v);
-  v_bf16_st_tnsr((int5){col, tok, 0, 0, 0}, out, convert_float128_to_bfloat128(o, SW_LINEAR | SW_RHNE));
+  return convert_float128_to_bfloat128(o, SW_LINEAR | SW_RHNE);
 }
+
+// Mode 113 single-chunk helper.
+static inline void cb_final1_rx3_bf16_rsc(tensor y, tensor rx0, tensor rx1, tensor rx2,
+                                          tensor shared, tensor sh_col_scale, tensor out,
+                                          float64 rs_v, int col, int tok, int y_l0cs, int sh_l0cs) {
+  v_bf16_st_tnsr((int5){col, tok, 0, 0, 0}, out,
+                 cb_rx3_bf16_rsc_value(y, rx0, rx1, rx2, shared, sh_col_scale, rs_v, col, tok, y_l0cs, sh_l0cs));
+}
+
+#ifdef CB_RX4  // banz_moe_combine_rx4_f32
+#ifdef CB_RX4_CTL  // planted fault for the control run: the fourth chunk reads the third's columns
+#define CB_RX4_LAST 256
+#else
+#define CB_RX4_LAST 384
+#endif
+// Mode 113, four whole chunks of a row in flight: one chunk alone is one dependent chain, its waits filled by the
+// others. Same operations a chunk, so the same bytes. Returns the first chunk not done.
+static inline int cb_final_rx3_bf16_rsc_abreast(tensor y, tensor rx0, tensor rx1, tensor rx2, tensor shared,
+                                                tensor sh_col_scale, tensor out, float64 rs_v, int c, int c_full_end,
+                                                int tok) {
+#ifdef __clang__
+  #pragma clang loop unroll(disable)
+#endif
+  for (; c + 4 <= c_full_end; c += 4) {
+    const int col = c << 7;
+    const bfloat128 o0 = cb_rx3_bf16_rsc_value(y, rx0, rx1, rx2, shared, sh_col_scale, rs_v, col, tok, 1, 1);
+    const bfloat128 o1 = cb_rx3_bf16_rsc_value(y, rx0, rx1, rx2, shared, sh_col_scale, rs_v, col + 128, tok, 1, 1);
+    const bfloat128 o2 = cb_rx3_bf16_rsc_value(y, rx0, rx1, rx2, shared, sh_col_scale, rs_v, col + 256, tok, 1, 1);
+    const bfloat128 o3 = cb_rx3_bf16_rsc_value(y, rx0, rx1, rx2, shared, sh_col_scale, rs_v, col + CB_RX4_LAST, tok, 1,
+                                               1);
+    v_bf16_st_tnsr((int5){col, tok, 0, 0, 0}, out, o0);
+    v_bf16_st_tnsr((int5){col + 128, tok, 0, 0, 0}, out, o1);
+    v_bf16_st_tnsr((int5){col + 256, tok, 0, 0, 0}, out, o2);
+    v_bf16_st_tnsr((int5){col + 384, tok, 0, 0, 0}, out, o3);
+  }
+  return c;
+}
+#endif
 
 // Helper: insert one valid (row, eid) into ascending-eid local tables (stable for equal eids).
 static inline int cb_insert_slot(int n, int row, int eid) {
@@ -1035,6 +1073,18 @@ void main(tensor route_out, tensor slot_row, tensor slot_eid, tensor y, tensor s
             const float rs_s   = s_f32_ld_g(gen_addr((int5){tok, 0, 0, 0, 0}, route_out));
             const float64 rs_v = (float64)rs_s;
             int c = c_beg;
+#ifdef CB_RX4
+            if (sh_l0cs) {
+              c = cb_final_rx3_bf16_rsc_abreast(y, rx0, rx1, rx2, shared, slot_row, out, rs_v, c, c_full_end, tok);
+            }
+            // One copy of the lone chunk for the rest of the row: the text has no room for three (64 KiB).
+#ifdef __clang__
+            #pragma clang loop unroll(disable)
+#endif
+            for (; c < c_end; ++c) {
+              cb_final1_rx3_bf16_rsc(y, rx0, rx1, rx2, shared, slot_row, out, rs_v, c << 7, tok, 0, 0);
+            }
+#else
 #ifdef __clang__
             #pragma clang loop unroll(disable)
 #endif
@@ -1044,6 +1094,7 @@ void main(tensor route_out, tensor slot_row, tensor slot_eid, tensor y, tensor s
             if (c < c_end) {
               cb_final1_rx3_bf16_rsc(y, rx0, rx1, rx2, shared, slot_row, out, rs_v, c << 7, tok, 0, 0);
             }
+#endif
           }
           return;
         }
@@ -1105,6 +1156,12 @@ void main(tensor route_out, tensor slot_row, tensor slot_eid, tensor y, tensor s
 #endif
         for (int tok = t_beg; tok < t_end; ++tok) {
           int c = c_beg;
+#ifdef CB_RX4  // one copy here too: the four chunks above took the text's room
+#ifdef __clang__
+          #pragma clang loop unroll(disable)
+#endif
+          for (; c < c_end; ++c) cb_final1_rx3_bf16(y, rx0, rx1, rx2, shared, out, c << 7, tok, 0, 0);
+#else
 #ifdef __clang__
           #pragma clang loop unroll(disable)
 #endif
@@ -1112,6 +1169,7 @@ void main(tensor route_out, tensor slot_row, tensor slot_eid, tensor y, tensor s
             cb_final1_rx3_bf16(y, rx0, rx1, rx2, shared, out, c << 7, tok, 1, sh_l0cs);
           }
           if (c < c_end) cb_final1_rx3_bf16(y, rx0, rx1, rx2, shared, out, c << 7, tok, 0, 0);
+#endif
         }
         return;
       }

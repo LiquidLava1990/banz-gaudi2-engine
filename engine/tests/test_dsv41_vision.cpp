@@ -1,5 +1,5 @@
-// Host test of the DeepSeek V4.1 1214 CPU vision tower (tools/banz_dsv41_vision.hpp):
-//   1. The DSV41VL1 stage file: the bytes server/src/dsv41_vision.rs::stage_bytes writes (golden taken from the Rust
+// Host test of the DeepSeek V4.1 1214 CPU vision tower (addons/dsv41/runner/banz_dsv41_vision.hpp):
+//   1. The DSV41VL1 stage file: the bytes server/src/addons/dsv41/vision.rs::stage_bytes writes (golden taken from the Rust
 //      function itself), the parser round trip and every refusal.
 //   2. vit.cfg, the 2D rope table and the 3 x 3 unfold against the checkpoint's inference/vision.py math, and against
 //      banz/vit_engine.hpp when the build has -Iengine/include.
@@ -9,12 +9,12 @@
 //   5. The span splice (START, IMAGE rows, NEWLINE, END), the image mask, the chunk helpers, the digest cache and
 //      the wiring helpers (the stage path of a request line, image aware ids for KV prefix reuse).
 //
-// Build: g++ -std=c++20 -Wall -Wextra -Wpedantic -Werror -O2 -pthread engine/tests/test_dsv41_vision.cpp
+// Build: g++ -std=c++20 -Wall -Wextra -Wpedantic -Werror -O2 -pthread -Iengine/include engine/tests/test_dsv41_vision.cpp
 // Run:   BANZ_TEST_SCRATCH=<throwaway folder> ./a.out
 // More:  BANZ_DSV41_VISION_DIR=<pack>/vision holds the real pack against the FP64 reference on a 4 x 5 patch image
 //        and times a 39 x 39 one; BANZ_DSV41_VISION_FULL=1 does the same on a synthetic pack of the 1214's sizes.
 
-#include "../../tools/banz_dsv41_vision.hpp"
+#include "../../addons/dsv41/runner/banz_dsv41_vision.hpp"
 
 #if __has_include("banz/vit_engine.hpp")
 #include "banz/vit_engine.hpp"
@@ -140,7 +140,7 @@ struct Pack {
     }
 };
 
-// The 10 top tensors and 8 a block of tools/dsv41_vision_sidecar.py, with the shapes the checkpoint stores.
+// The 10 top tensors and 8 a block of addons/dsv41/pack/dsv41_vision_sidecar.py, with the shapes the checkpoint stores.
 std::map<std::string, TensorSpec> pack_specs(const Config& c) {
     const size_t d = c.dim, lm = c.lm_dim, inter = c.inter;
     std::vector<TensorSpec> list = {{"patch.w", {d, c.patch_in()}}, {"patch.b", {d}},  {"post.w", {d}},
@@ -401,7 +401,7 @@ Stage golden_stage() {
 }
 
 void test_stage_bytes_match_rust() {
-    // Printed by server/src/dsv41_vision.rs::stage_bytes (copied verbatim into a scratch program) for golden_stage().
+    // Printed by server/src/addons/dsv41/vision.rs::stage_bytes (copied verbatim into a scratch program) for golden_stage().
     const uint8_t head[40] = {0x44, 0x53, 0x56, 0x34, 0x31, 0x56, 0x4C, 0x31, 0x0C, 0x00, 0x00, 0x00, 0x02, 0x00,
                               0x00, 0x00, 0xFF, 0x00, 0x01, 0x02, 0x03, 0xFF, 0x00, 0x01, 0x01, 0x02, 0x03, 0xFF,
                               0x01, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00};

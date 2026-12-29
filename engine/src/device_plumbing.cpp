@@ -44,6 +44,7 @@ bool load_hlthunk_api(HlThunkApiTable& out, std::string* err_msg) {
     bind(out.hlthunk_host_memory_map,       "hlthunk_host_memory_map");
     bind(out.hlthunk_host_memory_map_flags, "hlthunk_host_memory_map_flags");
     bind(out.hlthunk_memory_unmap,          "hlthunk_memory_unmap");
+    out.hlthunk_get_busy_engines_mask = dlsym(out.handle, "hlthunk_get_busy_engines_mask");
     if (!out.all_resolved()) {
         if (err_msg) {
             *err_msg = "Resolved only " + std::to_string(out.resolved_count) + "/" +

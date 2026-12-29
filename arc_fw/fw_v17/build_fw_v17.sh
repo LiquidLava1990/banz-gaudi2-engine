@@ -2,15 +2,15 @@
 # SPDX-License-Identifier: Apache-2.0
 # CPU-Only Builder for Gaudi 2 MME Engine ARC Firmware fw_v1.7 "ARC Turbo" (fw_v1.6 F5 + F1 + F4, plus
 # T1 cached CQ4 CI, T2 pow2 stride fast path, T3 register-resident CQ4 producer).
-# NEVER touches /dev/accel* or /mnt/fastmodels/banz-f1/build!
+# NEVER touches /dev/accel* or /opt/banz-f1/build!
 # BUILD holds a flat copy of arc_fw/fw_v17/*; BUILD/v16ref holds arc_fw/fw_v16/{banz_moe_handler_v16.c,
 # banz_arc_abi_v5.h,banz_host_sim_hooks.h} (fw_v1.6 bit-exact reference linked into the simulator).
 set -euo pipefail
 
-BUILD="${BANZ_V17_BUILD:-/mnt/data2/Deletable Test/gemini/fw_v17_build}"
-STAGE="${BANZ_V17_STAGE:-/mnt/data2/Deletable Test/gemini/fw_v17_stage}"
+BUILD="${BANZ_V17_BUILD:-/opt/banz-work}"
+STAGE="${BANZ_V17_STAGE:-/opt/banz-work}"
 V16REF="${BANZ_V16_REF_DIR:-$BUILD/v16ref}"
-TC="${BANZ_ARC_TC:-/mnt/data2/Deletable Test/gemini/w23_r2/fw_v12b/toolchain/arc-multilib-elf32/bin}"
+TC="${BANZ_ARC_TC:-/opt/banz-work}"
 HOST_CC="${BANZ_HOST_CC:-gcc}"
 CC="$TC/arc-elf32-gcc"
 LD="$TC/arc-elf32-ld"

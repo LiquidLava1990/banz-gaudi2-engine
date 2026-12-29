@@ -1180,7 +1180,7 @@ std::optional<double> known_kv_dtype_bits_per_elem(std::string_view raw) noexcep
         return 3.25;
     }
     if (v == "int4" || v == "fwht_int4" || v == "int4_symmetric_group32" ||
-        v == "int4_symmetric_group256" || v == "turboquant_fwht") {
+        v == "int4_symmetric_group256" || v == "turboquant_fwht" || v == "fp4_e2m1_group32") {
         return 4.0;
     }
     if (v == "bit3_qjl1_425" || v == "bit3_plus_qjl1" || v == "bit3qjl1") {

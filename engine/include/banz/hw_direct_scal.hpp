@@ -3,11 +3,15 @@
 
 #include "banz/abort_coordinator.hpp"
 #include "banz/chain_slab_allocator.hpp"
+#include "banz/core/chain_pool_budget.hpp"
+#include "banz/core/command_pool.hpp"
+#include "banz/core/wait_nap.hpp"
 #include "banz/device_plumbing.hpp"
 #include "banz/launch_buffer_pool.hpp"
 #include "banz/mme_cache.hpp"
 #include "banz/scal_loader.hpp"
 #include "banz/scal_packets.hpp"
+#include "banz/tpc_code_load.hpp"
 
 #include <atomic>
 #include <cstddef>
@@ -16,8 +20,10 @@
 #include <functional>
 #include <memory>
 #include <optional>
+#include <span>
 #include <string>
 #include <thread>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
@@ -105,6 +111,7 @@ inline constexpr uint8_t kChainOpSameTpcPartition = 1u << 3; // Wave 23 v2: opti
 inline constexpr uint8_t kChainOpSkipDltCacheInv  = 1u << 4; // Opt-in (`enable_smart_cache_inv`): skip D/L/T cache invalidate on non-first ops reading only immutable/already-fresh data (I-cache rule intact)
 inline constexpr uint8_t kChainOpSkipDcacheInv    = 1u << 5; // Opt-in (`enable_smart_cache_inv`): skip D/L cache invalidate (keep T-cache 0x08 + I-cache rule) on non-first ops with no mutable scalar loads
 inline constexpr uint8_t kChainOpDynHbmTpcTrigger = 1u << 6; // Device-generated HBM QMAN execute/skip trigger via TPC `recipe_base[1]` (`addr_index=1`, single-box per active TPC)
+inline constexpr uint8_t kChainOpIcachePrefetch   = 1u << 7; // Opt-in (`tpc_icache_prefetch_kb` 32 or 64): bulk-load this op's text into the TPC I-cache at a cold switch
 
 // Distinguishes standard TPC/MME ops, Custom MME ARC `op9` waves, and device-generated HBM QMAN
 // MME stages inside `PreparedChain`.
@@ -185,6 +192,8 @@ bool validate_dyn_hbm_qman_pair(uint64_t mme_exec_dev_va,
 
 // Gaudi 2 Custom MME ARC `op9` Static ECB constants (ABI v2 `fw_v1` silicon-verified; ABI v3 `fw_v1.1` extended bounds).
 inline constexpr uint32_t kEcbCmdBanzMoeExec          = 9u;
+// Our firmware's job list command (arc_fw/fw_list/banz_list_abi.h BANZ_ECB_OP_LIST_EXEC): word 1 = header core address.
+inline constexpr uint32_t kEcbCmdListExec             = 0xAu;
 inline constexpr uint32_t kBanzMoeW0YieldBit          = 1u << 4;
 inline constexpr uint32_t kBanzMoeW0SwtcBit           = 1u << 5;
 inline constexpr uint32_t kBanzMoeW0InterEbBit        = 1u << 6;
@@ -446,7 +455,7 @@ struct TpcBinningInfo {
 // Pure deterministic decoder for `cpucp_info.tpc_binning_mask` (unit-testable offline).
 TpcBinningInfo decode_tpc_binning_mask(uint64_t raw_tpc_binning_mask) noexcept;
 
-// Runtime toggle for automatic binning-aware TPC scheduling (`BANZ_BINNING_AWARE_TPC`, default ON).
+// Runtime toggle for automatic binning-aware TPC scheduling (`BANZ_BINNING_AWARE_TPC`, default ON, read once).
 bool binning_aware_tpc_env_enabled() noexcept;
 
 // For independent output rows:
@@ -754,8 +763,26 @@ struct ChainBuildOptions {
     bool enable_qman_compaction        = false; // Collapse 10 TPC box WREG32s -> 3 pkts & 3 contiguous MME WREG_BULKs -> 1 WREG_BULK(0xB008, 91 QW)
     bool enable_qman_delta_compaction  = false; // Wave 24 T1-04: per-engine delta-register elision + shared broadcast TPC descriptors (2.5x-5x smaller ECB footprint)
     bool enable_mme_b2b_no_eb          = false; // Omit inter-op MME EB only for planner-verified disjoint VA footprints
-    bool enable_tpc_icache_prefetch    = false; // Program unsecured ICACHE_BASE_ADDERESS + TPC_CMD prefetch bit on cold switch
+    bool enable_tpc_icache_prefetch    = false; // Every cold switch: 64 KB I-cache bulk load from the op's text (barrier first, as below)
     bool enable_smart_cache_inv        = false; // Honor per-op `kChainOpSkipDltCacheInv` / `kChainOpSkipDcacheInv` (never skips I-cache or first-op invalidates)
+    // I-cache bulk load for ops flagged `kChainOpIcachePrefetch` at a cold switch: 0 off, 32 or 64 KB (TPC_CMD bit 5 or
+    // 4, gaudi2 dcore0_tpc0_cfg_masks.h:358 to 361). ICACHE_BASE_ADDERESS is not shadowed, so its first write carries the
+    // engine barrier (the core has finished), then TPC_CMD with the invalidate and prefetch bits: the order of Intel's
+    // gaudi_run_tpc_kernel (habanalabs gaudi/gaudi.c:8755). The load reads this many bytes from the text start, so the
+    // text must start a mapped region at least that long.
+    uint8_t tpc_icache_prefetch_kb     = 0u;
+    bool    tpc_icache_prefetch_wait   = false; // Engine-barrier NOP between the load and TPC_EXECUTE (Intel waits for VECTOR_PIPE_EMPTY)
+    // BANZ_TPC_CODE_LOAD (banz/tpc_code_load.hpp): 0 off, 32 or 64; the default follows the variable (read once a
+    // process), so every chain builder takes the one switch. Every cold switch to a text its loader placed alone at the
+    // start of a 64 KB region loads it, with no per-op flag; off, chain images are byte for byte as before. Its loads
+    // always take the NOP before TPC_EXECUTE (as tpc_icache_prefetch_wait) unless the variable names a nowait control.
+    uint8_t tpc_code_load              = kTpcCodeLoadFollowEnv;
+    // One command stream for all cores (banz/core/chain/shared_stream.hpp): 0 off, 1 on, -1 follows
+    // BANZ_CORE_SHARED_STREAM (off by default). Temp chains only; the image is the same byte for byte.
+    int8_t shared_core_stream          = -1;
+    // Named and zero, so that no byte of the struct is left unset: equal options are equal byte by byte (tests and the
+    // recording port compare them so). A new one byte switch takes one of these.
+    uint8_t unused[7]                  = {};
     // Minimum free bytes to preserve in the HBM chain slab when staging this chain (0 = always try HBM slab first).
     uint64_t min_hbm_slab_free_bytes   = 0ULL;
     // Device HBM base VA bound to MME `recipe_base[1]` whenever `ChainOpKind::kDynHbmQmanMme` is present.
@@ -765,6 +792,7 @@ struct ChainBuildOptions {
     // MUST reside in `hbm_shared` sharing exact hi32 with `tpc_exec_dev_va` (never host_shared / HostEcbArena).
     uint64_t tpc_rw_qman_hbm_va        = 0ULL;
 };
+static_assert(std::has_unique_object_representations_v<ChainBuildOptions>, "ChainBuildOptions has unset bytes");
 
 // Deterministic TPC engine assignment result for a single `ChainOpSpec` (Fable Wave 2 #12).
 // Shared verbatim between `DirectScalCard::prepare_chain`, `banz_pchain_adapter.hpp`, and CTests.
@@ -963,6 +991,29 @@ bool compile_chain_images(const std::vector<ChainOpSpec>& ops,
                           CompiledChainImages& out,
                           std::string* err_msg = nullptr);
 
+// The compiler of `launch_temp_chain_async` with no card: the same options (SOB reset in the chain, fast broadcast unless
+// delta compaction is asked for), whole images in memory instead of the ring.
+bool compile_temp_chain_images(const std::vector<ChainOpSpec>& ops,
+                               const ChainSyncConfig& sync_cfg,
+                               const ChainBuildOptions& opts,
+                               CompiledChainImages& out,
+                               std::string* err_msg = nullptr);
+
+// The same compile written the way the launch writes it: streamed into `ring` (4 KiB aligned), matrix image behind the
+// other. `shared_ops`: ops encoded once for all cores. For tests and host benches; op9 waves are refused.
+struct TempChainSizes {
+    size_t   tpc_bytes  = 0u;
+    size_t   mme_bytes  = 0u;
+    uint32_t shared_ops = 0u;
+};
+bool compile_temp_chain_to(const std::vector<ChainOpSpec>& ops,
+                           const ChainSyncConfig& sync_cfg,
+                           const ChainBuildOptions& opts,
+                           uint8_t* ring,
+                           size_t ring_bytes,
+                           TempChainSizes& sizes,
+                           std::string* err_msg = nullptr);
+
 // Builds the single outer-barrier (`outer_bar == 1`, `fences == 0`, `256 B`) Compute Scheduler CCB
 // for a `PreparedChain` (`ALLOC_BARRIER_V2` -> `UPDATE_RECIPE_BASE_V2` + `DISPATCH_ECB_V3` for TPC
 // and/or MME -> `DISPATCH_BARRIER` -> `pad_to_256`).
@@ -977,6 +1028,16 @@ bool build_prepared_chain_single_ccb(const PreparedChain& ch,
 struct ChainCompileScratch;
 struct ChainCompileScratchDeleter {
     void operator()(ChainCompileScratch* p) const noexcept;
+};
+
+// Where a kept chain goes back when the cache that kept it lets it go: the card that prepared it, whatever became of
+// the driver or port it was prepared through (a driver's port is detached between its steps, or gone). It frees the
+// chain on that card while the card lives (nothing once the card is closed: its close released the whole pool) and
+// touches nothing once the card is destroyed. A chain cache takes it from LaunchPort::chain_home at prepare time.
+class ChainHome {
+public:
+    virtual ~ChainHome() = default;
+    virtual void free_chain(PreparedChain& chain) noexcept = 0;
 };
 
 // Thread-safety: single-owner-thread per DirectScalCard instance (except atomic poisoned_ reads/latches).
@@ -997,6 +1058,12 @@ public:
 
     bool open(uint32_t module_id, std::string* err_msg = nullptr);
     void close() noexcept;
+
+    // Opens the driver's descriptor of every module now, on this thread, and keeps them for the cards' own open()
+    // (core/cards_first.hpp): no card has a host pool before the last one is open. False with every one closed again.
+    static bool open_first(std::span<const uint32_t> modules, std::string* err_msg = nullptr);
+    // Closes the descriptors open_first left that no card took.
+    static void drop_opened_first() noexcept;
     bool is_open() const noexcept { return fd_ >= 0 && scal_ != nullptr; }
 
     // Cross-rank abort & poison control (internal A P0-4).
@@ -1043,6 +1110,15 @@ public:
     std::optional<SramWindow> query_sram_window() const noexcept;
     int      fd() const noexcept { return fd_; }
     void*    scal_handle() const noexcept { return scal_; }
+
+    // Base address, size and free bytes of the SCAL memory pool `name` as scal_pool_get_info reports them; false and
+    // `err` set when the card is not open or libscal has no such pool.
+    struct PoolSpan {
+        uint64_t base_va = 0u;
+        uint64_t total   = 0u;
+        uint64_t free    = 0u;
+    };
+    bool pool_span(const char* name, PoolSpan& out, std::string* err = nullptr) const;
     uint64_t scal_instance_id() const noexcept { return scal_instance_id_; }
     ScalBgWorkV2Fn scal_bg_work_v2_fn() const noexcept;
 
@@ -1106,6 +1182,14 @@ public:
                             PreparedLaunch& out,
                             std::string* err_msg = nullptr,
                             uint64_t addr_cout1 = 0ULL);
+    // Places a finished command image in card memory (`hbm_shared`): false with `out` empty when the pool has no room,
+    // also after the kept launch buffers were given back. With `home` kCardFirst a full pool sends it to host memory
+    // instead, never an EDMA program. `program` names it in the pool's lines and counters; free_prepared_launch frees it.
+    bool prepare_card_image(const char* program, const std::vector<uint8_t>& img, uint8_t engine_group,
+                            PreparedLaunch& out, std::string* err_msg = nullptr,
+                            banz::core::ProgramHome home = banz::core::ProgramHome::kCardOnly);
+    // Who was refused card command memory or went to host memory, and how full the pool is (core/command_pool.hpp).
+    const banz::core::CommandPoolWatch& command_pool_watch() const noexcept { return command_watch_; }
     void free_prepared_launch(PreparedLaunch& pl) noexcept;
 
     // Gives every kept launch buffer back to SCAL and returns the released bytes. Call it before measuring or
@@ -1118,6 +1202,19 @@ public:
     // false with `err_msg` when SCAL cannot give the memory (slabs already taken stay in use).
     bool reserve_chain_slabs(uint64_t total_bytes, uint64_t max_slab_bytes, std::string* err_msg = nullptr);
     ChainSlabAllocator::Stats chain_slab_stats() const noexcept { return chain_slab_.stats(); }
+
+    // The card's chain pool budget over host_shared (banz/core/chain_pool_budget.hpp), made at open() under
+    // BANZ_CHAIN_POOL_BUDGET=1, else nullptr. Every chain image and launch buffer this card puts in host_shared goes
+    // through it; chain caches tie to it with chain_pool_budget_shared().
+    banz::core::ChainPoolBudget* chain_pool_budget() const noexcept { return pool_budget_.get(); }
+    std::shared_ptr<banz::core::ChainPoolBudget> chain_pool_budget_shared() const noexcept { return pool_budget_; }
+    // Where this card's kept chains go back (ChainHome): freed here while the card lives, nothing once it is destroyed.
+    std::shared_ptr<ChainHome> chain_home() const noexcept { return home_; }
+    // prepare_chain for a chain cache's kept chain through the budget's route (core keep_or_run_temp): when the budget
+    // finds host_shared full, `ops` run once as a temp chain instead (async when `async` and the card can), `ran_temp`
+    // says so and `ch` stays empty. False: prepare failed otherwise, or the temp run failed too (`err` says both).
+    bool prepare_chain_or_temp(const std::vector<ChainOpSpec>& ops, PreparedChain& ch, const ChainBuildOptions& opts,
+                               bool async, bool& ran_temp, std::string* err_msg);
 
     // Appends optional `UPDATE_RECIPE_BASE_V2` + `DISPATCH_COMPUTE_ECB_LIST_V3` into `ccb`
     // (zero PDMA). Updates `last_recipe_base0_*` (and `last_tpc_isa_va_` for TPC) so a
@@ -1224,6 +1321,11 @@ public:
     // (each keeping its own ALLOC_BARRIER_V2 / DISPATCH_BARRIER pair, incrementing cg_target by count).
     bool launch_chains_batch_async(const PreparedChain* const* chains, size_t count, std::string* err_msg = nullptr);
     uint64_t last_async_chain_target() const noexcept { return async_chain_target_; }
+    // What `launch_temp_chain_async` compiles `ops` to on this card, whole images in memory, nothing launched.
+    bool compile_temp_images(const std::vector<ChainOpSpec>& ops, const ChainBuildOptions& opts,
+                             CompiledChainImages& out, std::string* err_msg = nullptr);
+    // True when the compute completion counter has reached `target` (no wait).
+    bool compute_done(uint64_t target) noexcept;
     // Waits for the last `launch_chain_async` (a completion group only grows, so every earlier chain is done too);
     // true at once when none is pending.
     bool wait_chain(std::string* err_msg = nullptr, double timeout_ms = 5000.0);
@@ -1297,6 +1399,8 @@ private:
         bool                     host_fence_verified = false;
         // CCB credit ring, queued (completion target, packet starting PI).
         std::deque<std::pair<uint64_t, uint32_t>> inflight;
+        // BANZ_WAIT_NAP=1: submit times and run times by launch shape (banz/core/wait_nap.hpp); unused when off.
+        banz::core::wait_nap::Book nap;
     };
 
     bool init_stream(StreamCtx& ctx, const char* stream_name, const char* cg_name, std::string* err_msg);
@@ -1304,6 +1408,8 @@ private:
                            uint64_t* out_target, double* submit_us, std::string* err_msg,
                            uint64_t cg_inc = 1ULL);
     bool wait_stream_cg(StreamCtx& ctx, uint64_t target, double timeout_ms, std::string* err_msg);
+    bool nap_before_wait(StreamCtx& ctx, uint64_t target);
+    void note_nap_done(StreamCtx& ctx, uint64_t target, bool napped, uint64_t spins);
     bool cg_reached(const StreamCtx& ctx, uint64_t target) noexcept;
     bool try_poll_compute_cg(uint64_t target, uint64_t* out_cur_val = nullptr) noexcept;
 
@@ -1372,6 +1478,17 @@ private:
     uint16_t compute_mt_barrier_target() const noexcept;
     bool     check_not_poisoned(std::string* err_msg) const;
     void*    alloc_launch_buffer(void* scal_pool, uint64_t bytes) noexcept;
+    // A launch image in its buffer: card command memory first, host memory only for a kCardFirst program.
+    struct PlacedImage {
+        void*    buf     = nullptr;
+        uint64_t dev_va  = 0ULL;
+        uint32_t core    = 0u;
+        bool     in_host = false;
+    };
+    bool place_launch_image(const char* program, const std::vector<uint8_t>& img, banz::core::ProgramHome home,
+                            PlacedImage& out, std::string* err_msg);
+    void keep_placed_image(const PlacedImage& at, uint64_t image_bytes, uint8_t engine_group, PreparedLaunch& out) const noexcept;
+    void gauge_command_pool() noexcept;  // hbm_shared's fill to the watch
 
     enum class SlabStage { kPlaced, kNoRoom, kFailed };
     bool      stage_chain_image(const std::vector<uint8_t>& img, void*& out_buf, ChainSlabAllocator::Block& out_block,
@@ -1387,6 +1504,7 @@ private:
     static constexpr uint64_t kLaunchPoolMaxBytes = 8ULL << 20;
     LaunchBufferPool launch_pool_{kLaunchPoolMaxBytes};
     ChainSlabAllocator chain_slab_;
+    banz::core::CommandPoolWatch command_watch_;
 
     ScalApiTable    scal_api_{};
     HlThunkApiTable hlt_api_{};
@@ -1450,7 +1568,76 @@ private:
 
     // Single-thread owner guard for shared `ecb_host_` / HBM sync staging buffer (internal P2-3).
     std::atomic<std::thread::id> owner_thread_{};
+
+    // host_shared as the chain pool budget reads it (scal_pool_get_info: size and free bytes as SCAL counts them).
+    class HostPoolGauge final : public banz::core::PoolGauge {
+    public:
+        explicit HostPoolGauge(const DirectScalCard& card) noexcept : card_(card) {}
+        bool read(uint64_t& total_bytes, uint64_t& free_bytes) const noexcept override;
+
+    private:
+        const DirectScalCard& card_;
+    };
+    // compute0's completion group as the budget's launch counter.
+    class ComputeClock final : public banz::core::DeviceClock {
+    public:
+        explicit ComputeClock(DirectScalCard& card) noexcept : card_(card) {}
+        uint64_t submitted() const noexcept override;
+        bool     wait_done(uint64_t target) noexcept override;
+
+    private:
+        DirectScalCard& card_;
+    };
+    void open_chain_pool_budget();
+    void close_chain_pool_budget() noexcept;
+    // A host_shared buffer of `bytes` for a chain image or launch buffer, through the budget when it is on.
+    bool alloc_host_buf(size_t bytes, void*& buf);
+
+    HostPoolGauge                                pool_gauge_{*this};
+    ComputeClock                                 pool_clock_{*this};
+    std::shared_ptr<banz::core::ChainPoolBudget> pool_budget_;
+
+    // The card as its kept chains' caches reach it (chain_home); the destructor cuts it first.
+    class Home final : public ChainHome {
+    public:
+        explicit Home(DirectScalCard& card) noexcept : card_(&card) {}
+        void free_chain(PreparedChain& chain) noexcept override;
+        void leave() noexcept { card_.store(nullptr, std::memory_order_release); }
+
+    private:
+        std::atomic<DirectScalCard*> card_;
+    };
+    std::shared_ptr<Home> home_ = std::make_shared<Home>(*this);
 };
+
+// Dual-microbatch slice CCB encoder input for one queue command (wait, work, or CG advance).
+enum class DualSliceCcbOp : uint8_t { Wait = 0u, Work = 1u, AdvanceCg = 2u };
+
+struct DualSliceCcbParams {
+    DualSliceCcbOp               op              = DualSliceCcbOp::Work;
+    uint32_t                     sm_dcore        = 0u;
+    uint16_t                     sob_id          = 0u;
+    uint16_t                     target          = 0u;
+    uint16_t                     mon_id          = 0xFFFFu;  // unbound sentinel
+    uint8_t                      fence_id        = 63u;
+    uint32_t                     fence_lbu32     = 0u;       // unbound sentinel
+    uint8_t                      cg_index        = 0u;
+    uint16_t                     barrier_target  = 0u;
+    uint32_t                     cmd_align       = kCcbAlignBytes;
+    const PreparedLaunch* const* ops             = nullptr;
+    size_t                       num_ops         = 0u;
+    uint64_t                     slot_va         = 0ULL;
+    uint64_t                     slot_bytes      = 0ULL;
+    bool                         wait_all_groups = true;
+};
+
+// Appends one dual-microbatch slice command into `cb`, validating SM/SOB/monitor/launch invariants.
+// Fails closed if required hardware monitor, fence, or precompiled half-bucket launch handles are unbound.
+// Adds any extra barrier count it emits directly to `bars` (the caller tracks AdvanceCg barriers).
+bool encode_dual_slice_ccb(const DualSliceCcbParams& p,
+                           CommandStreamBuilder& cb,
+                           uint32_t& bars,
+                           std::string* err_msg = nullptr);
 
 // Free helper matching internal A P0-2 snippet.
 inline std::optional<SramWindow> query_sram_window(const DirectScalCard& card) noexcept {

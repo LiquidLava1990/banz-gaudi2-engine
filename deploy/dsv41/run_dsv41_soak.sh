@@ -8,7 +8,7 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
 BENCH_SCRIPT="${BENCH_SCRIPT:-${REPO_ROOT}/tools/bench_dsv41_real_load.py}"
-EFFORT_SCRIPT="${EFFORT_SCRIPT:-/mnt/data2/Deletable Test/p14_dsv41_effort_names/check_effort_names.sh}"
+EFFORT_SCRIPT="${EFFORT_SCRIPT:-/opt/banz-work}"
 CARD6_CONTAINER="${CARD6_CONTAINER:-}"
 REQUIRE_HOST_GUARDS="${REQUIRE_HOST_GUARDS:-1}"
 SKIP_EFFORT_CHECK="${SKIP_EFFORT_CHECK:-0}"

@@ -529,16 +529,16 @@ TokenCyclicKvPlan TokenCyclicKvPlan::glm53_flash_tp8(
 
 TokenCyclicKvPlan TokenCyclicKvPlan::qwen4_35b_a3b_tp4(
     uint64_t kv_hbm_budget_bytes_per_card) noexcept {
-    // 10 SparseGQA layers (`models/qwen4_35b_a3b.json`):
-    //   2 * 4 kv_heads * 128 head_dim = 1024 elems INT4 (512 B) + group-32 BF16 scales (64 B)
-    //   = 576 B/layer/tok -> 5,760 B/tok cluster-wide -> 1,440 B/tok/card on TP4.
+    // 10 SparseGQA layers as the Qwen4 runner holds them (`models/qwen4_35b_a3b.json`, tools/banz_qwen4_kv_arena.hpp):
+    //   K and V of 2 kv_heads * 256 head_dim = 1024 elems INT4 (512 B) + one FP32 scale a head (16 B)
+    //   = 528 B/layer/tok -> 5,280 B/tok cluster-wide -> 1,320 B/tok/card on TP4.
     TokenCyclicKvConfig cfg{};
     cfg.world_size                    = 4u;
     cfg.num_kv_layers                 = 10u;
     cfg.quant_dim_per_layer           = 1024u;
     cfg.quant_bits                    = 4u;
-    cfg.group_size                    = 32u;
-    cfg.scale_bytes                   = 2u;
+    cfg.group_size                    = 256u;
+    cfg.scale_bytes                   = 4u;
     cfg.unquant_bf16_dim_per_layer    = 0u;
     cfg.aux_bytes_per_layer_per_token = 0u;
     cfg.prefix_grain_tokens           = kPrefixGrainTokens;

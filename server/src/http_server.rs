@@ -59,6 +59,7 @@ use serde::Serialize;
 use serde_json::{Map, Value};
 use tokio::sync::mpsc;
 
+use crate::continue_chat::ChatStream;
 use crate::concurrency_turbo::{
     AutoProfileLookup, DEFAULT_AUTO_PROFILE_LOOKUP_PATH, SpecModelKind,
     resolve_auto_profile_or_fallback, select_adaptive_spec_for_levers,
@@ -126,26 +127,63 @@ const STALE_QWEN23_EOS_TOKEN_IDS: [u32; 2] = [151_645, 151_643];
 pub enum ReasoningEffortLevel {
     XHigh,
     High,
+    /// Only where the model has one of its own (`has_medium_effort`), else High.
+    Medium,
     Low,
     Off,
 }
 
+/// Models whose template knows a medium effort.
+fn has_medium_effort(spec: &ModelSpec) -> bool {
+    crate::muse_serve::is_muse_spec(spec)
+}
+
+/// What `/v1/models` tells about the model beside its name and context.
+fn model_facts(spec: &ModelSpec, policy: &ReasoningPolicy, cards: u32) -> Map<String, Value> {
+    let mut facts = Map::from_iter([("family".into(), Value::from(spec.family.as_str())), ("cards".into(), Value::from(cards))]);
+    let efforts: Vec<&str> = spec.thinking_efforts.iter().map(String::as_str).filter(|e| *e != "none" || !policy.force_thinking).collect();
+    let known = |name: &&str| efforts.contains(name);
+    let default = match policy.default_effort {
+        ReasoningEffortLevel::Off => efforts.first().copied(),
+        ReasoningEffortLevel::XHigh => Some("xhigh").filter(known).or(Some("max")),
+        level => Some(level.as_str()),
+    };
+    if let Some(default) = default.filter(known) {
+        facts.insert("thinking_efforts".into(), Value::from(efforts.clone()));
+        facts.insert("default_thinking_effort".into(), Value::from(default));
+    }
+    facts
+}
+
+/// The effort name an Anthropic client sends (`output_config.effort`).
+fn output_config_effort(output_config: Option<&Value>) -> Option<&str> {
+    output_config?.get("effort")?.as_str()
+}
+
 impl ReasoningEffortLevel {
-    /// Parses a reasoning effort string (`xhigh | high | low | off`; `max` maps to `XHigh` for GLM).
-    pub fn parse(raw: &str, allow_glm_max_alias: bool) -> Result<Self, String> {
+    /// Every name a client of either protocol sends.
+    pub fn parse(raw: &str) -> Result<Self, String> {
         match raw.trim().to_ascii_lowercase().as_str() {
-            "xhigh" => Ok(Self::XHigh),
+            "xhigh" | "max" | "ultra" => Ok(Self::XHigh),
             "high" => Ok(Self::High),
-            "low" => Ok(Self::Low),
-            "off" => Ok(Self::Off),
-            "max" if allow_glm_max_alias => Ok(Self::XHigh),
-            other => Err(if allow_glm_max_alias {
-                format!(
-                    "invalid reasoning_effort {other:?}; expected one of: xhigh, max, high, low, off"
-                )
-            } else {
-                format!("invalid reasoning_effort {other:?}; expected one of: xhigh, high, low, off")
-            }),
+            "medium" => Ok(Self::Medium),
+            "low" | "minimal" => Ok(Self::Low),
+            "off" | "none" => Ok(Self::Off),
+            other => Err(format!(
+                "invalid reasoning_effort {other:?}; expected one of: max, xhigh, high, medium, low, minimal, none, off"
+            )),
+        }
+    }
+
+    /// The names a server's own start takes for its default: a wrong one must stop the start.
+    fn parse_start_default(raw: &str, takes_max: bool) -> Result<Self, String> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "max" if takes_max => Ok(Self::XHigh),
+            name @ ("xhigh" | "high" | "low" | "off") => Self::parse(name),
+            other => Err(format!(
+                "invalid reasoning_effort {other:?}; expected one of: xhigh, {}high, low, off",
+                if takes_max { "max, " } else { "" }
+            )),
         }
     }
 
@@ -153,6 +191,7 @@ impl ReasoningEffortLevel {
         match self {
             Self::XHigh => "xhigh",
             Self::High => "high",
+            Self::Medium => "medium",
             Self::Low => "low",
             Self::Off => "off",
         }
@@ -162,7 +201,7 @@ impl ReasoningEffortLevel {
     pub const fn glm_wire_str(self) -> Option<&'static str> {
         match self {
             Self::XHigh => Some("max"),
-            Self::High => Some("high"),
+            Self::High | Self::Medium => Some("high"),
             Self::Low | Self::Off => None,
         }
     }
@@ -171,7 +210,7 @@ impl ReasoningEffortLevel {
     pub const fn qwen4_system_header(self) -> Option<&'static str> {
         match self {
             Self::XHigh => Some("Reasoning effort is set to xhigh."),
-            Self::High => Some("Reasoning effort is set to high."),
+            Self::High | Self::Medium => Some("Reasoning effort is set to high."),
             Self::Low => Some("Reasoning effort is set to low."),
             Self::Off => None,
         }
@@ -257,7 +296,7 @@ impl ReasoningPolicy {
             policy.clear_thinking = clear;
         }
         if let Some(ref raw_effort) = cfg.reasoning_effort {
-            let parsed = ReasoningEffortLevel::parse(raw_effort, is_glm)?;
+            let parsed = ReasoningEffortLevel::parse_start_default(raw_effort, is_glm)?;
             if parsed == ReasoningEffortLevel::Off {
                 if policy.force_thinking {
                     match policy.force_action {
@@ -375,7 +414,8 @@ impl ReasoningPolicy {
             .as_deref()
             .or(kw_effort)
             .or(extra_effort)
-            .or(extra_reasoning_effort);
+            .or(extra_reasoning_effort)
+            .or_else(|| output_config_effort(req.extra.get("output_config")).filter(|_| anthropic_enable_thinking != Some(false)));
         self.resolve_reasoning_fields(
             spec,
             raw_effort,
@@ -412,7 +452,10 @@ impl ReasoningPolicy {
         };
         let anthropic_enable_thinking = obj.get("thinking").and_then(parse_anthropic_thinking_field);
 
-        let raw_effort = top_effort.or(kw_effort).or(responses_effort);
+        let raw_effort = top_effort
+            .or(kw_effort)
+            .or(responses_effort)
+            .or_else(|| output_config_effort(obj.get("output_config")).filter(|_| anthropic_enable_thinking != Some(false)));
         self.resolve_reasoning_fields(
             spec,
             raw_effort,
@@ -457,9 +500,10 @@ impl ReasoningPolicy {
         let enable_thinking = merged_enable.or(anthropic_enable_thinking);
 
         let requested_effort = match raw_effort {
-            Some(s) => Some(ReasoningEffortLevel::parse(s, is_glm)?),
+            Some(s) => Some(ReasoningEffortLevel::parse(s)?),
             None => None,
-        };
+        }
+        .map(|e| if e == ReasoningEffortLevel::Medium && !has_medium_effort(spec) { ReasoningEffortLevel::High } else { e });
 
         if enable_thinking == Some(false)
             && let Some(eff) = requested_effort
@@ -643,6 +687,10 @@ pub struct ServerConfig {
     /// Optional extended post-ready watchdog timeout in seconds while awaiting first token of a
     /// prefill (`--runner-prefill-timeout-secs` / `BANZ_RUNNER_PREFILL_TIMEOUT_SECS`, default `120`, `0` = use watchdog).
     pub runner_prefill_timeout_secs: Option<u64>,
+    /// Open chats go on after a runner restart, each at most once (`BANZ_RESUME_AFTER_RESTART=1`, default off).
+    pub continue_chats: bool,
+    /// Answer formats (`response_format` and its like) are followed or refused, never dropped (`BANZ_CORE_GUIDED=1`).
+    pub guided: bool,
     /// Optional API key protecting `/v1/*` and `/metrics` via `Authorization: Bearer` or `x-api-key`
     /// (`--api-key` / `BANZ_API_KEY`, default `None` = disabled; empty string rejected fail-closed).
     pub api_key: Option<String>,
@@ -659,7 +707,7 @@ pub struct ServerConfig {
     pub nvme_l2_store: Option<Arc<NvmePrefixL2Store>>,
     /// Minimum free HBM reserve in GiB before spilling warm prefix blocks or rejecting (`--min-free-hbm-gib`, default `2.0`).
     pub min_free_hbm_gib: f64,
-    /// Streaming infinite repetition-loop guard window (`--max-repeat-window`, default `64`, `0` disables).
+    /// Streaming infinite repetition-loop guard window (`--max-repeat-window`, default `0` = off).
     pub max_repeat_window: usize,
     /// Optional 1-token golden boot check prompt token ID (`--boot-check-prompt-id`).
     pub boot_check_prompt_id: Option<u32>,
@@ -677,6 +725,8 @@ pub struct ServerConfig {
     pub spec_path: Option<String>,
     /// Default output token budget when omitted by caller (default 4096, capped at `max_context`).
     pub default_max_output_tokens: usize,
+    /// The sampling of a request that names none (`--default-top-p`, `--default-top-k`; default: 1.0 and none).
+    pub default_sampling: resin_http::Sampling,
     /// Number of Data-Parallel replicas managed by `DpPrefixRouter` (e.g., 1, 2 for 2xTP4, 8 for 8xTP1).
     pub dp_replicas: usize,
     /// Optional explicit EOS token IDs merged with `spec.eos_token_ids` and HF tokenizer special tokens.
@@ -743,6 +793,8 @@ impl Default for ServerConfig {
             runner_startup_timeout_secs: None,
             runner_watchdog_timeout_secs: None,
             runner_prefill_timeout_secs: None,
+            continue_chats: false,
+            guided: false,
             api_key: None,
             allow_request_levers: false,
             client_send_timeout: Duration::from_secs(DEFAULT_CLIENT_SEND_TIMEOUT_SECS),
@@ -758,6 +810,7 @@ impl Default for ServerConfig {
             mme_cache_path: None,
             spec_path: None,
             default_max_output_tokens: DEFAULT_MAX_OUTPUT_TOKENS,
+            default_sampling: resin_http::Sampling::default(),
             dp_replicas: 1,
             eos_token_ids: Vec::new(),
             enable_prefix_prefill_skip: false,
@@ -998,15 +1051,7 @@ impl PromptTokenizer {
     /// Loads a real HF `tokenizer.json` from `cfg.tokenizer_path` or `cfg.model_dir/tokenizer.json`.
     /// Fails closed when no tokenizer is configured unless `cfg.enable_demo` (`--demo`) is set (`P0-5`).
     pub fn load_or_fallback(cfg: &ServerConfig, spec: &ModelSpec) -> Result<Self, String> {
-        let candidate: Option<PathBuf> = if let Some(path) = &cfg.tokenizer_path {
-            Some(PathBuf::from(path))
-        } else {
-            cfg.model_dir
-                .as_ref()
-                .map(|dir| Path::new(dir).join("tokenizer.json"))
-        };
-
-        match candidate {
+        match tokenizer_file(cfg) {
             Some(path) if path.is_file() => Self::from_file(&path),
             Some(path) if cfg.enable_demo => {
                 // Clean fallback ONLY when running `--demo` without a model dir on disk.
@@ -1310,6 +1355,21 @@ impl PromptTokenizer {
                 TokenizerDecoder::new_text_only(Arc::clone(tokenizer)),
             ))),
             Self::DeterministicFallback { .. } => Ok(None),
+        }
+    }
+
+    /// The reply parser of a model whose messages name their recipients; `None` for every other model.
+    pub fn reply_stream(
+        &self,
+        spec: &ModelSpec,
+        tools: &[Value],
+        drop_tools: bool,
+    ) -> Result<Option<crate::muse_serve::ReplyStream>, String> {
+        match self {
+            Self::HuggingFace { tokenizer, .. } if crate::muse_serve::is_muse_spec(spec) => {
+                crate::muse_serve::ReplyStream::new(tokenizer, tools, drop_tools).map(Some)
+            }
+            _ => Ok(None),
         }
     }
 
@@ -1750,6 +1810,18 @@ impl EngineTelemetry {
         v.is_finite().then_some(v)
     }
 
+    /// Counts a token guard stop. `Ok`: the answer only ran into a repetition loop, so it ends like one that ran out
+    /// of tokens and keeps its text and usage. `Err`: the token itself is bad, which is a server error.
+    fn note_guard_abort(&self, abort: &TokenGuardAbort) -> Result<(), String> {
+        if matches!(abort, TokenGuardAbort::RepetitionLoop { .. }) {
+            self.repeat_loop_aborts.fetch_add(1, Ordering::Relaxed);
+            eprintln!("[warn] answer ended: {abort}");
+            return Ok(());
+        }
+        self.nan_guard_aborts.fetch_add(1, Ordering::Relaxed);
+        Err(abort.to_string())
+    }
+
     /// Records measured cold/uncached prefill time (`ttft_ms`) for honest TTFT-saved estimates.
     pub fn record_prefill_observation(&self, uncached_tokens: usize, ttft_ms: f64) {
         if uncached_tokens == 0 || !ttft_ms.is_finite() || ttft_ms <= 0.0 {
@@ -2169,7 +2241,7 @@ impl EngineTelemetry {
             ),
             counter(
                 "banz_repeat_loop_aborts_total",
-                "Streaming decodes aborted by TokenStreamGuard on infinite repetition loop.",
+                "Answers ended (finish length) by TokenStreamGuard on an infinite repetition loop.",
                 self.repeat_loop_aborts.load(Ordering::Relaxed),
             ),
         ];
@@ -2414,6 +2486,12 @@ async fn ready_handler(State(telemetry): State<Arc<EngineTelemetry>>) -> Respons
     }
 }
 
+/// The runner's step reruns for `/health` (banz/core/step_rerun.hpp): zeros without a runner.
+fn step_reruns_json(bridge: Option<&RunnerBridge>) -> serde_json::Value {
+    let (reruns, refused_twice) = bridge.map_or((0, 0), RunnerBridge::step_rerun_counts);
+    serde_json::json!({"reruns": reruns, "refused_twice": refused_twice})
+}
+
 async fn augment_health_middleware(
     State(telemetry): State<Arc<EngineTelemetry>>,
     req: Request<Body>,
@@ -2436,6 +2514,7 @@ async fn augment_health_middleware(
             "host_kv_offload": telemetry.host_kv_offload.snapshot(),
             "min_free_hbm_bytes": telemetry.min_free_hbm_bytes,
             "reported_free_hbm_bytes": telemetry.current_free_hbm_bytes(),
+            "step_reruns": step_reruns_json(telemetry.runner_bridge.as_ref()),
         });
         if let Some(ref nvme) = telemetry.nvme_l2_store
             && nvme.is_enabled()
@@ -2662,6 +2741,7 @@ pub fn build_http_app_with_tokenizer(
             "--allow-request-levers requires --api-key or BANZ_API_KEY to be set".to_owned(),
         );
     }
+    let guided = resolve_guided(cfg)?;
     // Wave-9: clamp spec.max_context_tokens downward to the live runner KV/DSA arena ceiling when configured.
     if let Some(cap) = cfg.max_context_tokens.filter(|&c| c > 0) {
         spec.max_context_tokens = spec.max_context_tokens.min(cap);
@@ -2730,7 +2810,7 @@ pub fn build_http_app_with_tokenizer(
     }
     let min_free_hbm_bytes = (cfg.min_free_hbm_gib * (BYTES_PER_GIB as f64)).round() as u64;
 
-    // Resolve TP-tier concurrency preset (`TP1 default 32`, `TP2 12`, `TP4 32`, `TP8 32`),
+    // Resolve TP-tier concurrency preset (`TP1 default 32`, `TP2 16`, `TP4 32`, `TP8 32`),
     // honoring explicit `--max-batch` (e.g. `B=32/64` Qwen4 TP1, `C=16/24` GLM-5.3 TP4; `R4-01`)
     // or lifting above default if `--runner-args` explicitly requests a higher `--max-batch`/`--max-seqs`.
     let mut cb_cfg = ContinuousBatchConfig::for_world_size(cfg.world_size);
@@ -2751,19 +2831,13 @@ pub fn build_http_app_with_tokenizer(
     cb_cfg.mixed_budget.fair_admit_ms = cfg.fair_admit_ms;
 
     // Resolve backend mode (`auto|ffi|runner`).
-    let use_runner_backend = match cfg.backend {
-        BackendMode::Runner => {
-            if cfg.runner_bin.as_deref().is_none_or(|s| s.trim().is_empty()) {
-                return Err(
-                    "--backend runner requires --runner-bin <path> (e.g. banz_glm53_runner or banz_qwen4_tp_runner)"
-                        .to_owned(),
-                );
-            }
-            true
-        }
-        BackendMode::Ffi => false,
-        BackendMode::Auto => cfg.runner_bin.as_deref().is_some_and(|s| !s.trim().is_empty()),
-    };
+    let use_runner_backend = uses_runner(cfg);
+    if use_runner_backend && cfg.runner_bin.as_deref().is_none_or(|s| s.trim().is_empty()) {
+        return Err(
+            "--backend runner requires --runner-bin <path> (e.g. banz_glm53_runner or banz_qwen4_tp_runner)"
+                .to_owned(),
+        );
+    }
     let backend_mode_str = if use_runner_backend { "runner" } else { "ffi" };
 
     let runner_bridge = if use_runner_backend {
@@ -3051,12 +3125,13 @@ pub fn build_http_app_with_tokenizer(
     });
     let tok_for_counter = Arc::clone(&tokenizer);
     let spec_for_counter = spec.clone();
-    let policy_for_counter = reasoning_policy;
+    let policy_for_counter = reasoning_policy.clone();
     let token_counter: TokenCounter = Arc::new(move |req, reply| {
         let tok = Arc::clone(&tok_for_counter);
         let spec = spec_for_counter.clone();
         let policy = policy_for_counter.clone();
         tokio::task::spawn_blocking(move || {
+            let req = if guided { with_told_format(&spec, req) } else { req };
             let result = render_chat_prompt_with_policy(&spec, &req, &policy)
                 .and_then(|prompt| tok.encode_prompt(&prompt))
                 .map(|tokens| tokens.len());
@@ -3064,21 +3139,29 @@ pub fn build_http_app_with_tokenizer(
         });
     });
 
+    let takes_images = (crate::dsv41_serve::is_dsv41_spec(&spec) && crate::dsv41_vision::enabled())
+        || crate::mg_vision::takes_images(&spec);
+    let (context_length, context_limit) = crate::dsv41_serve::server_context(&spec);
     let routes = RouteConfig {
         enable_openai: true,
         enable_anthropic: true,
         enable_demo: cfg.enable_demo,
         enable_priority_scheduling: true,
         routed_dp_size: dp_replicas,
-        context_length: crate::dsv41_serve::context_limit(&spec, false).map_or(spec.max_context_tokens, |c| c.max_tokens),
-        image_passthrough: crate::dsv41_serve::is_dsv41_spec(&spec) && crate::dsv41_vision::enabled(),
-        input_modalities: if crate::dsv41_serve::is_dsv41_spec(&spec) && crate::dsv41_vision::enabled() {
+        context_length,
+        // Muse-Glimmer images always reach request_check, which refuses them by name while its vision is off.
+        image_passthrough: takes_images || crate::mg_vision::is_mg_spec(&spec),
+        input_modalities: if takes_images {
             vec!["text".into(), "image".into()]
         } else {
             vec!["text".into()]
         },
         model_aliases: crate::model_registry::served_name_aliases(&spec.model_id),
-        context_limit: crate::dsv41_serve::context_limit(&spec, crate::dsv41_serve::long_slot_enabled()),
+        model_facts: model_facts(&spec, &reasoning_policy, cfg.world_size),
+        context_limit: Some(context_limit),
+        guided,
+        request_check: Some(request_check(&spec, &reasoning_policy)),
+        sampling: cfg.default_sampling,
         ..RouteConfig::default()
     };
 
@@ -3269,6 +3352,11 @@ pub fn runner_bridge_config(
     let (startup_secs, watchdog_secs, prefill_secs) = resolve_runner_timeouts(cfg)?;
     let mut rcfg = RunnerBridgeConfig::new(bin, cfg.runner_args.clone());
     rcfg.max_inflight = burst_max_c.max(1);
+    rcfg.continue_chats = resolve_continue_chats(cfg)?;
+    rcfg.guided = resolve_guided(cfg)?;
+    if rcfg.guided {
+        rcfg.runner_env = guided_runner_env(cfg);
+    }
     rcfg.startup_timeout = Duration::from_secs(startup_secs);
     // A request (the boot probe first) may wait at the slot gate as long as the runner may take to start.
     rcfg.slot_wait_timeout = rcfg.slot_wait_timeout.max(rcfg.startup_timeout);
@@ -3279,6 +3367,108 @@ pub fn runner_bridge_config(
         Some(Duration::from_secs(prefill_secs.max(watchdog_secs)))
     };
     Ok(rcfg)
+}
+
+/// `BANZ_RESUME_AFTER_RESTART`: 1 on, 0 or unset off, anything else stops the start.
+fn resolve_continue_chats(cfg: &ServerConfig) -> Result<bool, String> {
+    if cfg.continue_chats || !cfg.apply_env_levers {
+        return Ok(cfg.continue_chats);
+    }
+    parse_continue_chats(std::env::var_os("BANZ_RESUME_AFTER_RESTART").as_deref())
+}
+
+fn parse_continue_chats(raw: Option<&std::ffi::OsStr>) -> Result<bool, String> {
+    parse_switch("BANZ_RESUME_AFTER_RESTART", raw)
+}
+
+/// A switch of the environment: 1 on, 0 or unset off, anything else stops the start.
+fn parse_switch(name: &str, raw: Option<&std::ffi::OsStr>) -> Result<bool, String> {
+    match raw.map(|v| v.to_string_lossy()).as_deref().map(str::trim) {
+        Some("1") => Ok(true),
+        None | Some("0" | "") => Ok(false),
+        Some(other) => Err(format!("invalid {name} {other:?}; expected 0 or 1")),
+    }
+}
+
+const GUIDED: &str = "BANZ_CORE_GUIDED";
+const GUIDED_TOKENIZER: &str = "BANZ_CORE_GUIDED_TOKENIZER";
+
+fn uses_runner(cfg: &ServerConfig) -> bool {
+    match cfg.backend {
+        BackendMode::Runner => true,
+        BackendMode::Auto => cfg.runner_bin.as_deref().is_some_and(|s| !s.trim().is_empty()),
+        BackendMode::Ffi => false,
+    }
+}
+
+/// `BANZ_CORE_GUIDED`: answer formats are followed, which only a runner can do.
+fn resolve_guided(cfg: &ServerConfig) -> Result<bool, String> {
+    let on = cfg.guided || (cfg.apply_env_levers && parse_switch(GUIDED, std::env::var_os(GUIDED).as_deref())?);
+    if on && !uses_runner(cfg) {
+        return Err(format!("{GUIDED}=1 needs --backend runner: no other backend follows an answer format"));
+    }
+    Ok(on)
+}
+
+/// The switch for the runner, with the tokenizer this server reads unless the environment already names one.
+fn guided_runner_env(cfg: &ServerConfig) -> Vec<(String, std::ffi::OsString)> {
+    let mut env = vec![(GUIDED.to_owned(), "1".into())];
+    if std::env::var_os(GUIDED_TOKENIZER).is_none_or(|v| v.is_empty())
+        && let Some(path) = tokenizer_file(cfg)
+    {
+        env.push((GUIDED_TOKENIZER.to_owned(), path.into_os_string()));
+    }
+    env
+}
+
+/// The `tokenizer.json` of this server: the named one, else the model folder's.
+fn tokenizer_file(cfg: &ServerConfig) -> Option<PathBuf> {
+    match &cfg.tokenizer_path {
+        Some(path) => Some(PathBuf::from(path)),
+        None => cfg.model_dir.as_ref().map(|dir| Path::new(dir).join("tokenizer.json")),
+    }
+}
+
+/// How a chat's answer format reaches the runner: as the plan it follows, or (formats off) as today's mask.
+fn answer_format(
+    follow: bool,
+    request: &ConversationRequest,
+) -> Result<(Option<StructuredOutputConstraint>, Option<Value>), String> {
+    if follow {
+        return Ok((None, resin_http::guided::plan_of(&request.tools, &request.extra)?));
+    }
+    Ok((StructuredOutputConstraint::from_request_fields(&request.tools, &request.extra)?, None))
+}
+
+/// The request with its schema told to the model, as `messages` for the chat template: a model that is only held to a
+/// format it knows nothing of is refused word after word. A template with a place for it (`message_control`) gets the
+/// schema there, any other the same words at the end of the system message.
+fn tell_format(messages: &mut Vec<Value>, schema: Value, message_control: bool) {
+    let is_system = |m: &Value| matches!(m.get("role").and_then(Value::as_str), Some("system" | "developer"));
+    if !messages.first().is_some_and(is_system) {
+        messages.insert(0, serde_json::json!({"role": "system", "content": ""}));
+    }
+    let Some(system) = messages[0].as_object_mut() else { return };
+    if message_control {
+        system.insert("response_format".into(), schema);
+        return;
+    }
+    let told = format!("## Response Format:\n\nYou MUST strictly adhere to the following schema to reply:\n{schema}");
+    match system.get_mut("content") {
+        Some(Value::Array(parts)) => parts.push(serde_json::json!({"type": "text", "text": format!("\n\n{told}")})),
+        Some(Value::String(text)) if !text.is_empty() => *text = format!("{text}\n\n{told}"),
+        _ => {
+            system.insert("content".into(), Value::String(told));
+        }
+    }
+}
+
+/// [`tell_format`] for a request that brings a format; every other request stays as it is.
+pub(crate) fn with_told_format(spec: &ModelSpec, mut request: ConversationRequest) -> ConversationRequest {
+    if let Ok(Some((_, schema))) = resin_http::guided::schema_in(&request.extra) {
+        tell_format(&mut request.messages, schema, crate::dsv41_serve::is_dsv41_spec(spec));
+    }
+    request
 }
 
 /// Resolves `(startup_secs, watchdog_secs, prefill_secs)` with precedence `CLI/cfg > env > default`.
@@ -3928,7 +4118,7 @@ fn estimate_model_kv_bytes_per_token(spec: &ModelSpec) -> u64 {
 #[allow(clippy::too_many_arguments)]
 async fn handle_runner_job(
     req_num: u64,
-    job: GenerationJob,
+    mut job: GenerationJob,
     bridge: RunnerBridge,
     spec: ModelSpec,
     reasoning_policy: ReasoningPolicy,
@@ -3984,23 +4174,35 @@ async fn handle_runner_job(
         }
     };
 
-    let constraint =
-        match StructuredOutputConstraint::from_request_fields(&job.request.tools, &job.request.extra)
-        {
-            Ok(c) => c,
-            Err(message) => {
-                let _ = job.events.send(GenerationEvent::Error { message }).await;
-                return;
-            }
-        };
+    let (constraint, guided) = match answer_format(bridge.follows_formats(), &job.request) {
+        Ok(format) => format,
+        Err(message) => {
+            let _ = job.events.send(GenerationEvent::Error { message }).await;
+            return;
+        }
+    };
+    if guided.is_some() {
+        job.request = with_told_format(&spec, job.request);
+    }
     let rendered_prompt =
-        match render_chat_prompt_with_policy(&spec, &job.request, &reasoning_policy) {
-            Ok(p) => p,
+        match render_chat_prompt_with_policy(
+            &spec,
+            &crate::mg_vision::marked_request(&spec, &job.request),
+            &reasoning_policy,
+        ) {
+            Ok(p) => crate::mg_vision::split_markers(&spec, p),
             Err(message) => {
                 let _ = job.events.send(GenerationEvent::Error { message }).await;
                 return;
             }
         };
+    let mut reply = match tokenizer.reply_stream(&spec, &job.request.tools, tool_choice_is_none(&job.request.extra)) {
+        Ok(reply) => reply,
+        Err(message) => {
+            let _ = job.events.send(GenerationEvent::Error { message }).await;
+            return;
+        }
+    };
     let starts_in_thinking = prompt_opens_unclosed_thinking(&rendered_prompt.rendered_text());
     let runner_caps = bridge.protocol_caps();
     let vocab_bitmask = constraint.map(|c| {
@@ -4046,6 +4248,8 @@ async fn handle_runner_job(
             &span_offsets,
             &tok_for_encode,
         );
+        // After the checkpoint ends: those past the first image are dropped by apply_to_runner_request.
+        let ids = crate::mg_vision::seat_placeholders(&spec_for_ckpt, &rendered_prompt, &span_offsets, ids)?;
         Ok::<(Vec<u32>, Vec<usize>), String>((ids, ckpts))
     })
     .await
@@ -4068,8 +4272,13 @@ async fn handle_runner_job(
     if job.events.is_closed() {
         return;
     }
+    // At most one image add-on takes a request; each passes every other model's ids through untouched.
+    let attached = match crate::dsv41_media::attach(&spec, &job.request, prompt_tokens, req_num).await {
+        Ok((tokens, None)) => crate::mg_vision::attach(&spec, &job.request, tokens, req_num).await,
+        other => other,
+    };
     let (prompt_tokens, vision_stage) =
-        match crate::dsv41_media::attach(&spec, &job.request, prompt_tokens, req_num).await {
+        match attached {
             Ok(pair) => pair,
             Err(message) => {
                 let _ = job.events.send(GenerationEvent::Error { message }).await;
@@ -4346,6 +4555,7 @@ async fn handle_runner_job(
         fence_generation: Some(runner_gen),
         prefill_budget_config: effective_prefill_budget_cfg,
         vocab_bitmask,
+        guided,
         levers: request_levers,
         steer: extract_optional_steer_flag(&job.request.extra),
         patch: extract_optional_patch_selector(&job.request.extra),
@@ -4366,7 +4576,7 @@ async fn handle_runner_job(
             }
             return;
         }
-        res = bridge.submit(runner_req) => res,
+        res = ChatStream::open(&bridge, runner_req) => res,
     };
     let mut stream = match submit_res {
         Ok(s) => s,
@@ -4381,9 +4591,6 @@ async fn handle_runner_job(
             return;
         }
     };
-    // Use exact generation recorded under `submit()`'s admission lock (Audit #38b NIT 2).
-    let admitted_gen = stream.admitted_generation();
-    runner_ck_guard.generation = admitted_gen;
 
     if !send_client_event(
         &job.events,
@@ -4516,16 +4723,14 @@ async fn handle_runner_job(
         }
 
         if let Err(abort) = token_guard.check_token(ev.tok, ev.prob, ev.logprob, ev.score_nan) {
-            match abort {
-                TokenGuardAbort::NonFiniteScore(_) | TokenGuardAbort::OutOfVocab { .. } => {
-                    telemetry.nan_guard_aborts.fetch_add(1, Ordering::Relaxed);
-                }
-                TokenGuardAbort::RepetitionLoop { .. } => {
-                    telemetry.repeat_loop_aborts.fetch_add(1, Ordering::Relaxed);
-                }
-            }
             stream.cancel();
-            stream_err = Some(abort.to_string());
+            match telemetry.note_guard_abort(&abort) {
+                Ok(()) => {
+                    hit_length = true;
+                    saw_done = true;
+                }
+                Err(message) => stream_err = Some(message),
+            }
             break;
         }
 
@@ -4603,7 +4808,9 @@ async fn handle_runner_job(
         } else {
             // Note: live banz_glm53_runner emits `"text":""` alongside `"tok": id`; treat empty
             // string as absent so the HF incremental stream decoder runs on every token!
-            let piece = if let Some(t) = ev.text.filter(|s| !s.is_empty()) {
+            let piece = if reply.is_some() {
+                String::new() // the reply parser reads the token itself
+            } else if let Some(t) = ev.text.filter(|s| !s.is_empty()) {
                 t
             } else if let Some(raw_tok) = ev.tok
                 && let Some(dec) = opt_decoder.as_mut()
@@ -4643,8 +4850,21 @@ async fn handle_runner_job(
                 }
             }
 
-            if !piece.is_empty() {
-                let deltas = if ev.is_thinking == Some(true) {
+            let framed = match (reply.as_mut(), ev.tok) {
+                (Some(reply), Some(tok)) => match reply.push(tok as u32) {
+                    Ok(deltas) => deltas,
+                    Err(e) => {
+                        stream.cancel();
+                        stream_err = Some(e);
+                        break;
+                    }
+                },
+                _ => Vec::new(),
+            };
+            if !piece.is_empty() || !framed.is_empty() {
+                let deltas = if reply.is_some() {
+                    framed
+                } else if ev.is_thinking == Some(true) {
                     tag_parser.push_thinking(&piece)
                 } else {
                     tag_parser.push(&piece)
@@ -4910,6 +5130,7 @@ async fn handle_runner_job(
     // instead of calling `stream.cancel()` prematurely. Eliminates spurious `requests_cancelled`
     // and `late_checkpoint_evictions` so `radix_prefix` indexes completed bit-63 checkpoints!
     if await_trailing_done && !cancelled_by_client && stream_err.is_none() {
+        stream.expect_end();
         const TRAILING_DONE_GRACE: Duration = Duration::from_secs(20);
         let grace_deadline = tokio::time::Instant::now() + TRAILING_DONE_GRACE;
         let mut got_trailing_done = false;
@@ -5004,6 +5225,10 @@ async fn handle_runner_job(
         }
     }
 
+    // Exact generation recorded under the admission lock (Audit #38b NIT 2), of the runner that ended the reply.
+    let admitted_gen = stream.admitted_generation();
+    runner_ck_guard.generation = admitted_gen;
+
     if let Ok(mut a) = paged_kv.lock() {
         if stream_err.is_none() && !cancelled_by_client && aligned_prefix > 0 {
             a.commit_prefix_blocks(req_num, &prompt_tokens);
@@ -5065,6 +5290,9 @@ async fn handle_runner_job(
         // P1-3: capture whether a <tool_call> block remained open/incomplete before finish().
         had_incomplete_tool = tag_parser.has_incomplete_tool_call();
         final_deltas.extend(tag_parser.finish());
+        if let Some(reply) = reply.as_mut() {
+            final_deltas.extend(reply.finish(hit_length));
+        }
         for d in final_deltas {
             match d {
                 ParsedStreamDelta::Reasoning(r) => {
@@ -6152,6 +6380,7 @@ impl BanzEngineWorker {
         let mut generated_tokens = 0usize;
         let mut sent_first_token = false;
         let mut ttft_ms = step_t0.elapsed().as_secs_f64() * 1000.0;
+        let mut repeat_stop = false;
         let mut eos_hit = false;
         let mut matched_stop_seq: Option<String> = None;
 
@@ -6180,15 +6409,8 @@ impl BanzEngineWorker {
             } else {
                 if let Err(abort) = token_guard.check_token(Some(i64::from(tok_u32)), None, None, None)
                 {
-                    match abort {
-                        TokenGuardAbort::RepetitionLoop { .. } => {
-                            self.telemetry.repeat_loop_aborts.fetch_add(1, Ordering::Relaxed);
-                        }
-                        _ => {
-                            self.telemetry.nan_guard_aborts.fetch_add(1, Ordering::Relaxed);
-                        }
-                    }
-                    return Err(abort.to_string());
+                    self.telemetry.note_guard_abort(&abort)?;
+                    repeat_stop = true;
                 }
                 let text = decoder.push_text_only(tok_u32)?;
                 let filtered = stop_filter.push_token_and_text(tok_u32, &text);
@@ -6228,7 +6450,7 @@ impl BanzEngineWorker {
 
         // 2) Iterative decode loop until EOS, stop string, or `max_out` tokens (`P0-4`).
         let mut decode_iter = 0u64;
-        while !eos_hit && matched_stop_seq.is_none() && generated_tokens < max_out {
+        while !eos_hit && !repeat_stop && matched_stop_seq.is_none() && generated_tokens < max_out {
             let regime = ContextRegime::classify(context_len);
             let decode_plan = self
                 .scheduler
@@ -6372,19 +6594,9 @@ impl BanzEngineWorker {
                 if let Err(abort) =
                     token_guard.check_token(Some(i64::from(tok_u32)), None, None, None)
                 {
-                    match abort {
-                        TokenGuardAbort::RepetitionLoop { .. } => {
-                            self.telemetry
-                                .repeat_loop_aborts
-                                .fetch_add(1, Ordering::Relaxed);
-                        }
-                        _ => {
-                            self.telemetry
-                                .nan_guard_aborts
-                                .fetch_add(1, Ordering::Relaxed);
-                        }
-                    }
-                    return Err(abort.to_string());
+                    self.telemetry.note_guard_abort(&abort)?;
+                    repeat_stop = true;
+                    break;
                 }
                 let piece = decoder.push_text_only(tok_u32)?;
                 let filtered = stop_filter.push_token_and_text(tok_u32, &piece);
@@ -6471,7 +6683,9 @@ impl BanzEngineWorker {
             output_tokens: generated_tokens,
             ttft_ms,
             eos_hit,
-            hit_length_limit: !eos_hit && matched_stop_seq.is_none() && generated_tokens >= max_out,
+            hit_length_limit: !eos_hit
+                && matched_stop_seq.is_none()
+                && (repeat_stop || generated_tokens >= max_out),
             already_streamed: true,
             matched_stop_seq,
         })
@@ -6856,6 +7070,25 @@ fn message_text_content(msg: &Value) -> String {
     out
 }
 
+/// What would fail in the worker for the request's own sake: a tool choice that names no tool, a chat the model's
+/// template cannot write, or an image the model cannot take now (mg_vision::check_request).
+fn request_check(spec: &ModelSpec, policy: &ReasoningPolicy) -> resin_http::RequestCheck {
+    let (spec, policy) = (spec.clone(), policy.clone());
+    resin_http::RequestCheck(Arc::new(move |req| {
+        StructuredOutputConstraint::from_request_fields(&req.tools, &req.extra)?;
+        crate::mg_vision::check_request(&spec, req)?;
+        render_chat_prompt_with_policy(&spec, &crate::mg_vision::marked_request(&spec, req), &policy).map(|_| ())
+    }))
+}
+
+/// A system message behind the first turn as a user's one: for templates that take instructions only at the start.
+fn later_system_as_user(messages: &mut [Value]) {
+    for m in messages.iter_mut().skip(1).filter(|m| m["role"] == "system") {
+        let text = message_text_content(m);
+        *m = serde_json::json!({"role": "user", "content": format!("<system-reminder>\n{text}\n</system-reminder>")});
+    }
+}
+
 fn build_recipe_value(req: &ConversationRequest, map_developer_to_system: bool) -> Value {
     let messages: Vec<Value> = if map_developer_to_system {
         req.messages
@@ -6887,7 +7120,7 @@ fn build_recipe_value(req: &ConversationRequest, map_developer_to_system: bool) 
     Value::Object(obj)
 }
 
-fn prepend_system_header(messages: &mut Vec<Value>, header: &str) {
+pub(crate) fn prepend_system_header(messages: &mut Vec<Value>, header: &str) {
     if let Some(first) = messages.first_mut()
         && first.get("role").and_then(Value::as_str) == Some("system")
         && let Some(obj) = first.as_object_mut()
@@ -7008,6 +7241,9 @@ pub fn render_chat_prompt_with_policy(
         let thinking_enabled = effort != ReasoningEffortLevel::Off;
         let mut payload = build_recipe_value(req, true);
         if let Some(obj) = payload.as_object_mut() {
+            if let Some(Value::Array(msgs)) = obj.get_mut("messages") {
+                later_system_as_user(msgs);
+            }
             if let Some(ref dir) = forced_tool_directive
                 && let Some(Value::Array(msgs)) = obj.get_mut("messages")
             {
@@ -7088,7 +7324,9 @@ pub fn render_chat_prompt_with_policy(
             .text("\n");
         Ok(prompt)
     } else if mt.starts_with(crate::dsv41_serve::MODEL_TYPE_PREFIX) {
-        crate::dsv41_serve::render(req)
+        crate::dsv41_serve::render(req, forced_tool_directive.as_deref())
+    } else if crate::muse_serve::is_muse_spec(spec) {
+        crate::muse_serve::render(req, policy.resolve_for_request(spec, req)?, forced_tool_directive.as_deref())
     } else if mt.starts_with("deepseek") {
         let mut prompt = Prompt::new();
         prompt.special(resin_recipe::deepseek::BOS);
@@ -7531,6 +7769,18 @@ mod tests {
         (status, String::from_utf8(bytes.to_vec()).unwrap())
     }
 
+    #[test]
+    fn open_chats_go_on_after_a_restart_only_when_asked() {
+        let parse = |raw: &str| parse_continue_chats(Some(std::ffi::OsStr::new(raw)));
+        assert_eq!(parse_continue_chats(None), Ok(false));
+        assert_eq!((parse(""), parse("0"), parse(" 1 ")), (Ok(false), Ok(false), Ok(true)));
+        assert!(parse("yes").is_err());
+        let cfg = ServerConfig { runner_bin: Some("runner".into()), apply_env_levers: false, ..ServerConfig::default() };
+        assert!(!runner_bridge_config(&cfg, 1).expect("config").continue_chats);
+        let on = ServerConfig { continue_chats: true, ..cfg };
+        assert!(runner_bridge_config(&on, 1).expect("config").continue_chats);
+    }
+
     // e2 C3e9c: the boot probe waits at the slot gate for a starting runner; a gate shorter than the startup budget
     // failed the DeepSeek 1214 boot check (engram pin plus setup past 300 s, startup budget 900 s).
     #[test]
@@ -7576,6 +7826,15 @@ mod tests {
         .await;
         assert_eq!(st, StatusCode::OK);
         assert!(body.contains("ok"));
+        let health: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(
+            health["step_reruns"]["reruns"], 0,
+            "/health counts step reruns: {body}"
+        );
+        assert_eq!(
+            health["step_reruns"]["refused_twice"], 0,
+            "/health counts second refusals: {body}"
+        );
 
         // 2) /v1/models
         let (st, body) = send_request(
@@ -7586,6 +7845,8 @@ mod tests {
         assert_eq!(st, StatusCode::OK);
         let models_json: Value = serde_json::from_str(&body).unwrap();
         assert_eq!(models_json["data"][0]["id"], "glm53_flash");
+        assert_eq!(models_json["data"][0]["cards"], 4);
+        assert_eq!(models_json["data"][0]["thinking_efforts"], json!(["high", "max"]));
 
         // 3) POST /v1/chat/completions (OpenAI)
         let chat_req = json!({
@@ -9263,7 +9524,7 @@ for raw in sys.stdin:
         assert_eq!(est, StatusCode::INTERNAL_SERVER_ERROR);
         assert!(ebody.contains("injected card fault"), "ebody={ebody}");
 
-        // 4) Streaming NaN score guard & exact repetition-loop guard abort cleanly!
+        // 4) A NaN score is a server error. A repetition loop ends the answer: the text so far, length, usage.
         let nan_req = serde_json::json!({
             "model": "glm53_flash",
             "messages": [{"role": "user", "content": "nan"}],
@@ -9296,9 +9557,36 @@ for raw in sys.stdin:
                 .unwrap(),
         )
         .await;
-        assert_eq!(rst, StatusCode::INTERNAL_SERVER_ERROR);
-        assert!(rbody.contains("repetition loop"), "rbody={rbody}");
+        assert_eq!(rst, StatusCode::OK, "rbody={rbody}");
+        let answer: Value = serde_json::from_str(&rbody).unwrap();
+        assert_eq!(answer["choices"][0]["finish_reason"], "length", "rbody={rbody}");
+        assert_eq!(answer["choices"][0]["message"]["content"], "aaaaaaa", "rbody={rbody}");
+        assert_eq!(answer["usage"]["completion_tokens"], 7, "rbody={rbody}");
         assert_eq!(app.telemetry.repeat_loop_aborts.load(Ordering::Relaxed), 1);
+
+        let mut loop_stream = rep_req.clone();
+        loop_stream["stream"] = true.into();
+        loop_stream["stream_options"] = serde_json::json!({"include_usage": true});
+        let (lst, lbody) = send_request(
+            app.router.clone(),
+            Request::post("/v1/chat/completions")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(loop_stream.to_string()))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(lst, StatusCode::OK);
+        let chunks = parse_sse_json_events(&lbody);
+        assert!(chunks.iter().all(|c| c.get("error").is_none()), "lbody={lbody}");
+        assert!(
+            chunks.iter().any(|c| c["choices"][0]["finish_reason"] == "length"),
+            "lbody={lbody}"
+        );
+        assert!(
+            chunks.iter().any(|c| c["usage"]["completion_tokens"] == 7),
+            "lbody={lbody}"
+        );
+        assert_eq!(app.telemetry.repeat_loop_aborts.load(Ordering::Relaxed), 2);
 
         // 5) SSE disconnect cancels in-flight runner request.
         let cancel_req = serde_json::json!({
@@ -10919,11 +11207,18 @@ for raw in sys.stdin:
         };
         let app = build_http_app(&cfg, &reg).expect("build v2 http app");
         let rb = app.runner_bridge.as_ref().unwrap();
-        for _ in 0..100 {
-            if rb.is_ready() {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
+        // The golden boot check is a real request (the first id): turn 1 must be admitted after it passed and left
+        // the runner, else one chat is decoding and the bridge rightly sends a prefill budget. Waits on that state
+        // (the 30 s bound only stops a hang).
+        let settle = tokio::time::Instant::now() + Duration::from_secs(30);
+        while app.telemetry.boot_check() != BootCheckState::Pass || rb.snapshot().inflight != 0 {
+            assert!(
+                tokio::time::Instant::now() < settle,
+                "boot check never settled: {:?}, inflight {}",
+                app.telemetry.boot_check(),
+                rb.snapshot().inflight
+            );
+            tokio::time::sleep(Duration::from_millis(1)).await;
         }
 
         // 1) /v1/engine/status exposes negotiated v2 caps + radix stats + prefill budget.
@@ -11837,9 +12132,9 @@ for raw in sys.stdin:
             "stats": {"output_tokens": 1, "draft_k": 7, "accepted_drafts": 5.25, "step_ms": 14.2},
         })
     elif tag == 13:
-        # Opus P2-2: bare `id` without `checkpoint_id` MUST be ignored (never clashes with req_id)!
+        # Review P2-2: bare `id` without `checkpoint_id` MUST be ignored (never clashes with req_id)!
         emit({"event": "checkpoint_evicted", "id": 9223372036854775822})
-        # Opus P2-3: both `checkpoint_id` AND `checkpoint_ids` in the same frame (with duplicate + 0)
+        # Review P2-3: both `checkpoint_id` AND `checkpoint_ids` in the same frame (with duplicate + 0)
         # MUST BOTH be processed without duplicating the shared ID!
         emit({
             "event": "checkpoint_evicted",
@@ -12839,6 +13134,29 @@ for line in sys.stdin:
         assert_eq!(st_o, StatusCode::OK);
         let over_json: Value = serde_json::from_str(&body_o).unwrap();
         assert_eq!(over_json["data"][0]["context_length"], glm_spec.max_context_tokens);
+    }
+
+    #[test]
+    fn the_models_list_tells_family_efforts_and_cards() {
+        let reg = ModelRegistry::with_builtin_presets();
+        let facts = |efforts: &[&str], change: fn(&mut ReasoningPolicy)| {
+            let mut spec = reg.specs().next().expect("a preset").clone();
+            spec.thinking_efforts = efforts.iter().map(|e| (*e).to_owned()).collect();
+            let mut policy = ReasoningPolicy::for_spec(&spec);
+            change(&mut policy);
+            Value::Object(model_facts(&spec, &policy, 2))
+        };
+        let all = ["none", "low", "high", "xhigh"];
+        let told = facts(&all, |_| ());
+        assert_eq!((&told["thinking_efforts"], &told["default_thinking_effort"], &told["cards"]), (&json!(all), &json!("high"), &json!(2)));
+        assert!(!told["family"].as_str().unwrap().is_empty());
+        assert_eq!(facts(&all, |p| p.force_thinking = true)["thinking_efforts"], json!(["low", "high", "xhigh"]));
+        let default = |efforts: &[&str], change| facts(efforts, change)["default_thinking_effort"].clone();
+        assert_eq!(default(&all, |p| p.default_effort = ReasoningEffortLevel::Off), "none");
+        assert_eq!(default(&["low", "high"], |p| p.default_effort = ReasoningEffortLevel::Off), "low");
+        assert_eq!(default(&all, |p| p.default_effort = ReasoningEffortLevel::XHigh), "xhigh");
+        assert_eq!(default(&["high", "max"], |p| p.default_effort = ReasoningEffortLevel::XHigh), "max");
+        assert_eq!(facts(&[], |_| ()).get("thinking_efforts"), None);
     }
 
     #[tokio::test]

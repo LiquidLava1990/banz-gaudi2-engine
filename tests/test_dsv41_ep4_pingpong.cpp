@@ -21,11 +21,14 @@
 //   7) Optional live ELF audit when `BANZ_EP4_PP_ELF_DIR` is set: `load_tpc_elf_text(..., reject_rodata=true)`
 //      verifies `.text < 24 KiB`, `0 B .rodata`, `0` SFU LUTs, `small_vlm == true` on all 4 ELFs.
 
-#include "banz/dyn_hbm_qman.hpp"
+#include "banz/core/dyn_qman_fetch.hpp"
+#include <algorithm>
+#include "banz/core/chain/dyn_hbm_qman.hpp"
 #include "banz/hw_direct_scal.hpp"
 #include "banz/native_mme_desc.hpp"
 #include "banz/tpc_elf.hpp"
 #include "banz_dsv41_direct_decode.hpp"
+#include "banz_dsv41_ep4_join6.hpp"
 #include "banz_dsv41_ep4_pingpong.hpp"
 
 #include <array>
@@ -209,7 +212,7 @@ dd::DirectDecodeLayerWeights make_ep4_layer(bool contiguous_w13) {
     return lw;
 }
 
-dd::DirectDecodeWorkspaceVas make_ws(uint32_t& dummy_mailbox) {
+dd::DirectDecodeWorkspaceVas make_ws() {
     dd::DirectDecodeWorkspaceVas ws{};
     uint64_t va = kHbmBase + 0x02000000ULL;
     auto next = [&](uint64_t sz = 0x100000ULL) {
@@ -248,8 +251,6 @@ dd::DirectDecodeWorkspaceVas make_ws(uint32_t& dummy_mailbox) {
     ws.comm_tx_hbm_va     = next();
     ws.comm_rx_hbm_va     = next();
     ws.zero_post_va       = next();
-    ws.host_n_used_ptr    = &dummy_mailbox;
-    ws.host_n_used_dev_va = kHostShared + 0x1000ULL;
     return ws;
 }
 
@@ -414,7 +415,7 @@ PackSimResult run_pack_qman_cpu_ref(const dd::Ep4PingPongQmanPlan& plan,
     for (int b = 0; b < n_w13; ++b) {
         std::array<uint32_t, 64> v{};
         fill_nop64(v);
-        if (b < n_act) {
+        if (b < n_act || b < int(cfg[197u])) {  // early fetch stages: always active
             const uint64_t rb = (b & 1) ? s13_b1 : s13_b0;
             write_slot16(v, 0u, y13_va + uint64_t(b) * y13_st, x_va + uint64_t(b) * x_str, rb);
             ++out.w13_exec_slots;
@@ -480,7 +481,7 @@ void verify_qman_buffer_integrity(const dd::Ep4PingPongQmanPlan& plan,
             CHECK(sim.code_u32[finish_u32 + 1u] == init_fin1);
             CHECK(stage_u32 + 256u == slots_u32);
 
-            const bool is_active = (static_cast<int>(s) < sim.n_act);
+            const bool is_active = (static_cast<int>(s) < sim.n_act) || s < banz::core::kDynQmanEarlyFetchStages;
             if (is_active) {
                 CHECK(sim.code_u32[slots_u32 + 0u] == kBulkW0);
                 CHECK(sim.code_u32[slots_u32 + 1u] == kBulkW1);
@@ -675,15 +676,28 @@ void test_sram_workspace_and_qman_plan() {
     std::printf("[PASS] (1-3) EP4 45.00 MiB disjoint SRAM, 7.43 MiB HBM ws (+overflow_flag_va), QMAN plans 16/18/20/24/36 (72/81/90/108/162 KiB) verified\n");
 }
 
+// The chain options the live runner compiles the EP4 FFN chain with.
+ge::ChainBuildOptions ep4_chain_options(uint64_t qman_hbm_va) {
+    ge::ChainBuildOptions opts{};
+    opts.use_tpc_auto_signal           = true;
+    opts.enable_shadow_preload         = true;
+    opts.omit_mme_qman_delay           = true;
+    opts.in_chain_sob_reset            = true;
+    opts.enable_tpc_shadow_preload_fix = true;
+    opts.enable_mme_hw_autosignal      = true;
+    opts.enable_qman_compaction        = true;
+    opts.enable_qman_delta_compaction  = false;
+    opts.mme_rw_qman_hbm_va            = qman_hbm_va;
+    return opts;
+}
+
 void test_real_compile_chain_images_both_layouts() {
     const auto d = make_ep4_dims();
     dd::DirectDecodeConfig cfg{};
     cfg.enabled         = true;
-    cfg.use_pcie_tpc_io = false;
     const auto kb = make_dummy_kernels();
     const auto mb = make_ep4_mme_bank(6u);
-    uint32_t mbx = 0u;
-    const auto ws = make_ws(mbx);
+    const auto ws = make_ws();
 
     dd::DirectDecodeAttnSramLayout attn_sram{};
     std::string err;
@@ -711,23 +725,14 @@ void test_real_compile_chain_images_both_layouts() {
 
                 const bool with_sh = (rank == 0u);
                 err.clear();
-                const auto ops = dd::detail_dag::build_ffn_ep4_pingpong_chain_ops(
+                const auto ops = dd::detail_dag::build_ffn_pingpong_ops(
                     6u, rank, d, cfg, attn_sram, kb, mb, layer, ws, bind,
                     ws.comm_rx_hbm_va, ws.comm_tx_hbm_va, with_sh, with_sh, &err);
                 if (!err.empty()) std::fprintf(stderr, "build_ffn_ep4(k=%u) err=%s\n", k_sram, err.c_str());
                 CHECK(!ops.empty());
 
                 ge::ChainSyncConfig sync_cfg{};
-                ge::ChainBuildOptions opts{};
-                opts.use_tpc_auto_signal           = true;
-                opts.enable_shadow_preload         = true;
-                opts.omit_mme_qman_delay           = true;
-                opts.in_chain_sob_reset            = true;
-                opts.enable_tpc_shadow_preload_fix = true;
-                opts.enable_mme_hw_autosignal      = true;
-                opts.enable_qman_compaction        = true;
-                opts.enable_qman_delta_compaction  = false;
-                opts.mme_rw_qman_hbm_va            = bind.ws.qman_hbm_va;
+                const ge::ChainBuildOptions opts = ep4_chain_options(bind.ws.qman_hbm_va);
 
                 ge::CompiledChainImages img{};
                 err.clear();
@@ -786,13 +791,13 @@ void test_real_compile_chain_images_both_layouts() {
                                              bind.ws, bind.sram, 0u, bind.plan, &err));
         const auto layer = make_ep4_layer(false);
         err.clear();
-        CHECK(dd::detail_dag::build_ffn_ep4_pingpong_chain_ops(
+        CHECK(dd::detail_dag::build_ffn_pingpong_ops(
                   6u, 0u, bad_d, cfg, attn_sram, kb, mb, layer, ws, bind,
                   ws.comm_rx_hbm_va, ws.comm_tx_hbm_va, true, true, &err).empty());
         CHECK(!err.empty());
 
         err.clear();
-        CHECK(dd::detail_dag::build_ffn_ep4_pingpong_chain_ops(
+        CHECK(dd::detail_dag::build_ffn_pingpong_ops(
                   8u, 0u, d, cfg, attn_sram, kb, mb, layer, ws, bind,
                   ws.comm_rx_hbm_va, ws.comm_tx_hbm_va, true, true, &err).empty());
         CHECK(!err.empty());
@@ -800,13 +805,267 @@ void test_real_compile_chain_images_both_layouts() {
         auto bad_layer = layer;
         bad_layer.w1_pk_va[7] += 4096ULL; // Break uniform spacing
         err.clear();
-        CHECK(dd::detail_dag::build_ffn_ep4_pingpong_chain_ops(
+        CHECK(dd::detail_dag::build_ffn_pingpong_ops(
                   6u, 0u, d, cfg, attn_sram, kb, mb, bad_layer, ws, bind,
                   ws.comm_rx_hbm_va, ws.comm_tx_hbm_va, true, true, &err).empty());
         CHECK(!err.empty());
     }
 
     std::printf("[PASS] (4,6) Real EP4 Ping-Pong chains (24/27/54 stages for k_sram=16/18/36) compile & pass CCB/scanner for live 4D & contig layouts\n");
+}
+
+// Which joined form a live launch becomes (-1: a launch the join leaves alone).
+int join6_form_of(const ge::ChainOpSpec& op, const dd::Ep4PingPongKernels& pk, const dd::DirectDecodeKernelBank& kb) {
+    if (op.engine_group != ge::kScalGroupTpc) return -1;
+    const uint64_t va = op.tpc.kernel_text_hbm_va;
+    if (va == pk.deq_batched_f8.hbm_va) return dd::kEp4Join6ModeDeq;
+    if (va == pk.sram_swiglu_f8.hbm_va) return dd::kEp4Join6ModeSwiglu;
+    if (va == kb.shared_mid_f8.hbm_va) return dd::kEp4Join6ModeMid;
+    return -1;
+}
+
+bool same_tensors(const ge::ChainOpSpec& a, const ge::ChainOpSpec& b) {
+    if (a.tpc.tensors.size() != b.tpc.tensors.size()) return false;
+    for (size_t i = 0; i < a.tpc.tensors.size(); ++i) {
+        if (std::memcmp(&a.tpc.tensors[i], &b.tpc.tensors[i], sizeof(ge::BlockTpcTensor)) != 0) return false;
+    }
+    return true;
+}
+
+// Everything of a launch but its program and SRFs.
+bool same_launch_shape(const ge::ChainOpSpec& a, const ge::ChainOpSpec& b) {
+    bool same = a.engine_group == b.engine_group && a.flags == b.flags && a.wait_sob_mask == b.wait_sob_mask &&
+                a.signal_after == b.signal_after && a.signal_sob_slot == b.signal_sob_slot &&
+                a.tpc_start_engine == b.tpc_start_engine && a.dyn_tpc_qman_off == b.dyn_tpc_qman_off &&
+                a.dyn_tpc_qman_size == b.dyn_tpc_qman_size && a.tpc.small_vlm == b.tpc.small_vlm && same_tensors(a, b);
+    for (int i = 0; i < 5; ++i) {
+        same = same && a.tpc.grid_size[i] == b.tpc.grid_size[i] && a.tpc.box_size[i] == b.tpc.box_size[i];
+    }
+    return same;
+}
+
+// BANZ_DSV41_EP4_JOIN6 hook point: with the unpack, SwiGLU and shared mid entries pointed at one joined program,
+// every unpack and SwiGLU launch of the 6-row EP4 chain and the rank 0 shared mid launch run that program with the
+// mode word first and their live SRFs after it; every other launch and the whole MME image stay as they were.
+void test_join6_forms_in_chain() {
+    const auto d = make_ep4_dims();
+    dd::DirectDecodeConfig cfg{};
+    cfg.enabled         = true;
+    cfg.late_shared     = true;  // live: the rank 0 shared tail runs between the W13 and W2 unpacks
+    const auto kb = make_dummy_kernels();
+    const auto mb = make_ep4_mme_bank(6u);
+    const auto ws = make_ws();
+    dd::DirectDecodeAttnSramLayout attn_sram{};
+    std::string err;
+    CHECK(dd::DirectDecodeAttnSramLayout::build(kSramBase, kSramBytes, 6u, d, attn_sram, &err));
+    const auto lay   = dd::Ep4PingPongWorkspaceLayout::compute(6u, /*include_qman_in_slab=*/false);
+    const auto layer = make_ep4_layer(false);
+    dd::DirectDecodeEp4PingPongBinding bind{};
+    bind.kernels = make_dummy_ep4_kernels();
+    bind.ws      = lay.bind(0x1001601600000000ULL, true, 0x1001600152000000ULL);
+    CHECK(dd::Ep4PingPongSramLayout::build(kSramBase, kSramBytes, attn_sram, bind.sram, &err));
+    CHECK(dd::Ep4PingPongQmanPlan::build(mb.moe_w13_cap8, mb.moe_w2_cap8, bind.ws, bind.sram, 0u, bind.plan, &err,
+                                         /*ep_strided=*/true, 4u, 18u));
+
+    auto bind_join = bind;
+    dd::DirectDecodeKernelEntry joined{};
+    joined.hbm_va    = kHbmBase + 0x00F00000ULL;
+    joined.code_hash = joined.hbm_va;
+    joined.small_vlm = true;  // as the dummy live programs here
+    CHECK(dd::ep4_join6_apply(joined, kb.shared_mid_f8, bind_join.kernels));
+
+    const auto ops_live = dd::detail_dag::build_ffn_pingpong_ops(
+        6u, 0u, d, cfg, attn_sram, kb, mb, layer, ws, bind, ws.comm_rx_hbm_va, ws.comm_tx_hbm_va, true, true, &err);
+    const auto ops_join = dd::detail_dag::build_ffn_pingpong_ops(
+        6u, 0u, d, cfg, attn_sram, kb, mb, layer, ws, bind_join, ws.comm_rx_hbm_va, ws.comm_tx_hbm_va, true, true,
+        &err);
+    if (!err.empty()) std::fprintf(stderr, "join6 build err=%s\n", err.c_str());
+    CHECK(!ops_live.empty() && ops_live.size() == ops_join.size());
+
+    uint32_t forms[3] = {0u, 0u, 0u};
+    for (size_t i = 0; i < ops_live.size() && i < ops_join.size(); ++i) {
+        const auto& a = ops_live[i];
+        const auto& b = ops_join[i];
+        CHECK(same_launch_shape(a, b));
+        const int mode = join6_form_of(a, bind.kernels, kb);
+        if (mode < 0) {
+            CHECK(b.tpc.kernel_text_hbm_va == a.tpc.kernel_text_hbm_va && b.tpc.srfs == a.tpc.srfs);
+            continue;
+        }
+        ++forms[mode];
+        std::vector<uint32_t> want = a.tpc.srfs;
+        want.insert(want.begin(), static_cast<uint32_t>(mode));
+        CHECK(b.tpc.kernel_text_hbm_va == joined.hbm_va && b.tpc.code_hash == joined.code_hash);
+        CHECK(b.tpc.srfs == want);
+    }
+    // k_sram 18: 18 W13 + 9 W2 unpack stages, SwiGLU waves A and B, one shared mid on rank 0.
+    CHECK(forms[0] == 27u && forms[1] == 2u && forms[2] == 1u);
+
+    ge::ChainSyncConfig sync_cfg{};
+    const ge::ChainBuildOptions opts = ep4_chain_options(bind.ws.qman_hbm_va);
+    ge::CompiledChainImages img_live{}, img_join{};
+    CHECK(ge::compile_chain_images(ops_live, sync_cfg, opts, img_live, &err));
+    CHECK(ge::compile_chain_images(ops_join, sync_cfg, opts, img_join, &err));
+    if (!err.empty()) std::fprintf(stderr, "join6 compile err=%s\n", err.c_str());
+    CHECK(img_join.dyn_hbm_qman_count == img_live.dyn_hbm_qman_count && img_join.dyn_hbm_qman_count == 27u);
+    CHECK(img_join.mme_img == img_live.mme_img);
+    CHECK(img_join.tpc_op_count == img_live.tpc_op_count && img_join.mme_op_count == img_live.mme_op_count);
+    std::printf("[PASS] (7) BANZ_DSV41_EP4_JOIN6: 27 unpack, 2 SwiGLU and 1 shared mid launches on one program, mode "
+                "word first, all else and the MME image unchanged\n");
+}
+
+uint64_t tensor_va(const ge::BlockTpcTensor& t) { return (uint64_t(t.base_addr_high) << 32) | t.base_addr_low; }
+
+bool same_sections(const std::vector<banz::core::StageSection>& got,
+                   const std::vector<std::array<uint32_t, 3>>& want) {
+    bool same = got.size() == want.size();
+    for (size_t i = 0; same && i < got.size(); ++i) {
+        same = got[i].first_stage == want[i][0] && got[i].batch == want[i][1] && got[i].jobs == want[i][2];
+    }
+    return same;
+}
+
+// BANZ_DSV41_STAGE_COUNTS (addons/dsv41/runner/banz_dsv41_ep4_pingpong.hpp): list sections follow the chain's stage runs.
+void test_stage_counts_sections() {
+    CHECK(same_sections(dd::pingpong_count_sections(36u, 18u, 24u),
+                        {{0u, 1u, 26u}, {26u, 1u, 10u}, {0u, 2u, 2u}, {2u, 2u, 16u}, {0u, 1u, 36u}, {0u, 2u, 18u}}));
+    CHECK(same_sections(dd::pingpong_count_sections(18u, 9u, dd::pingpong_wave_a(18u)),
+                        {{0u, 1u, 14u}, {14u, 1u, 4u}, {0u, 2u, 2u}, {2u, 2u, 7u}, {0u, 1u, 18u}, {0u, 2u, 9u}}));
+    CHECK(same_sections(dd::pingpong_count_sections(8u, 4u, dd::pingpong_wave_a(8u)),
+                        {{0u, 1u, 6u}, {6u, 1u, 2u}, {0u, 2u, 2u}, {2u, 2u, 2u}, {0u, 1u, 8u}, {0u, 2u, 4u}}));
+}
+
+// Every layer's copy = the shared config words 0 to 197 (197: the early fetch stages, 2 in every plan) plus its own
+// block; a shared word past 197 in use refuses. The plan's own config takes the block.
+void test_stage_counts_copies() {
+    const banz::core::CountLayout l = dd::pingpong_count_layout(43u, 18u, 9u, dd::pingpong_wave_a(18u));
+    std::vector<uint32_t> shared(256u, 0u), copies;
+    for (uint32_t i = 0u; i < 198u; ++i) shared[i] = 0x1000u + i;
+    std::string err;
+    CHECK(dd::pingpong_count_cfg_copies(shared, l, copies, &err) && copies.size() == 43u * 256u);
+    bool copies_ok = copies.size() == 43u * 256u;
+    for (uint32_t slot = 0u; copies_ok && slot < 43u; ++slot) {
+        const uint32_t* c = copies.data() + size_t(slot) * 256u;
+        copies_ok = std::memcmp(c, shared.data(), 198u * 4u) == 0 && c[198] == banz::core::kCountMagic &&
+                    (c[199] & 0xFFu) == slot && c[200] == 64u;
+    }
+    CHECK(copies_ok);
+    shared[200] = 7u;
+    CHECK(!dd::pingpong_count_cfg_copies(shared, l, copies, &err));
+    const std::vector<uint32_t> rows = dd::pingpong_count_region_fill(l);
+    CHECK(rows.size() == banz::core::region_words(l) && rows[0] == 0u &&
+          rows[banz::core::count_row_word(l, 42u)] == 14u && rows[banz::core::log_row_word(l, 42u)] == 0u);
+}
+
+struct CountsFixture {
+    dd::DirectDecodeDims               d = make_ep4_dims();
+    dd::DirectDecodeConfig             cfg{};
+    dd::DirectDecodeKernelBank         kb = make_dummy_kernels();
+    dd::DirectDecodeMmeBank            mb = make_ep4_mme_bank(6u);
+    dd::DirectDecodeWorkspaceVas       ws = make_ws();
+    dd::DirectDecodeAttnSramLayout     attn_sram{};
+    dd::DirectDecodeLayerWeights       layer = make_ep4_layer(false);
+    dd::DirectDecodeEp4PingPongBinding bind{};
+    std::string                        err;
+
+    CountsFixture() {
+        cfg.enabled           = true;
+        cfg.late_shared       = true;
+        CHECK(dd::DirectDecodeAttnSramLayout::build(kSramBase, kSramBytes, 6u, d, attn_sram, &err));
+        const auto lay = dd::Ep4PingPongWorkspaceLayout::compute(6u, /*include_qman_in_slab=*/false);
+        bind.kernels   = make_dummy_ep4_kernels();
+        bind.ws = lay.bind(0x1001601600000000ULL, true, 0x1001600152000000ULL);
+        CHECK(dd::Ep4PingPongSramLayout::build(kSramBase, kSramBytes, attn_sram, bind.sram, &err));
+        CHECK(dd::Ep4PingPongQmanPlan::build(mb.moe_w13_cap8, mb.moe_w2_cap8, bind.ws, bind.sram, 0u, bind.plan, &err,
+                                             /*ep_strided=*/true, 4u, 18u));
+    }
+    std::vector<ge::ChainOpSpec> ops(const dd::DirectDecodeEp4PingPongBinding& b) {
+        return dd::detail_dag::build_ffn_pingpong_ops(6u, 0u, d, cfg, attn_sram, kb, mb, layer, ws, b,
+                                                                ws.comm_rx_hbm_va, ws.comm_tx_hbm_va, true, true, &err);
+    }
+};
+
+// The config every plan builds has its early fetch word set and still takes the count block of every layer.
+void test_stage_counts_on_a_real_plan() {
+    CountsFixture               f;
+    const auto&                 p = f.bind.plan;
+    const std::vector<uint32_t> cfg(p.cfg_u32.begin(), p.cfg_u32.end());
+    const auto l = dd::pingpong_count_layout(43u, p.n_w13_stages, p.n_w2_stages, p.swiglu_wave_a);
+    std::vector<uint32_t> copies;
+    std::string           err;
+    CHECK(cfg[197] == 2u && dd::pingpong_count_cfg_copies(cfg, l, copies, &err) && copies.size() == 43u * 256u);
+    CHECK(copies.size() > 256u * 42u + 198u && copies[256u * 42u + 197u] == 2u &&
+          copies[256u * 42u + 198u] == banz::core::kCountMagic);
+}
+
+// With counts on only the pack launch changes: its config tensor is the layer's copy and its latch tensor the longer
+// count region; every other tensor, its SRFs and every other launch stay as with counts off.
+bool counts_launch_ok(const ge::ChainOpSpec& a, const ge::ChainOpSpec& b, size_t cfg_t, uint64_t copy_va,
+                      uint64_t region_va, uint32_t region_words) {
+    if (a.tpc.tensors.size() != cfg_t + 2u || b.tpc.tensors.size() != cfg_t + 2u || a.tpc.srfs != b.tpc.srfs) {
+        return false;
+    }
+    bool ok = tensor_va(b.tpc.tensors[cfg_t]) == copy_va && tensor_va(b.tpc.tensors[cfg_t + 1u]) == region_va &&
+              b.tpc.tensors[cfg_t + 1u].dim_0_size == region_words && a.tpc.tensors[cfg_t + 1u].dim_0_size == 64u;
+    for (size_t t = 0; t < cfg_t; ++t) {
+        ok = ok && std::memcmp(&a.tpc.tensors[t], &b.tpc.tensors[t], sizeof(ge::BlockTpcTensor)) == 0;
+    }
+    return ok;
+}
+
+void test_stage_counts_launches() {
+    CountsFixture f;
+    const auto& pk    = f.bind.kernels;
+    const uint64_t pack_va = pk.pack_qman.hbm_va;
+    const size_t   cfg_t   = 12u;
+    dd::DirectDecodeEp4PingPongBinding scratch{};
+    CHECK(&dd::pingpong_layer_binding(f.bind, 5u, scratch) == &f.bind);
+    const auto ops_off = f.ops(dd::pingpong_layer_binding(f.bind, 5u, scratch));
+    auto on = f.bind;
+    on.counts.on            = true;
+    on.counts.cfg_copies_va = 0x1001601700000000ULL;
+    on.counts.region_va     = 0x1001601700100000ULL;
+    on.counts.layout        = dd::pingpong_count_layout(43u, on.plan.n_w13_stages, on.plan.n_w2_stages, on.plan.swiglu_wave_a);
+    on.counts.region_words  = banz::core::region_words(on.counts.layout);
+    on.ws.overflow_flag_va  = on.counts.region_va;
+    const auto ops_on = f.ops(dd::pingpong_layer_binding(on, 5u, scratch));
+    CHECK(!ops_off.empty() && ops_off.size() == ops_on.size());
+    uint32_t packs = 0u;
+    for (size_t i = 0; i < ops_off.size() && i < ops_on.size(); ++i) {
+        const bool is_pack = ops_off[i].tpc.kernel_text_hbm_va == pack_va;
+        packs += is_pack ? 1u : 0u;
+        CHECK(is_pack ? counts_launch_ok(ops_off[i], ops_on[i], cfg_t, on.counts.cfg_copies_va + 5u * 1024u,
+                                         on.counts.region_va, on.counts.region_words)
+                      : (same_launch_shape(ops_off[i], ops_on[i]) && ops_off[i].tpc.srfs == ops_on[i].tpc.srfs));
+    }
+    CHECK(packs == 1u);
+}
+
+// The per step check: the last layer's rows against the active count from exp_cnt; any other count in exp_cnt fails.
+void test_stage_counts_check() {
+    dd::PingPongCounts c{};
+    c.k_sram       = 18u;
+    c.layout       = dd::pingpong_count_layout(43u, 18u, 9u, dd::pingpong_wave_a(18u));
+    c.region_words = banz::core::region_words(c.layout);
+    std::vector<uint32_t> rows = dd::pingpong_count_region_fill(c.layout);
+    for (uint32_t slot = 0u; slot < c.layout.slots; ++slot) banz::core::apply_launch(c.layout, slot, slot % 7u, rows.data());
+    std::vector<int32_t> hits(64u * 18u, -1);
+    for (uint32_t k = 0u; k < 42u % 7u; ++k) hits[size_t(k) * 64u] = 1;
+    uint32_t    active = 99u;
+    std::string why;
+    CHECK(dd::pingpong_count_check(c, rows, hits, &active, &why) && active == 0u);
+    hits[0] = 2;
+    CHECK(!dd::pingpong_count_check(c, rows, hits, &active, &why) && active == 1u);
+    rows.resize(10u);
+    CHECK(!dd::pingpong_count_check(c, rows, hits, &active, &why));
+}
+
+void test_stage_counts_binding() {
+    test_stage_counts_sections();
+    test_stage_counts_copies();
+    test_stage_counts_on_a_real_plan();
+    test_stage_counts_launches();
+    test_stage_counts_check();
 }
 
 void test_pack_qman_cpu_bit_exact_and_shared_preserve() {
@@ -848,9 +1107,9 @@ void test_pack_qman_cpu_bit_exact_and_shared_preserve() {
                 }
                 const auto sim = run_pack_qman_cpu_ref(plan18, idx, w, 6u, 6u, ovf_flag);
                 CHECK(sim.n_act == 0 && sim.overflow_seen == 0 && ovf_flag == 0);
-                CHECK(sim.w13_exec_slots == 0u && sim.w13_nop_stages == 18u);
+                CHECK(sim.w13_exec_slots == 2u && sim.w13_nop_stages == 16u); // stages 0, 1 always active
                 CHECK(sim.w2_exec_slots == 0u && sim.w2_nop_stages == 9u);
-                verify_qman_buffer_integrity(plan18, sim, 0u, 0u);
+                verify_qman_buffer_integrity(plan18, sim, 2u, 0u);
             }
 
             // Case 18-B: n_active = 9 (typical 1U b = 6 -> overflow_flag == 0).
@@ -959,14 +1218,14 @@ void test_pack_qman_cpu_bit_exact_and_shared_preserve() {
             }
             const auto sim = run_pack_qman_cpu_ref(plan, idx, w, 6u, 6u, ovf_flag36);
             CHECK(sim.n_act == 0 && ovf_flag36 == 0);
-            CHECK(sim.w13_exec_slots == 0u && sim.w13_nop_stages == 36u);
+            CHECK(sim.w13_exec_slots == 2u && sim.w13_nop_stages == 34u); // stages 0, 1 always active
             CHECK(sim.w2_exec_slots == 0u && sim.w2_nop_stages == 18u);
             for (int k = 0; k < 64; ++k) {
                 CHECK(sim.exp_meta_row0[size_t(k)] == -1);
                 CHECK(sim.exp_meta_row1[size_t(k)] == -1);
             }
             for (int32_t em : sim.tok_em) CHECK(em == -1);
-            verify_qman_buffer_integrity(plan, sim, 0u, 0u);
+            verify_qman_buffer_integrity(plan, sim, 2u, 0u);
 
             // Verify reduce epilogue behavior when n_act == 0:
             //   Rank 0 (`add_shared=1, sh_rescale=1`): preserves rescaled shared expert output!
@@ -1047,51 +1306,15 @@ void test_pack_qman_cpu_bit_exact_and_shared_preserve() {
 }
 
 // ============================================================================
-// Super-Boost #2 + #4 Proof:
+// Super-Boost #2 Proof:
 //   - Real compiled ECB QMAN/SOB/Monitor/Fence3 cycle simulator over ALL 24 TPC + 2 MME engines
-//     proving dynamic empty-stage skip preserves exact cumulative SOB target counts and ZERO hangs
-//     for n_act = {0, 1, 5, 9, 12, 14, 18} (and fits <= 192 KiB even at k_sram = 36 non-slim!)
+//     proving disjoint cores and smart cache invalidation preserve exact cumulative SOB target counts and ZERO hangs
+//     for n_act = {0, 1, 5, 9, 12, 14, 18}
 //   - Real compiled ECB TPC_CMD (0xBD94) cache-invalidation audit verifying smart_cache_inv keeps
 //     0x0F on every core's first op + ICACHE_INVALIDATE (0x01) on every cold switch while eliding
 //     redundant D/L/T flushes on deq_w13[1..17] + deq_w2[0..8]
 //   - Disjoint core placement verification on ep4_pingpong (SwiGLU A/B + FFN branches)
 // ============================================================================
-
-void patch_dyn_tpc_triggers_cpu_ref(const dd::Ep4PingPongQmanPlan& plan,
-                                    int n_act,
-                                    std::vector<uint32_t>& code_u32) {
-    CHECK(plan.dynamic_skip && plan.cfg_u32[137] == 1u);
-    const uint32_t kNopW0     = 0u;
-    const uint32_t kNopW1     = 0x8A000000u;
-    const uint32_t kTpcExecW0 = 1u;
-    const uint32_t kTpcExecW1 = 0x81BD9800u;
-    const uint32_t kNopEbW1   = 0xAA000000u;
-
-    auto write_slot = [&](uint32_t u32_off, bool active) {
-        CHECK(u32_off != static_cast<uint32_t>(-1));
-        CHECK((u32_off & 63u) == 0u);
-        CHECK(size_t(u32_off) + 64u <= code_u32.size());
-        for (uint32_t i = 0u; i < 64u; i += 2u) {
-            code_u32[u32_off + i]      = kNopW0;
-            code_u32[u32_off + i + 1u] = kNopW1;
-        }
-        if (active) {
-            code_u32[u32_off + 0u] = kTpcExecW0;
-            code_u32[u32_off + 1u] = kTpcExecW1;
-            code_u32[u32_off + 2u] = 0u;
-            code_u32[u32_off + 3u] = kNopEbW1;
-        }
-    };
-
-    for (uint32_t b = 0u; b < plan.n_w13_stages; ++b) {
-        write_slot(plan.cfg_u32[140u + b], static_cast<int>(b) < n_act);
-    }
-    for (uint32_t p = 0u; p < plan.n_w2_stages; ++p) {
-        write_slot(plan.cfg_u32[176u + p], static_cast<int>(p * 2u) < n_act);
-    }
-    write_slot(plan.cfg_u32[194u], n_act > 0);
-    write_slot(plan.cfg_u32[195u], n_act > static_cast<int>(plan.cfg_u32[196u]));
-}
 
 struct EcbSimStats {
     uint64_t tpc_execs_total       = 0u;
@@ -1422,7 +1645,7 @@ EcbSimStats simulate_compiled_chain(const ge::CompiledChainImages& compiled,
     return st;
 }
 
-void test_dynamic_skip_and_superboost_compiled_sim() {
+void test_superboost_compiled_sim() {
     const auto d  = make_ep4_dims();
     const auto kb = make_dummy_kernels();
     auto       mb = make_ep4_mme_bank(6u);
@@ -1431,8 +1654,7 @@ void test_dynamic_skip_and_superboost_compiled_sim() {
     lw.hc_ffn_fn_va    = kHbmBase + 0x18000000ULL;
     lw.hc_ffn_scale_va = kHbmBase + 0x18100000ULL;
     lw.hc_ffn_base_va  = kHbmBase + 0x18200000ULL;
-    uint32_t mailbox = 0u;
-    const auto ws = make_ws(mailbox);
+    const auto ws = make_ws();
 
     dd::DirectDecodeAttnSramLayout attn_sram{};
     std::string err;
@@ -1444,31 +1666,15 @@ void test_dynamic_skip_and_superboost_compiled_sim() {
     const auto pw  = lay.bind(0x1001601800000000ULL, true, 0x1001600154000000ULL);
     const ge::ChainSyncConfig sync_cfg{};
 
-    // 1. Verify QMAN buffer fits <= 192 KiB with dynamic_skip=1 across k_sram = {12, 18, 24, 36} (even non-slim!).
-    for (uint32_t ks : {12u, 18u, 24u, 36u}) {
-        dd::Ep4PingPongQmanPlan pl{};
-        CHECK(dd::Ep4PingPongQmanPlan::build(mb.moe_w13_cap8, mb.moe_w2_cap8, pw, pp_sram, 0u, pl, &err,
-                                             /*ep_strided=*/true, 4u, ks, /*slim_qman_override=*/0,
-                                             /*dynamic_skip_override=*/1));
-        CHECK(pl.dynamic_skip && pl.cfg_u32[137] == 1u);
-        CHECK(pl.tpc_trig_size == dd::kEp4PingPongTpcTrigStageBytes);
-        CHECK(pl.qman_init_bytes.size() <= dd::kEp4PingPongQmanCapBytes);
-        CHECK(pl.cfg_u32[196] == pl.swiglu_wave_a);
-    }
-
-    // 2. Compile REAL EP4 Ping-Pong chain (k_sram = 18) for:
-    //    (a) Baseline (disjoint=0, smart_inv=0, dyn_skip=0)
-    //    (b) Super-Boost #2 + #4 (disjoint=1, smart_inv=1, dyn_skip=1)
+    // 1. Compile REAL EP4 Ping-Pong chain (k_sram = 18) for:
+    //    (a) Baseline (disjoint=0, smart_inv=0)
+    //    (b) Super-Boost #2 (disjoint=1, smart_inv=1)
     dd::DirectDecodeEp4PingPongBinding bind_base{};
     bind_base.kernels = make_dummy_ep4_kernels();
     bind_base.ws      = pw;
     bind_base.sram    = pp_sram;
     CHECK(dd::Ep4PingPongQmanPlan::build(mb.moe_w13_cap8, mb.moe_w2_cap8, pw, pp_sram, 0u, bind_base.plan, &err,
-                                         /*ep_strided=*/true, 4u, 18u, /*slim=*/0, /*dyn_skip=*/0));
-
-    dd::DirectDecodeEp4PingPongBinding bind_boost = bind_base;
-    CHECK(dd::Ep4PingPongQmanPlan::build(mb.moe_w13_cap8, mb.moe_w2_cap8, pw, pp_sram, 0u, bind_boost.plan, &err,
-                                         /*ep_strided=*/true, 4u, 18u, /*slim=*/0, /*dyn_skip=*/1));
+                                         /*ep_strided=*/true, 4u, 18u, /*slim=*/0));
 
     dd::DirectDecodeConfig cfg_base{};
     cfg_base.enabled      = true;
@@ -1476,13 +1682,12 @@ void test_dynamic_skip_and_superboost_compiled_sim() {
     dd::DirectDecodeConfig cfg_boost = cfg_base;
     cfg_boost.disjoint_tpc_cores = true;
     cfg_boost.smart_cache_inv    = true;
-    cfg_boost.ep4_pp_dyn_skip    = true;
 
-    const auto ops_base = dd::detail_dag::build_ffn_ep4_pingpong_chain_ops(
+    const auto ops_base = dd::detail_dag::build_ffn_pingpong_ops(
         6u, 0u, d, cfg_base, attn_sram, kb, mb, lw, ws, bind_base,
         ws.comm_rx_hbm_va, ws.comm_tx_hbm_va, true, true, &err);
-    const auto ops_boost = dd::detail_dag::build_ffn_ep4_pingpong_chain_ops(
-        6u, 0u, d, cfg_boost, attn_sram, kb, mb, lw, ws, bind_boost,
+    const auto ops_boost = dd::detail_dag::build_ffn_pingpong_ops(
+        6u, 0u, d, cfg_boost, attn_sram, kb, mb, lw, ws, bind_base,
         ws.comm_rx_hbm_va, ws.comm_tx_hbm_va, true, true, &err);
     CHECK(!ops_base.empty() && ops_base.size() == ops_boost.size());
 
@@ -1499,22 +1704,20 @@ void test_dynamic_skip_and_superboost_compiled_sim() {
 
     ge::ChainBuildOptions opts_boost = opts_base;
     opts_boost.enable_smart_cache_inv = true;
-    opts_boost.tpc_rw_qman_hbm_va     = pw.qman_hbm_va;
 
     ge::CompiledChainImages comp_base{}, comp_boost{};
     CHECK(ge::compile_chain_images(ops_base, sync_cfg, opts_base, comp_base, &err));
     CHECK(ge::compile_chain_images(ops_boost, sync_cfg, opts_boost, comp_boost, &err));
     CHECK(comp_base.dyn_hbm_tpc_count == 0u && comp_base.tpc_rw_qman_hbm_va == 0ULL);
-    CHECK(comp_boost.dyn_hbm_tpc_count == 29u); // 18 W13 + 9 W2 + 2 SwiGLU waves
+    CHECK(comp_boost.dyn_hbm_tpc_count == 0u && comp_boost.tpc_rw_qman_hbm_va == 0ULL);
     CHECK(comp_boost.dyn_hbm_qman_count == 27u); // 18 W13 + 9 W2
-    CHECK(comp_boost.tpc_rw_qman_hbm_va == pw.qman_hbm_va);
 
-    // Validate HBM staging pair + scanner + single CCB emission for BOTH TPC and MME.
+    // Validate HBM staging pair + scanner + single CCB emission.
     {
         std::vector<dd::EcbPatchSite> tpc_sites, mme_sites;
         CHECK(dd::detail_ecb::scan_ecb_image_for_patches(
             comp_boost.tpc_img, comp_boost.tpc_stat_chunks, comp_boost.tpc_eng_off_chunks,
-            24u, comp_boost.tpc_single_static, /*is_mme=*/false, tpc_sites, &err, /*has_dyn_hbm_qman=*/true));
+            24u, comp_boost.tpc_single_static, /*is_mme=*/false, tpc_sites, &err, /*has_dyn_hbm_qman=*/false));
         CHECK(dd::detail_ecb::scan_ecb_image_for_patches(
             comp_boost.mme_img, comp_boost.mme_stat_chunks, comp_boost.mme_eng_off_chunks,
             2u, comp_boost.mme_single_static, /*is_mme=*/true, mme_sites, &err, /*has_dyn_hbm_qman=*/true));
@@ -1525,8 +1728,6 @@ void test_dynamic_skip_and_superboost_compiled_sim() {
         ch.mme_op_count       = comp_boost.mme_op_count;
         ch.dyn_hbm_qman_count = comp_boost.dyn_hbm_qman_count;
         ch.mme_rw_qman_hbm_va = comp_boost.mme_rw_qman_hbm_va;
-        ch.dyn_hbm_tpc_count  = comp_boost.dyn_hbm_tpc_count;
-        ch.tpc_rw_qman_hbm_va = comp_boost.tpc_rw_qman_hbm_va;
         ch.in_chain_sob_reset = comp_boost.in_chain_sob_reset;
         ch.tpc_exec_dev_va    = 0x1001600156000000ULL;
         ch.tpc_dyn_core_addr  = 0x41000000u;
@@ -1540,18 +1741,16 @@ void test_dynamic_skip_and_superboost_compiled_sim() {
         ch.mme_eng_off_chunks = comp_boost.mme_eng_off_chunks;
         ch.mme_single_static  = comp_boost.mme_single_static;
         ch.mme_image_bytes    = static_cast<uint32_t>(comp_boost.mme_img.size());
-        CHECK(ge::validate_dyn_hbm_qman_pair(ch.tpc_exec_dev_va, ch.tpc_rw_qman_hbm_va, &err));
         CHECK(ge::validate_dyn_hbm_qman_pair(ch.mme_exec_dev_va, ch.mme_rw_qman_hbm_va, &err));
         ge::CommandStreamBuilder ccb;
         CHECK(ge::build_prepared_chain_single_ccb(ch, 0u, 36u, 256u, ccb, &err));
     }
 
-    // 3. Run full 26-engine QMAN/SOB/Monitor/Fence3 cycle simulator for n_act = {0, 1, 5, 9, 12, 14, 18}!
+    // 2. Run full 26-engine QMAN/SOB/Monitor/Fence3 cycle simulator for n_act = {0, 1, 5, 9, 12, 14, 18}!
     const std::array<uint32_t, 7> n_act_cases = {0u, 1u, 5u, 9u, 12u, 14u, 18u};
     uint64_t base_tpc_cmd_writes = 0u;
     uint64_t boost_tpc_cmd_writes = 0u;
     uint64_t base_tpc_execs_n9 = 0u;
-    uint64_t boost_tpc_execs_n9 = 0u;
 
     for (uint32_t n_act : n_act_cases) {
         std::vector<int32_t> idx(36u);
@@ -1563,20 +1762,15 @@ void test_dynamic_skip_and_superboost_compiled_sim() {
                 idx[i] = static_cast<int32_t>(4u * (i % 96u) + 1u); // remote rank 1
             }
         }
-        int32_t ovf_b = 0, ovf_s = 0;
+        int32_t ovf_b = 0;
         const auto sim_b = run_pack_qman_cpu_ref(bind_base.plan, idx, w, 6u, 6u, ovf_b);
-        auto       sim_s = run_pack_qman_cpu_ref(bind_boost.plan, idx, w, 6u, 6u, ovf_s);
-        CHECK(sim_b.n_act == static_cast<int>(n_act) && sim_s.n_act == static_cast<int>(n_act));
-        CHECK(ovf_b == 0 && ovf_s == 0);
-        patch_dyn_tpc_triggers_cpu_ref(bind_boost.plan, static_cast<int>(n_act), sim_s.code_u32);
+        CHECK(sim_b.n_act == static_cast<int>(n_act));
+        CHECK(ovf_b == 0);
 
         std::vector<uint8_t> hbm_b(sim_b.code_u32.size() * 4u);
         std::memcpy(hbm_b.data(), sim_b.code_u32.data(), hbm_b.size());
-        std::vector<uint8_t> hbm_s(sim_s.code_u32.size() * 4u);
-        std::memcpy(hbm_s.data(), sim_s.code_u32.data(), hbm_s.size());
-
         const EcbSimStats eb = simulate_compiled_chain(comp_base, sync_cfg, hbm_b);
-        const EcbSimStats es = simulate_compiled_chain(comp_boost, sync_cfg, hbm_s);
+        const EcbSimStats es = simulate_compiled_chain(comp_boost, sync_cfg, hbm_b);
 
         CHECK(eb.completed);
         CHECK(es.completed);
@@ -1591,29 +1785,22 @@ void test_dynamic_skip_and_superboost_compiled_sim() {
         CHECK(es.tpc_cmd_first_op_ok == 24u);
         CHECK(es.tpc_cmd_writes < eb.tpc_cmd_writes);
 
-        // Exact dynamic TPC/MME execution counts!
-        const uint64_t want_w13_tpc = uint64_t(n_act) * 24u;
-        const uint64_t want_w2_tpc  = uint64_t((n_act + 1u) / 2u) * 24u;
-        const uint64_t want_swa_tpc = (n_act > 0u) ? uint64_t(bind_boost.plan.swiglu_wave_a) : 0u;
-        const uint64_t want_swb_tpc = (n_act > bind_boost.plan.swiglu_wave_a) ? uint64_t(bind_boost.plan.swiglu_wave_b) : 0u;
-        const uint64_t want_dyn_tpc = want_w13_tpc + want_w2_tpc + want_swa_tpc + want_swb_tpc;
-        CHECK(es.tpc_execs_dyn_hbm == want_dyn_tpc);
-        CHECK(es.mme_execs_dyn_hbm == uint64_t(n_act) * 4u); // 2 engines x (n_act W13 + n_act W2)
+        // Exact dynamic MME execution counts!
+        const uint64_t w13_runs = std::max<uint64_t>(n_act, banz::core::kDynQmanEarlyFetchStages);
+        CHECK(es.mme_execs_dyn_hbm == 2u * (w13_runs + n_act)); // 2 engines x (W13 runs + n_act W2)
         CHECK(es.mme_execs_dyn_hbm == eb.mme_execs_dyn_hbm);
 
         if (n_act == 9u) {
             base_tpc_cmd_writes  = eb.tpc_cmd_writes;
             boost_tpc_cmd_writes = es.tpc_cmd_writes;
             base_tpc_execs_n9    = eb.tpc_execs_total;
-            boost_tpc_execs_n9   = es.tpc_execs_total;
+            CHECK(es.tpc_execs_total == eb.tpc_execs_total && es.tpc_execs_dyn_hbm == 0u);
         }
     }
 
-    std::printf("[PASS] (8) Super-Boost #2+#4 26-engine ECB/QMAN/SOB sim verified for n_act={0,1,5,9,12,14,18}: "
-                "0 hangs, exact SOB targets & resets; n_act=9 TPC execs %llu->%llu (-%llu), TPC_CMD flushes %llu->%llu (-%llu)\n",
+    std::printf("[PASS] (8) Super-Boost #2 26-engine ECB/QMAN/SOB sim verified for n_act={0,1,5,9,12,14,18}: "
+                "0 hangs, exact SOB targets & resets; n_act=9 TPC execs %llu, TPC_CMD flushes %llu->%llu (-%llu)\n",
                 static_cast<unsigned long long>(base_tpc_execs_n9),
-                static_cast<unsigned long long>(boost_tpc_execs_n9),
-                static_cast<unsigned long long>(base_tpc_execs_n9 - boost_tpc_execs_n9),
                 static_cast<unsigned long long>(base_tpc_cmd_writes),
                 static_cast<unsigned long long>(boost_tpc_cmd_writes),
                 static_cast<unsigned long long>(base_tpc_cmd_writes - boost_tpc_cmd_writes));
@@ -1650,13 +1837,119 @@ void test_optional_elf_audit() {
     }
 }
 
+
+// Per dynamic HBM QMAN stage of one layer chain (queue order, after the pack op that signals TPC slot `pack_slot`):
+// whether the stage or its release op (the op right before it) waits directly on the pack signal; `all` counts every
+// op after the pack that waits on it.
+std::vector<bool> stage_waits_on_pack(const std::vector<ge::ChainOpSpec>& ops, int32_t pack_slot, uint32_t pack_bit,
+                                      size_t& all) {
+    std::vector<bool> out;
+    all = 0u;
+    size_t first = ops.size();
+    for (size_t i = 0u; i < ops.size(); ++i) {
+        if (ops[i].engine_group != ge::kScalGroupMme && ops[i].signal_after && ops[i].signal_sob_slot == pack_slot) {
+            first = i;
+            break;
+        }
+    }
+    for (size_t i = first + 1u; i < ops.size(); ++i) {
+        if ((ops[i].wait_sob_mask & pack_bit) != 0u) ++all;
+        if (ops[i].kind != ge::ChainOpKind::kDynHbmQmanMme) continue;
+        out.push_back(((ops[i].wait_sob_mask | ops[i - 1u].wait_sob_mask) & pack_bit) != 0u);
+    }
+    return out;
+}
+
+void check_early_waits(const std::vector<bool>& v, size_t all, const char* what) {
+    std::string err;
+    CHECK(v.size() > banz::core::kDynQmanEarlyFetchStages);
+    for (size_t i = 0u; i < v.size(); ++i) CHECK(v[i] == (i < banz::core::kDynQmanEarlyFetchStages));
+    CHECK(all == banz::core::kDynQmanEarlyFetchStages);
+    CHECK(banz::core::dyn_qman_check_early_fetch(v, what, &err));
+    if (all != banz::core::kDynQmanEarlyFetchStages) std::fprintf(stderr, "%s: %zu ops wait on the pack\n", what, all);
+}
+
+std::array<uint32_t, 64> image_window(const std::vector<uint8_t>& img, uint32_t u32_off) {
+    std::array<uint32_t, 64> w{};
+    CHECK(u32_off != static_cast<uint32_t>(-1) && size_t(u32_off) * 4u + 256u <= img.size());
+    if (u32_off != static_cast<uint32_t>(-1) && size_t(u32_off) * 4u + 256u <= img.size()) {
+        std::memcpy(w.data(), img.data() + size_t(u32_off) * 4u, 256u);
+    }
+    return w;
+}
+
+// The window the pack kernel writes for an active W13 stage b (`slots` slots, slot s = expert slot b * slots + s),
+// from the plan's config words: x, y13, banks and the per-expert bank stride (0 for one slot a stage).
+std::array<uint32_t, 64> want_w13_window(uint64_t x, uint64_t xs, uint64_t y, uint64_t ys, uint64_t bank, uint64_t ws,
+                                         uint32_t b, uint32_t slots) {
+    std::array<uint32_t, 64> w{};
+    banz::core::dyn_qman_fill_nop(w.data(), 64u);
+    for (uint32_t s = 0u; s < slots; ++s) {
+        const uint64_t k = uint64_t(b) * slots + s;
+        banz::core::dyn_qman_put_mme_exec(w.data() + 16u * s, y + k * ys, x + k * xs, bank + uint64_t(s) * ws);
+    }
+    return w;
+}
+
+// Early fetch stages (banz/core/dyn_qman_fetch.hpp): the matrix queue can fetch W13 stages 0 and 1 before pack_qman
+// patches them, so the image loaded before the first launch must already hold their active code (both engines, every k_sram, slim or full), the kernel config must carry the count (cfg[197]),
+// and only those two stages may wait directly on the pack signal.
+void test_early_fetch_stages_first_image_and_waits() {
+    using namespace dd::detail_dag;
+    namespace core = banz::core;
+    const auto d = make_ep4_dims();
+    dd::DirectDecodeConfig cfg{};
+    cfg.enabled         = true;
+    const auto kb = make_dummy_kernels();
+    const auto mb = make_ep4_mme_bank(6u);
+    const auto ws  = make_ws();
+    dd::DirectDecodeAttnSramLayout attn_sram{};
+    std::string err;
+    CHECK(dd::DirectDecodeAttnSramLayout::build(kSramBase, kSramBytes, 6u, d, attn_sram, &err));
+    const auto lay   = dd::Ep4PingPongWorkspaceLayout::compute(6u, /*include_qman_in_slab=*/false);
+    const auto layer = make_ep4_layer(false);
+    for (uint32_t k_sram : {16u, 18u, 36u}) {
+        for (int slim = 0; slim < 2; ++slim) {
+            {
+                dd::DirectDecodeEp4PingPongBinding bind{};
+                bind.kernels = make_dummy_ep4_kernels();
+                bind.ws      = lay.bind(0x1001601600000000ULL, true, 0x1001600152000000ULL);
+                CHECK(dd::Ep4PingPongSramLayout::build(kSramBase, kSramBytes, attn_sram, bind.sram, &err));
+                CHECK(dd::Ep4PingPongQmanPlan::build(mb.moe_w13_cap8, mb.moe_w2_cap8, bind.ws, bind.sram, 0u,
+                                                     bind.plan, &err, true, 4u, k_sram, slim));
+                const auto& c    = bind.plan.cfg_u32;
+                auto        rd64 = [&c](uint32_t i) { return uint64_t(c[i]) | (uint64_t(c[i + 1u]) << 32u); };
+                CHECK(c[197] == core::kDynQmanEarlyFetchStages);
+                for (uint32_t s = 0u; s < core::kDynQmanEarlyFetchStages; ++s) {
+                    const auto want = want_w13_window(rd64(108u), c[110], rd64(111u), c[113],
+                                                      rd64((s & 1u) ? 123u : 120u), 0u, s, 1u);
+                    CHECK(image_window(bind.plan.qman_init_bytes, c[s]) == want);
+                    CHECK(image_window(bind.plan.qman_init_bytes, c[36u + s]) == want);
+                }
+                err.clear();
+                const auto ops = dd::detail_dag::build_ffn_pingpong_ops(
+                    6u, 0u, d, cfg, attn_sram, kb, mb, layer, ws, bind, ws.comm_rx_hbm_va, ws.comm_tx_hbm_va,
+                    true, true, &err);
+                CHECK(!ops.empty());
+                size_t     all = 0u;
+                const auto v   = stage_waits_on_pack(ops, kPingPongPackSlot, tpc_sob_bit(kPingPongPackSlot), all);
+                check_early_waits(v, all, "ep4");
+            }
+        }
+    }
+    std::printf("[INFO] early fetch stages: first image, cfg[197] and pack waits checked (k 16/18/36, slim)\n");
+}
+
 } // namespace
 
 int main() {
+    test_early_fetch_stages_first_image_and_waits();
     test_sram_workspace_and_qman_plan();
     test_real_compile_chain_images_both_layouts();
+    test_join6_forms_in_chain();
+    test_stage_counts_binding();
     test_pack_qman_cpu_bit_exact_and_shared_preserve();
-    test_dynamic_skip_and_superboost_compiled_sim();
+    test_superboost_compiled_sim();
     test_optional_elf_audit();
     std::printf("SUMMARY: PASS=%d FAIL=%d\n", g_pass, g_fail);
     return (g_fail == 0) ? 0 : 1;

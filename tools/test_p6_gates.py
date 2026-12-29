@@ -3,7 +3,7 @@
 """Comprehensive unit tests for Pass-6 Wave 0 anti-blind-spot gate tooling.
 
 Run with R47 scratch basetemp, e.g.:
-  pytest tools/test_p6_gates.py --basetemp="C:/AI Test/Gemini Test/Temporary/p6_gates_test"
+  pytest tools/test_p6_gates.py --basetemp="./build/scratch"
 """
 from __future__ import annotations
 

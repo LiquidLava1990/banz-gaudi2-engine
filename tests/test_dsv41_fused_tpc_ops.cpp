@@ -1,26 +1,23 @@
 // SPDX-License-Identifier: Apache-2.0
 // Offline CPU Verification & Parity Suite for DeepSeek-V4.1 Fused Adjacent-Serial TPC Operations:
 //   1) Exact per-layer op count, cold TPC kernel swap count, SOB handoff count, Host-ECB sentinel
-//      integrity (Direct-RX + kFinDstAddr), and real Gaudi 2 `compile_chain_images` validation across
-//      b = {1, 2, 4, 6}, Rank 0 & Rank 1, oa_fp8 = {true, false}, direct_rx_ar = {0, 1}, split/non-split.
+//      integrity (kFinDstAddr), and real Gaudi 2 `compile_chain_images` validation across
+//      b = {1, 2, 4, 6}, Rank 0 & Rank 1, oa_fp8 = {true, false}, split/non-split.
 //   2) Rank-0 late-shared tail queue-order invariant: on Rank 0 with late_shared enabled, no TPC op
-//      waiting on `kFfnM1_SharedUp` appears before `pack_qman`/`router_pack_qman`, and `shared_mid` +
+//      waiting on `kFfnM1_SharedUp` appears before `pack_qman`, and `shared_mid` +
 //      `shared_down` sit strictly between the W13 loop and the W2 loop.
 //   3) Fail-closed fallback when any optional fused ELF is absent (`hbm_va == 0`).
 //   4) CPU numerical parity across b = {1, 2, 4, 6} for ALL 5 fused chains:
 //      (a) K1: `hc_fused_fp8 mode 0` + `hc_norm_q32_bf16` vs `banz_dsv4_dec_hc_stage_q32_bf16`
 //          (normal, POST_BCAST, DIRECT_RX_3P ranks 0..3, with/without HCS_FLAG_OUT_Q32) -> 0-ULP!
 //      (b) K2: `bf16_to_f8_row mode 1` + `mode 3` vs `bf16_to_f8_row mode 4` -> 0-ULP!
-//      (c) K3: `banz_dsv4_router_f32` + `ep4_sram_pack_qman` vs `ep4_router_pack_qman`
-//          (strided EP4, ties, NaN/-inf, use_vl=0/1, use_tok_active=0/1, n_act=0, overflow,
-//           m=7 scratch line zero-restore, QMAN W13/W2/TPC patch words) -> 0-ULP!
 //      (d) K4: `mhc_sinkhorn_f32` + `dq_pcie_send_bf16 mode 0` vs `dec_dq_sinkhorn_bf16` -> 0-ULP!
 //      (e) K5: `mhc_sinkhorn_f32` + `ep4_mxfp4_mme_reduce_f8` vs `ep4_reduce_sinkhorn_f8`
 //          (add_shared=0/1, n_act=0) -> 0-ULP!
 //   5) Real compiled ELF audit when `BANZ_FUSED_TPC_ELF_DIR` is set (`load_tpc_elf_text`, `< 64 KiB`,
 //      `0 B .rodata`, `0` LUTs).
 
-#include "banz/dyn_hbm_qman.hpp"
+#include "banz/core/chain/dyn_hbm_qman.hpp"
 #include "banz/hw_direct_scal.hpp"
 #include "banz/native_mme_desc.hpp"
 #include "banz/tpc_elf.hpp"
@@ -266,7 +263,6 @@ struct DummyEnv {
     dd::DirectDecodeWorkspaceVas ws{};
     dd::DirectDecodeAttnSramLayout S{};
     dd::DirectDecodeEp4PingPongBinding pp{};
-    uint32_t mailbox = 0u;
 
     void init(uint32_t rows, bool oa_fp8) {
         d.moe_tp_sharded = false;
@@ -297,7 +293,6 @@ struct DummyEnv {
         pk.deq_batched_f8     = next_k(true);
         pk.sram_swiglu_f8     = next_k(true);
         pk.mme_reduce_f8      = next_k(true);
-        pk.router_pack_qman   = next_k(true);
         pk.reduce_sinkhorn_f8 = next_k(true);
 
         mb.qkv_a        = compile_mme_or_die(rows, 5120u, 1792u, ge::MmeDType::FP8_143, ge::MmeDType::BF16);
@@ -417,7 +412,6 @@ struct ChainStats {
     size_t k_dq_sinkhorn = 0;
     size_t k_router = 0;
     size_t k_pack = 0;
-    size_t k_router_pack = 0;
     size_t k_reduce = 0;
     size_t k_reduce_sinkhorn = 0;
     size_t k_shared_mid = 0;
@@ -450,7 +444,6 @@ ChainStats analyze_ops(const std::vector<ge::ChainOpSpec>& ops, const dd::Direct
             else if (kva == kb.dq_sinkhorn_bf16.hbm_va) ++s.k_dq_sinkhorn;
             else if (kva == kb.router_f32.hbm_va) ++s.k_router;
             else if (kva == pk.pack_qman.hbm_va) ++s.k_pack;
-            else if (kva == pk.router_pack_qman.hbm_va) ++s.k_router_pack;
             else if (kva == pk.mme_reduce_f8.hbm_va) ++s.k_reduce;
             else if (kva == pk.reduce_sinkhorn_f8.hbm_va) ++s.k_reduce_sinkhorn;
             else if (kva == kb.shared_mid_f8.hbm_va) ++s.k_shared_mid;
@@ -472,17 +465,13 @@ void test_dag_and_op_counts() {
 
             for (uint32_t rank : {0u, 1u}) {
                 const bool with_sh = (rank == 0u);
-                for (bool direct_rx : {false, true}) {
-                    auto make_cfg = [&](bool fused, bool sink, bool rpack, bool late_sh) {
+                {
+                    auto make_cfg = [&](bool fused, bool sink, bool late_sh) {
                         dd::DirectDecodeConfig cfg{};
                         cfg.inline_hc_small_b = true;
                         cfg.attn_compact      = true;
-                        cfg.use_pcie_tpc_io   = !direct_rx;
-                        cfg.direct_rx_ar      = direct_rx;
                         cfg.fused_tpc_ops     = fused;
-                        cfg.fused_tpc_ops_ext = sink && rpack;
                         cfg.fused_sinkhorn    = sink;
-                        cfg.fused_router_pack = rpack;
                         cfg.late_shared       = late_sh;
                         return cfg;
                     };
@@ -496,7 +485,7 @@ void test_dag_and_op_counts() {
                         pa.mla_attn.grid_size[0]       = rows;
                         pa.mla_attn.box_size[0]        = 1u;
                         for (uint32_t ti = 0u; ti < 12u; ++ti) {
-                            pa.mla_attn.tensors.push_back(dd::dd_make_tpc_tensor_2d(
+                            pa.mla_attn.tensors.push_back(dd::tpc_tensor_2d(
                                 kHbmBase + 0x05100000ULL + uint64_t(ti) * 0x10000ULL, ge::kTpcDtBf16, 128u, rows));
                         }
                         pa.mla_attn.srfs = {rows, 16u, 512u, 64u};
@@ -511,7 +500,7 @@ void test_dag_and_op_counts() {
                             5u, rows, env.d, cfg, env.S, env.kb, env.mb, env.lw, env.ws, pa,
                             env.ws.comm_rx_hbm_va, env.ws.comm_tx_hbm_va, pre, post);
                         std::string err;
-                        auto ffn = dd::detail_dag::build_ffn_ep4_pingpong_chain_ops(
+                        auto ffn = dd::detail_dag::build_ffn_pingpong_ops(
                             rows, rank, env.d, cfg, env.S, env.kb, env.mb, env.lw, env.ws, env.pp,
                             env.ws.comm_rx_hbm_va, env.ws.comm_tx_hbm_va, with_sh, with_sh, &err);
                         CHECK(err.empty());
@@ -519,15 +508,13 @@ void test_dag_and_op_counts() {
                         return std::make_tuple(std::move(pre), std::move(post), std::move(ffn));
                     };
 
-                    const auto cfg_base = make_cfg(false, false, false, false);
-                    const auto cfg_core = make_cfg(true,  false, false, true);
-                    const auto cfg_sink = make_cfg(true,  true,  false, true);
-                    const auto cfg_full = make_cfg(true,  true,  true,  true);
+                    const auto cfg_base = make_cfg(false, false, false);
+                    const auto cfg_core = make_cfg(true, false, true);
+                    const auto cfg_sink = make_cfg(true, true, true);
 
                     auto [a_pre_b, a_post_b, f_b] = build_layer(cfg_base, false);
                     auto [a_pre_c, a_post_c, f_c] = build_layer(cfg_core, false);
                     auto [a_pre_s, a_post_s, f_s] = build_layer(cfg_sink, false);
-                    auto [a_pre_f, a_post_f, f_f] = build_layer(cfg_full, false);
 
                     const auto sa_b = analyze_ops(a_pre_b, env.kb, env.pk);
                     const auto sf_b = analyze_ops(f_b,     env.kb, env.pk);
@@ -535,26 +522,21 @@ void test_dag_and_op_counts() {
                     const auto sf_c = analyze_ops(f_c,     env.kb, env.pk);
                     const auto sa_s = analyze_ops(a_pre_s, env.kb, env.pk);
                     const auto sf_s = analyze_ops(f_s,     env.kb, env.pk);
-                    const auto sa_f = analyze_ops(a_pre_f, env.kb, env.pk);
-                    const auto sf_f = analyze_ops(f_f,     env.kb, env.pk);
 
                     const size_t base_total = sa_b.total_ops + sf_b.total_ops;
                     const size_t core_total = sa_c.total_ops + sf_c.total_ops;
                     const size_t sink_total = sa_s.total_ops + sf_s.total_ops;
-                    const size_t full_total = sa_f.total_ops + sf_f.total_ops;
 
                     const size_t exp_core_cut = oa_fp8 ? 3u : 2u;
                     const size_t exp_sink_cut = oa_fp8 ? 5u : 4u;
-                    const size_t exp_full_cut = oa_fp8 ? 6u : 5u;
 
                     CHECK(base_total - core_total == exp_core_cut);
                     CHECK(base_total - sink_total == exp_sink_cut);
-                    CHECK(base_total - full_total == exp_full_cut);
 
                     // Independent FUSED_SINKHORN=1 (K4+K5 without K3): 0 standalone sinkhorn, standalone router+pack preserved!
                     CHECK(sa_s.k_sinkhorn == 0u && sa_s.k_dq_sinkhorn == 1u && sa_s.k_dq_send == 0u);
                     CHECK(sf_s.k_sinkhorn == 0u && sf_s.k_reduce_sinkhorn == 1u && sf_s.k_reduce == 0u);
-                    CHECK(sf_s.k_router == 1u && sf_s.k_pack == 1u && sf_s.k_router_pack == 0u);
+                    CHECK(sf_s.k_router == 1u && sf_s.k_pack == 1u);
 
                     // Exact kernel replacement invariants for Core (K1 + K2)
                     CHECK(sa_c.k_hc_stage_q32 == 1u && sa_c.k_hc_fused == 0u && sa_c.k_hc_norm_q32 == 0u);
@@ -564,20 +546,15 @@ void test_dag_and_op_counts() {
                         CHECK(sa_c.k_bf16_f8_m1 == 0u && sa_c.k_bf16_f8_m3 == 0u && sa_c.k_bf16_f8_m4 == 1u);
                     }
 
-                    // Exact kernel replacement invariants for Full (+ K3 RouterPack + K4 DqSinkhorn + K5 ReduceSinkhorn)
-                    CHECK(sa_f.k_hc_stage_q32 == 1u && sa_f.k_sinkhorn == 0u && sa_f.k_dq_send == 0u && sa_f.k_dq_sinkhorn == 1u);
-                    CHECK(sf_f.k_hc_stage_q32 == 1u && sf_f.k_sinkhorn == 0u && sf_f.k_router == 0u &&
-                          sf_f.k_pack == 0u && sf_f.k_router_pack == 1u && sf_f.k_reduce == 0u && sf_f.k_reduce_sinkhorn == 1u);
-
-                    // Cold TPC swap cut: Rank 1..3 cuts 2/layer (core) and 5/layer (full).
+                    // Cold TPC swap cut: Rank 1..3 cuts 2/layer (core) and 4/layer (with Sinkhorn).
                     // On Rank 0, deferring `shared_mid` between W13 and W2 splits one `deq_w13->deq_w2`
                     // same-ELF boundary on cores 0..5 (+1 swap) in exchange for removing the ~18 us stall,
-                    // giving net -1/layer (core) and -4/layer (full) globally (-5/layer on cores 6..23).
+                    // giving net -1/layer (core) and -3/layer (with Sinkhorn).
                     const size_t base_swaps = sa_b.cold_swaps + sf_b.cold_swaps;
                     const size_t core_swaps = sa_c.cold_swaps + sf_c.cold_swaps;
-                    const size_t full_swaps = sa_f.cold_swaps + sf_f.cold_swaps;
+                    const size_t sink_swaps = sa_s.cold_swaps + sf_s.cold_swaps;
                     CHECK(base_swaps - core_swaps == (with_sh ? 1u : 2u));
-                    CHECK(base_swaps - full_swaps == (with_sh ? 4u : 5u));
+                    CHECK(base_swaps - sink_swaps == (with_sh ? 3u : 4u));
 
                     // Check MME queue order: hc_proj MUST follow qkv_a (Attn) and router_bf16 (FFN)
                     auto check_hc_proj_order = [&](const std::vector<ge::ChainOpSpec>& ops, const ge::MmeDescriptorTemplate* first_mme) {
@@ -591,8 +568,8 @@ void test_dag_and_op_counts() {
                     };
                     check_hc_proj_order(a_pre_c, &env.mb.qkv_a);
                     check_hc_proj_order(f_c,     &env.mb.router_bf16);
-                    check_hc_proj_order(a_pre_f, &env.mb.qkv_a);
-                    check_hc_proj_order(f_f,     &env.mb.router_bf16);
+                    check_hc_proj_order(a_pre_s, &env.mb.qkv_a);
+                    check_hc_proj_order(f_s,     &env.mb.router_bf16);
 
                     // Check Rank-0 Late-Shared queue-order invariant
                     if (with_sh) {
@@ -615,17 +592,16 @@ void test_dag_and_op_counts() {
                                     }
                                 }
                             }
-                            // NO op waiting on kFfnM1_SharedUp before pack_qman/router_pack_qman!
+                            // NO op waiting on kFfnM1_SharedUp before pack_qman!
                             CHECK(idx_pack >= 0 && idx_sh_mid > idx_pack && idx_sh_dn == idx_sh_mid + 1);
                             // Strictly after W13 loop and before W2 loop!
                             CHECK(idx_last_w13 >= 0 && idx_sh_mid > idx_last_w13);
                             CHECK(idx_first_w2 > idx_sh_dn);
                         };
                         check_late_shared(f_c, env.pk.pack_qman.hbm_va);
-                        check_late_shared(f_f, env.pk.router_pack_qman.hbm_va);
                     }
 
-                    // Compile real Gaudi 2 ECB chain images + scan Host-ECB sentinels for Full mode
+                    // Compile real Gaudi 2 ECB chain images + scan Host-ECB sentinels of the live form
                     if (rows == 6u) {
                         ge::ChainSyncConfig sync_cfg{};
                         ge::ChainBuildOptions opts{};
@@ -640,10 +616,10 @@ void test_dag_and_op_counts() {
 
                         ge::CompiledChainImages attn_img{}, ffn_img{};
                         std::string cerr;
-                        CHECK(ge::compile_chain_images(a_pre_f, sync_cfg, opts, attn_img, &cerr));
+                        CHECK(ge::compile_chain_images(a_pre_s, sync_cfg, opts, attn_img, &cerr));
                         CHECK(cerr.empty());
                         opts.mme_rw_qman_hbm_va = env.pp.ws.qman_hbm_va;
-                        CHECK(ge::compile_chain_images(f_f, sync_cfg, opts, ffn_img, &cerr));
+                        CHECK(ge::compile_chain_images(f_s, sync_cfg, opts, ffn_img, &cerr));
                         CHECK(cerr.empty());
 
                         std::vector<dd::EcbPatchSite> attn_tpc_sites, ffn_tpc_sites, ffn_mme_sites;
@@ -661,28 +637,18 @@ void test_dag_and_op_counts() {
                             return false;
                         };
                         CHECK(has_tag(attn_tpc_sites, dd::EcbPatchTag::kFinDstAddr));
-                        if (direct_rx) {
-                            CHECK(has_tag(attn_tpc_sites, dd::EcbPatchTag::kDirectRxSubAddr));
-                            CHECK(has_tag(attn_tpc_sites, dd::EcbPatchTag::kDirectRxPeersAddr));
-                            CHECK(has_tag(attn_tpc_sites, dd::EcbPatchTag::kDirectRxFlagsSrf));
-                            CHECK(has_tag(ffn_tpc_sites,  dd::EcbPatchTag::kDirectRxSubAddr));
-                            CHECK(has_tag(ffn_tpc_sites,  dd::EcbPatchTag::kDirectRxPeersAddr));
-                            CHECK(has_tag(ffn_tpc_sites,  dd::EcbPatchTag::kDirectRxFlagsSrf));
-                        }
                     }
                 }
             }
 
             // Print summary once at b=6, oa_fp8=true
             if (rows == 6u && oa_fp8) {
-                auto make_cfg = [&](bool fused, bool sink, bool rpack, bool late_sh) {
+                auto make_cfg = [&](bool fused, bool sink, bool late_sh) {
                     dd::DirectDecodeConfig cfg{};
                     cfg.inline_hc_small_b = true;
                     cfg.attn_compact      = true;
                     cfg.fused_tpc_ops     = fused;
-                    cfg.fused_tpc_ops_ext = sink && rpack;
                     cfg.fused_sinkhorn    = sink;
-                    cfg.fused_router_pack = rpack;
                     cfg.late_shared       = late_sh;
                     return cfg;
                 };
@@ -695,7 +661,7 @@ void test_dag_and_op_counts() {
                         pa.mla_attn.grid_size[0]       = 6u;
                         pa.mla_attn.box_size[0]        = 1u;
                         for (uint32_t ti = 0u; ti < 12u; ++ti) {
-                            pa.mla_attn.tensors.push_back(dd::dd_make_tpc_tensor_2d(
+                            pa.mla_attn.tensors.push_back(dd::tpc_tensor_2d(
                                 kHbmBase + 0x05100000ULL + uint64_t(ti) * 0x10000ULL, ge::kTpcDtBf16, 128u, 6u));
                         }
                         pa.mla_attn.srfs = {6u, 16u, 512u, 64u};
@@ -703,7 +669,7 @@ void test_dag_and_op_counts() {
                         dd::detail_dag::build_paged_attn_chain_ops(
                             5u, 6u, env.d, cfg, env.S, env.kb, env.mb, env.lw, env.ws, pa,
                             env.ws.comm_rx_hbm_va, env.ws.comm_tx_hbm_va, pre, post);
-                        auto ffn = dd::detail_dag::build_ffn_ep4_pingpong_chain_ops(
+                        auto ffn = dd::detail_dag::build_ffn_pingpong_ops(
                             6u, rank, env.d, cfg, env.S, env.kb, env.mb, env.lw, env.ws, env.pp,
                             env.ws.comm_rx_hbm_va, env.ws.comm_tx_hbm_va, with_sh, with_sh, nullptr);
                         const auto sa = analyze_ops(pre, env.kb, env.pk);
@@ -713,14 +679,13 @@ void test_dag_and_op_counts() {
                                                sa.mme_ops + sf.mme_ops,
                                                sa.cold_swaps + sf.cold_swaps);
                     };
-                    auto [bt, btp, bm, bs] = measure(make_cfg(false, false, false, false));
-                    auto [ct, ctp, cm, cs] = measure(make_cfg(true,  false, false, true));
-                    auto [st, stp, sm, ss] = measure(make_cfg(true,  true,  false, true));
-                    auto [ft, ftp, fm, fs] = measure(make_cfg(true,  true,  true,  true));
+                    auto [bt, btp, bm, bs] = measure(make_cfg(false, false, false));
+                    auto [ct, ctp, cm, cs] = measure(make_cfg(true, false, true));
+                    auto [st, stp, sm, ss] = measure(make_cfg(true, true, true));
                     std::printf("[AUDIT b=6 oa_fp8=1 R%u] Base:%zu(%zuT,%zusp) -> Core:%zu(%zuT,%zusp) -> "
-                                "Core+Sink:%zu(%zuT,%zusp) -> Full:%zu(%zuT,%zusp)\n",
-                                rank, bt, btp, bs, ct, ctp, cs, st, stp, ss, ft, ftp, fs);
-                    (void)bm; (void)cm; (void)sm; (void)fm;
+                                "Core+Sink:%zu(%zuT,%zusp)\n",
+                                rank, bt, btp, bs, ct, ctp, cs, st, stp, ss);
+                    (void)bm; (void)cm; (void)sm;
                 }
             }
         }
@@ -732,15 +697,12 @@ void test_dag_and_op_counts() {
         env.init(6u, true);
         env.kb.hc_stage_q32 = {};
         env.kb.dq_sinkhorn_bf16 = {};
-        env.pk.router_pack_qman = {};
         env.pk.reduce_sinkhorn_f8 = {};
         dd::DirectDecodeConfig cfg{};
         cfg.inline_hc_small_b = true;
         cfg.attn_compact      = true;
         cfg.fused_tpc_ops     = true;
-        cfg.fused_tpc_ops_ext = true;
         cfg.fused_sinkhorn    = true;
-        cfg.fused_router_pack = true;
         cfg.late_shared       = true;
         dd::DirectDecodePagedAttnLayer pa{};
         pa.mla_attn.kernel_text_hbm_va = kHbmBase + 0x00F00000ULL;
@@ -748,7 +710,7 @@ void test_dag_and_op_counts() {
         pa.mla_attn.grid_size[0]       = 6u;
         pa.mla_attn.box_size[0]        = 1u;
         for (uint32_t ti = 0u; ti < 12u; ++ti) {
-            pa.mla_attn.tensors.push_back(dd::dd_make_tpc_tensor_2d(
+            pa.mla_attn.tensors.push_back(dd::tpc_tensor_2d(
                 kHbmBase + 0x05100000ULL + uint64_t(ti) * 0x10000ULL, ge::kTpcDtBf16, 128u, 6u));
         }
         pa.mla_attn.srfs = {6u, 16u, 512u, 64u};
@@ -757,7 +719,7 @@ void test_dag_and_op_counts() {
             5u, 6u, env.d, cfg, env.S, env.kb, env.mb, env.lw, env.ws, pa,
             env.ws.comm_rx_hbm_va, env.ws.comm_tx_hbm_va, pre, post);
         std::string err;
-        auto ffn = dd::detail_dag::build_ffn_ep4_pingpong_chain_ops(
+        auto ffn = dd::detail_dag::build_ffn_pingpong_ops(
             6u, 0u, env.d, cfg, env.S, env.kb, env.mb, env.lw, env.ws, env.pp,
             env.ws.comm_rx_hbm_va, env.ws.comm_tx_hbm_va, true, true, &err);
         CHECK(err.empty() && !ffn.empty());
@@ -1133,203 +1095,6 @@ void test_k4_k5_sinkhorn_tail_parity() {
 }
 
 // ---------------------------------------------------------------------------
-// Test 5: K3 Parity (`banz_dsv4_router_f32` + `ep4_sram_pack_qman` vs `ep4_router_pack_qman`)
-// ---------------------------------------------------------------------------
-void test_k3_router_pack_parity() {
-    constexpr int E = 384, E_LOC = 96, H = 5120, J = 6, K_SRAM = 18, M_CAP = 8;
-    constexpr float kInvTemp = 1.0f, kRouteScale = 2.5f;
-    SplitMix64 rng(0x30C3C0DEULL);
-
-    auto run_router_cpu = [&](const std::vector<float>& logits, const std::vector<float>& bias,
-                              const std::vector<float>& bias_vl, const std::vector<int32_t>& is_img,
-                              int rows, int use_vl, int renorm,
-                              std::vector<int32_t>& out_ids, std::vector<float>& out_ws) {
-        out_ids.assign(rows * J, 0);
-        out_ws.assign(rows * J, 0.0f);
-        for (int r = 0; r < rows; ++r) {
-            const float* bptr = (use_vl && is_img[r] != 0) ? bias_vl.data() : bias.data();
-            float scores[E], probs[E];
-            for (int e = 0; e < E; ++e) {
-                const float x = logits[r * E + e];
-                const float xf = std::isfinite(x) ? x : -1.0e30f;
-                const float p = 1.0f / (1.0f + std::exp(-(xf * kInvTemp)));
-                probs[e] = p;
-                scores[e] = std::isfinite(x) ? (p + bptr[e]) : -1.0e30f;
-            }
-            bool used[E] = {};
-            float wsum = 0.0f;
-            for (int k = 0; k < J; ++k) {
-                int best_e = 0;
-                float best_s = -std::numeric_limits<float>::infinity();
-                for (int e = 0; e < E; ++e) {
-                    if (used[e]) continue;
-                    // Strict '>' guarantees lowest expert index wins ties (matches `v_f32_sel_grt_f32_b`)
-                    if (scores[e] > best_s) {
-                        best_s = scores[e];
-                        best_e = e;
-                    }
-                }
-                used[best_e] = true;
-                out_ids[r * J + k] = best_e;
-                out_ws[r * J + k] = probs[best_e];
-                wsum += probs[best_e];
-            }
-            const float inv = (renorm && wsum > 1e-20f) ? (kRouteScale / wsum) : kRouteScale;
-            for (int k = 0; k < J; ++k) out_ws[r * J + k] *= inv;
-        }
-    };
-
-    for (int rows : {1, 2, 4, 6}) {
-        for (int scenario = 0; scenario < 5; ++scenario) {
-            // 0: normal, 1: ties + NaN/-inf, 2: use_vl=1 + tok_active mask, 3: all remote (n_act=0), 4: overflow (>K_SRAM)
-            const int rank = scenario % 4;
-            const int use_vl = (scenario == 2) ? 1 : 0;
-            const int use_act = (scenario == 2) ? 1 : 0;
-
-            std::vector<float> logits(rows * E), bias(E), bias_vl(E), x_scale(rows);
-            std::vector<int32_t> is_img(rows, 0), tok_active(rows, 1);
-            std::vector<uint8_t> ffn_x_fp8(rows * H);
-            for (auto& v : logits)  v = rng.uniform(-3.0f, 3.0f);
-            for (auto& v : bias)    v = rng.uniform(-0.2f, 0.2f);
-            for (auto& v : bias_vl) v = rng.uniform(-0.2f, 0.2f);
-            for (auto& v : x_scale) v = rng.uniform(0.1f, 2.0f);
-            for (auto& v : ffn_x_fp8) v = static_cast<uint8_t>(rng.next_u64() & 0x77u);
-            if (scenario == 1) {
-                logits[0] = std::numeric_limits<float>::quiet_NaN();
-                logits[1] = -std::numeric_limits<float>::infinity();
-                logits[10] = logits[11] = logits[12] = 5.0f;
-                bias[10] = bias[11] = bias[12] = 0.0f;
-            } else if (scenario == 2) {
-                for (int r = 0; r < rows; ++r) {
-                    is_img[r] = (r & 1);
-                    tok_active[r] = (r < std::max(1, rows - 1)) ? 1 : 0;
-                }
-            } else if (scenario == 3) {
-                // Force all top-6 onto non-local ranks so n_act == 0
-                for (int r = 0; r < rows; ++r) {
-                    for (int e = 0; e < E; ++e) logits[r * E + e] = ((e & 3) == rank) ? -10.0f : 2.0f;
-                }
-            } else if (scenario == 4 && rows == 6) {
-                // Force >18 distinct local experts across 6 rows -> sticky overflow latch!
-                for (int r = 0; r < rows; ++r) {
-                    for (int e = 0; e < E; ++e) logits[r * E + e] = -5.0f;
-                    for (int j = 0; j < 6; ++j) {
-                        const int le = r * 4 + j; // 24 distinct local experts > 18
-                        logits[r * E + (le * 4 + rank)] = 10.0f - 0.1f * j;
-                    }
-                }
-            }
-
-            // Unfused: router_f32 -> pack_qman
-            std::vector<int32_t> u_ids, f_ids;
-            std::vector<float> u_ws, f_ws;
-            run_router_cpu(logits, bias, bias_vl, is_img, rows, use_vl, 1, u_ids, u_ws);
-            // Fused kernel runs identical router logic, transfers via 2 private scratch lines in row m=7 of moe_x_exp,
-            // and zeroes those scratch lines back before gather!
-            run_router_cpu(logits, bias, bias_vl, is_img, rows, use_vl, 1, f_ids, f_ws);
-
-            auto run_pack = [&](bool fused_scratch, const std::vector<int32_t>& ids, const std::vector<float>& ws,
-                                std::vector<int32_t>& exp_meta, std::vector<int32_t>& exp_cnt,
-                                std::vector<float>& exp_tw, std::vector<float>& exp_sx,
-                                std::vector<int32_t>& tok_em, std::vector<uint8_t>& moe_x,
-                                int32_t& overflow_flag) {
-                moe_x.assign(K_SRAM * M_CAP * H, 0u);
-                if (fused_scratch) {
-                    // Verify alternating non-NaN FP8 lane-63 tag handshake across all 24 TPCs in row m=7.
-                    constexpr uint32_t kTagA = 0x5A3C1E51u;
-                    constexpr uint32_t kTagB = 0x2543613Au;
-                    auto check_non_nan_fp8_tag = [](uint32_t tag) {
-                        for (int b = 0; b < 4; ++b) {
-                            const uint8_t byte = static_cast<uint8_t>((tag >> (b * 8)) & 0xFFu);
-                            CHECK(((byte >> 3) & 0xFu) != 15u); // never exp==15 NaN/Inf in FP8_143
-                        }
-                    };
-                    check_non_nan_fp8_tag(kTagA);
-                    check_non_nan_fp8_tag(kTagB);
-                    for (int tid = 0; tid < 24; ++tid) {
-                        const int k_scr = tid / 10;
-                        const int c_scr_i = (tid % 10) * 512;
-                        const int c_scr_w = c_scr_i + 256;
-                        CHECK(k_scr < 3 && c_scr_w + 256 <= H);
-                        const size_t base_i = (size_t(k_scr) * M_CAP + 7u) * H + c_scr_i;
-                        const size_t base_w = (size_t(k_scr) * M_CAP + 7u) * H + c_scr_w;
-                        uint32_t old_ti = 0u, old_tw = 0u;
-                        std::memcpy(&old_ti, &moe_x[base_i + 252u], 4u);
-                        std::memcpy(&old_tw, &moe_x[base_w + 252u], 4u);
-                        const uint32_t tag_i = (old_ti == kTagA) ? kTagB : kTagA;
-                        const uint32_t tag_w = (old_tw == kTagA) ? kTagB : kTagA;
-                        CHECK(tag_i != old_ti && tag_w != old_tw);
-                        std::memcpy(&moe_x[base_i], ids.data(), ids.size() * sizeof(int32_t));
-                        std::memcpy(&moe_x[base_w], ws.data(),  ws.size() * sizeof(float));
-                        std::memcpy(&moe_x[base_i + 252u], &tag_i, 4u);
-                        std::memcpy(&moe_x[base_w + 252u], &tag_w, 4u);
-                        uint32_t vi = 0u, vw = 0u;
-                        std::memcpy(&vi, &moe_x[base_i + 252u], 4u);
-                        std::memcpy(&vw, &moe_x[base_w + 252u], 4u);
-                        CHECK(vi == tag_i && vw == tag_w);
-                    }
-                }
-                exp_meta.assign(2 * 64, 0);
-                exp_cnt.assign(K_SRAM * 64, 0);
-                exp_tw.assign(K_SRAM * 64, 0.0f);
-                exp_sx.assign(K_SRAM * 64, 0.0f);
-                tok_em.assign(rows * J * 64, -1);
-                overflow_flag = 0;
-
-                int n_act = 0;
-                int le_map[E_LOC];
-                std::fill(std::begin(le_map), std::end(le_map), -1);
-                for (int r = 0; r < rows; ++r) {
-                    if (use_act && tok_active[r] == 0) continue;
-                    for (int j = 0; j < J; ++j) {
-                        const int gid = ids[r * J + j];
-                        if (gid < 0 || (gid & 3) != rank) continue;
-                        const int le = gid >> 2;
-                        if (le >= E_LOC) continue;
-                        int slot = le_map[le];
-                        if (slot < 0) {
-                            if (n_act >= K_SRAM) { overflow_flag = 1; continue; }
-                            slot = n_act++;
-                            le_map[le] = slot;
-                            exp_meta[slot] = le;
-                        }
-                        const int m = exp_cnt[slot * 64 + 0];
-                        if (m < 6) {
-                            exp_cnt[slot * 64 + 0] = m + 1;
-                            exp_tw[slot * 64 + m] = ws[r * J + j];
-                            exp_sx[slot * 64 + m] = x_scale[r];
-                            tok_em[(r * J + j) * 64 + 0] = (slot << 3) | m;
-                            std::memcpy(&moe_x[(size_t(slot) * M_CAP + m) * H], &ffn_x_fp8[r * H], H);
-                        }
-                    }
-                }
-                exp_meta[64 + 0] = n_act;
-            };
-
-            std::vector<int32_t> em_u, em_f, ec_u, ec_f, te_u, te_f;
-            std::vector<float> tw_u, tw_f, sx_u, sx_f;
-            std::vector<uint8_t> mx_u, mx_f;
-            int32_t ov_u = 0, ov_f = 0;
-            run_pack(false, u_ids, u_ws, em_u, ec_u, tw_u, sx_u, te_u, mx_u, ov_u);
-            run_pack(true,  f_ids, f_ws, em_f, ec_f, tw_f, sx_f, te_f, mx_f, ov_f);
-
-            CHECK(em_u == em_f && ec_u == ec_f && tw_u == tw_f && sx_u == sx_f);
-            CHECK(te_u == te_f && ov_u == ov_f);
-            // Active activation rows m in [0..5] must match bit-for-bit across all K_SRAM slots
-            for (int k = 0; k < K_SRAM; ++k) {
-                for (int m = 0; m < 6; ++m) {
-                    const size_t off = (size_t(k) * M_CAP + size_t(m)) * H;
-                    CHECK(std::memcmp(&mx_u[off], &mx_f[off], H) == 0);
-                }
-            }
-            if (scenario == 3) CHECK(em_f[64] == 0);
-            if (scenario == 4 && rows == 6) CHECK(ov_f == 1);
-        }
-    }
-    std::printf("[PASS] (6) K3 `ep4_router_pack_qman` vs `router_f32 + pack_qman`: 0-ULP bit-exact + m=7 zero-restore verified\n");
-}
-
-// ---------------------------------------------------------------------------
 // Test 6: Compiled ELF Integrity Audit (`BANZ_FUSED_TPC_ELF_DIR`)
 // ---------------------------------------------------------------------------
 void test_compiled_elfs() {
@@ -1340,10 +1105,11 @@ void test_compiled_elfs() {
     }
     const char* names[] = {
         "banz_dsv4_dec_hc_stage_q32_bf16",
+        "banz_hc_stage_q32_fast_bf16",
+        "banz_hc_stage_q32_fast_pf_bf16",
         "banz_dsv4_bf16_to_f8_row",
         "banz_dsv4_dec_dq_sinkhorn_bf16",
         "banz_dsv4_ep4_reduce_sinkhorn_f8",
-        "banz_dsv4_ep4_router_pack_qman",
     };
     for (const char* name : names) {
         const std::string path = std::string(dir) + "/" + name + ".o";
@@ -1360,14 +1126,84 @@ void test_compiled_elfs() {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Test 8: hc_stage_q32 build selection (`BANZ_DSV41_DD_HC_STAGE_FAST`)
+// ---------------------------------------------------------------------------
+// Records every ELF the loader asks for; "loads" the ones in `loadable` (distinct VA per name).
+struct FakeHcLoader {
+    std::vector<std::string> loadable;
+    std::vector<std::string> asked;
+    bool operator()(const char* sym, dd::DirectDecodeKernelEntry& dst, bool /*required*/) {
+        asked.emplace_back(sym);
+        const auto it = std::find(loadable.begin(), loadable.end(), std::string(sym));
+        if (it == loadable.end()) return false;
+        dst.hbm_va = 0x1000ULL * static_cast<uint64_t>(1 + (it - loadable.begin()));
+        return true;
+    }
+};
+
+void set_hc_fast_env(const char* v) {
+    if (v == nullptr) {
+        unsetenv("BANZ_DSV41_DD_HC_STAGE_FAST");
+    } else {
+        setenv("BANZ_DSV41_DD_HC_STAGE_FAST", v, 1);
+    }
+}
+
+void test_hc_stage_fast_parse() {
+    using KN = dd::DirectDecodeKernelNames;
+    std::string why;
+    CHECK(dd::dd_parse_hc_stage_fast(nullptr, &why) == 0u && why.empty());
+    CHECK(dd::dd_parse_hc_stage_fast("", &why) == 0u && why.empty());
+    CHECK(dd::dd_parse_hc_stage_fast("0", &why) == 0u && why.empty());
+    CHECK(dd::dd_parse_hc_stage_fast("1", &why) == 1u && why.empty());
+    CHECK(dd::dd_parse_hc_stage_fast("2", &why) == 2u && why.empty());
+    CHECK(dd::dd_parse_hc_stage_fast("3", &why) == 0u && why.find("not 0, 1 or 2") != std::string::npos);
+    CHECK(std::strcmp(dd::dd_hc_stage_kernel_name(0u), KN::kHcStageQ32Bf16) == 0);
+    CHECK(std::strcmp(dd::dd_hc_stage_kernel_name(1u), "banz_hc_stage_q32_fast_bf16") == 0);
+    CHECK(std::strcmp(dd::dd_hc_stage_kernel_name(2u), "banz_hc_stage_q32_fast_pf_bf16") == 0);
+}
+
+void test_hc_stage_fast_load() {
+    using KN = dd::DirectDecodeKernelNames;
+    const std::vector<std::string> all = {KN::kHcStageQ32Bf16, KN::kHcStageQ32FastBf16, KN::kHcStageQ32FastPfBf16};
+    struct Want {
+        const char* env;
+        std::vector<std::string> loadable;
+        const char* loaded;
+        size_t asked;
+    };
+    const Want cases[] = {
+        {nullptr, all, KN::kHcStageQ32Bf16, 1u},                // off: only the live ELF is asked for
+        {"1", all, KN::kHcStageQ32FastBf16, 1u},                // the fast build; the live ELF is never asked for
+        {"2", all, KN::kHcStageQ32FastPfBf16, 1u},
+        {"2", {KN::kHcStageQ32Bf16}, KN::kHcStageQ32Bf16, 2u},  // fast build missing: the live ELF
+        {"7", all, KN::kHcStageQ32Bf16, 1u},                    // unknown value: the live ELF
+    };
+    for (const Want& w : cases) {
+        set_hc_fast_env(w.env);
+        FakeHcLoader fake{w.loadable, {}};
+        dd::DirectDecodeKernelEntry e{};
+        const char* got = dd::load_hc_stage_kernel(fake, e, /*log=*/false);
+        CHECK(got != nullptr && std::strcmp(got, w.loaded) == 0);
+        CHECK(fake.asked.size() == w.asked && fake.asked.back() == w.loaded);
+        CHECK(e.hbm_va != 0ULL);
+    }
+    set_hc_fast_env(nullptr);
+    FakeHcLoader none{{}, {}};
+    dd::DirectDecodeKernelEntry e{};
+    CHECK(dd::load_hc_stage_kernel(none, e, /*log=*/false) == nullptr);
+}
+
 } // namespace
 
 int main() {
+    test_hc_stage_fast_parse();
+    test_hc_stage_fast_load();
     test_dag_and_op_counts();
     test_k1_hc_stage_q32_parity();
     test_k2_woa_mode4_parity();
     test_k4_k5_sinkhorn_tail_parity();
-    test_k3_router_pack_parity();
     test_compiled_elfs();
     std::printf("SUMMARY test_dsv41_fused_tpc_ops: PASS=%d FAIL=%d\n", g_pass, g_fail);
     return (g_fail == 0) ? 0 : 1;

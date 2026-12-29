@@ -3,7 +3,7 @@
 
 #include "banz/bnzw_loader.hpp"
 #include "banz/dsv41_mtp_graph.hpp"
-#include "banz/dsv41_upload.hpp"
+#include "banz/load/dsv41_upload.hpp"
 #include "banz/dsv41_weights.hpp"
 
 #include <cstdint>
@@ -407,12 +407,31 @@ void test_real_rank0_bnzw_toc() {
 
 } // namespace
 
+void test_spec_tree_cap() {
+    mtp::MtpGraphPlan plan{};
+    std::string err;
+    check(mtp::MtpGraphPlan::build(16u, plan, &err), "MtpGraphPlan build(16) for spec tree cap: " + err);
+    const auto off = plan.select_spec_tree_budget(16u, 0.65f, false);
+    check(!off.enabled && off.nodes == 1u && off.depth == 0u, "spec tree budget off returns single row");
+    for (uint32_t chats : {1u, 2u, 4u, 8u, 12u, 16u, 24u, 32u}) {
+        for (float alpha : {0.0f, 0.55f, 0.65f, 0.75f, 0.85f, 1.0f}) {
+            const auto d = plan.select_spec_tree_budget(chats, alpha, true, 512u);
+            check(d.enabled && d.batch_rows <= mtp::kMaxTreeVerifyRows,
+                  "mtp spec tree budget <= 144 rows");
+        }
+    }
+    const auto outlier = plan.select_spec_tree_budget(16u, 0.65f, true, 0u);
+    check(outlier.enabled && outlier.nodes < 16u && outlier.batch_rows <= 144u,
+          "mtp spec tree avoids 16x16=256 outlier");
+}
+
 int main() {
     test_stage_specs();
     test_hidden_tap_spec();
     test_draft_attn_mask();
     test_kv_rollback_plan();
     test_memory_footprint_and_plan();
+    test_spec_tree_cap();
     test_real_rank0_bnzw_toc();
     std::printf("test_dsv41_mtp_graph: %d checks, %d failures\n", g_checks, g_failures);
     return g_failures == 0 ? 0 : 1;

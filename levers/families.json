@@ -1,0 +1,17 @@
+{
+ "note": "Models, layouts, kinds and scan roots of the lever register (tools/lever_register.py). Model layouts follow sharding.supported_tp of models/*.json plus the expert split the runner serves; kinds are guessed from the name, in this order, and a hand judgement wins.",
+ "layouts": ["TP1", "TP2", "TP4", "TP8", "EP4", "EP8"],
+ "models": {
+  "qwen4": {"spec": "models/qwen4_35b_a3b.json", "name_prefixes": ["BANZ_QWEN4_", "BANZ_QWEN_", "BANZ_Q4_"], "path_words": ["qwen"], "layouts": ["TP1", "TP2", "TP4"]},
+  "dsv41": {"spec": "models/deepseek_v4_1_flash_1214.json", "name_prefixes": ["BANZ_DSV41_", "BANZ_DSV4_", "BANZ_DS_"], "path_words": ["dsv4", "deepseek"], "layouts": ["TP4", "EP4"]},
+  "glm53": {"spec": "models/glm53_flash.json", "name_prefixes": ["BANZ_GLM"], "path_words": ["glm"], "layouts": ["TP4"]},
+  "muse-glimmer-1.5-30b": {"spec": "/opt/banz-f1/release/spec.json", "name_prefixes": ["BANZ_MG_", "BANZ_MUSE_"], "path_words": ["muse_glimmer", "muse-glimmer"], "layouts": ["TP1"]}
+ },
+ "kinds": [
+  {"kind": "path", "pattern": "_(ELF|ELFS|DIR|PATH|BIN|CFG|CONFIG|FILE|LIB|ROOT|JSON|SO|TOKENIZER|WEIGHTS|PACKS?)$"},
+  {"kind": "debug", "pattern": "(PROF|TRACE|DEBUG|DUMP|VERBOSE|PROBE|STATS|DIAG|ASSERT|VERIFY|CHECK|_LOG|SELFTEST|PRINT|PARITY|ORACLE|GOLDEN|TIMING)"},
+  {"kind": "operational", "pattern": "(ALLOWED_MODULES|_MODULE$|TIMEOUT|_PORT$|HANG_REPORT|RESUME|_SEED$|OWNER_|_ALLOW|ALLOW_|CARD6|WATCHDOG|DEADLINE|_RANK$|_WORLD$|_RETRIES$)"},
+  {"kind": "serving", "pattern": "(MAX_BATCH|MAX_SEQ|KV_TOKENS|VISION|DRAFTER|PREFIX_CACHE|CONTEXT|EFFORT|LONG_SLOT)"}
+ ],
+ "scan": {"roots": ["engine", "tools", "addons", "server", "kernels", "tpc_kernels", "arc_fw"], "suffixes": [".cpp", ".hpp", ".h", ".cc", ".c", ".rs"]}
+}

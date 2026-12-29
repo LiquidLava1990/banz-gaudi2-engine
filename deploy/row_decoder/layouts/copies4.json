@@ -1,0 +1,59 @@
+{
+ "name": "banz-f1-row-decoder-test-copies4",
+ "model": "muse_glimmer_1.5_30b",
+ "programs": "/opt/banz-work",
+ "spec": "/opt/banz-work",
+ "tokenizer": "/mnt/data1/models/Muse-Glimmer-1.5-30B/tokenizer.json",
+ "pack": "/mnt/data1/banz-packs/muse_glimmer_orig_fp8_per_nblk128_tp1",
+ "image": "vault.habana.ai/gaudi-docker/1.24.2/ubuntu24.04/habanalabs/pytorch-installer-2.13.0:latest",
+ "context": 131072,
+ "rows": 128,
+ "router_port": 18490,
+ "router_cores": "48-67,120-139",
+ "live_ports": [
+  18274,
+  18275,
+  18284,
+  18285,
+  18286,
+  18287
+ ],
+ "copies": [
+  {
+   "name": "m4",
+   "modules": [
+    4
+   ],
+   "port": 18491,
+   "chats": 8,
+   "cores": "48-52,120-124"
+  },
+  {
+   "name": "m5",
+   "modules": [
+    5
+   ],
+   "port": 18492,
+   "chats": 8,
+   "cores": "53-57,125-129"
+  },
+  {
+   "name": "m6",
+   "modules": [
+    6
+   ],
+   "port": 18493,
+   "chats": 8,
+   "cores": "58-62,130-134"
+  },
+  {
+   "name": "m7",
+   "modules": [
+    7
+   ],
+   "port": 18494,
+   "chats": 8,
+   "cores": "63-67,135-139"
+  }
+ ]
+}

@@ -1,4 +1,4 @@
-"""Offline TP4 MoE repacker (tools/banz_dsv41_repack_tp4_moe.py): a synthetic 4 rank EP4 `.bnzw` pack is written
+"""Offline TP4 MoE repacker (addons/dsv41/pack/banz_dsv41_repack_tp4_moe.py): a synthetic 4 rank EP4 `.bnzw` pack is written
 here by an independent writer, repacked, and read back. The checks are byte level (rank slices concatenate to the
 source tensors, every other tensor is untouched), layout level (w1 and w3 back to back, one expert stride a layer,
 the checks tools/banz_dsv41_session.hpp runs at boot) and exact math (FP4 E2M1 values with UE8M0 group 32 scales in
@@ -18,7 +18,7 @@ import numpy as np
 import pytest
 
 ROOT = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(ROOT / "tools"))
+sys.path[:0] = [str(ROOT / "tools"), str(ROOT / "addons" / "dsv41" / "pack")]
 import banz_dsv41_repack_tp4_moe as repack  # noqa: E402
 import banz_pack  # noqa: E402
 

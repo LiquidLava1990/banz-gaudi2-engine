@@ -81,7 +81,8 @@ std::string render_layout_table(const std::vector<KernelArgLayout>& layouts);
 
 class LayoutRegistry {
 public:
-    static const LayoutRegistry& builtin(); // the generated table compiled into the engine
+    // The generated table compiled into the engine, and add_fused_row_quant_f8 when its switch is on at the first call.
+    static const LayoutRegistry& builtin();
 
     const KernelArgLayout*   find(std::string_view kernel) const noexcept; // accepts "name.o" too
     void                     add(KernelArgLayout layout);                  // replaces by kernel name
@@ -173,6 +174,19 @@ bool pack_launch(const KernelArgLayout& layout, const ArgTable& args, const Kern
 bool bind_named(std::string_view kernel, const ArgTable& args, const KernelImage& image,
                 ge::TpcLaunchParams& out, std::string* err, const LayoutRegistry* registry = nullptr);
 
+// The two fused FP8 row quant kernels of tools/banz_codegen_tpc.py (kernel_binders_fused.cpp). They have no source under
+// kernels/src, so the generated table does not know them. Their arguments are what `--emit-binder` writes.
+// Switch: BANZ_CORE_FUSED_ROW_QUANT_F8=1 or on, off by default: builtin() then knows both, and a row decoder's
+// steps launch them (banz/core/decoder/decoder_joins.hpp).
+inline constexpr const char* kFusedSigmoidMulRowQuantKernel = "core_fused_sigmoid_mul_row_quant_f8";
+inline constexpr const char* kFusedScaleNormRowQuantKernel  = "core_fused_scale_norm_row_quant_f8";
+bool fused_row_quant_f8_from_env() noexcept;
+void add_fused_row_quant_f8(LayoutRegistry& reg);
+// bind_named for these two, which also holds every tensor's type and shape and the index space (one member a row, rows of
+// whole 128s) against the kernel: a layout has names only. `out` stays as it was when a launch is refused.
+bool bind_fused_row_quant_f8(std::string_view kernel, const ArgTable& args, const KernelImage& image,
+                             ge::TpcLaunchParams& out, std::string* err, const LayoutRegistry* registry = nullptr);
+
 // The bytes the launch path writes for one launch: every BlockTpcTensor (80 B each, in order), the
 // BlockTpcNonTensorDesc from make_tpc_non_tensor_desc (kernel VA, SRF count, SRFs, VLM, rate limits),
 // then base_cord, grid and box (clamped to >= 1 as the launch path does).
@@ -185,6 +199,7 @@ std::vector<uint8_t> packed_blob(const ge::TpcLaunchParams& p);
 enum class BoxPolicy : uint8_t {
     GlmDoubling = 0u, // banz_glm53_runner.cpp choose_boxes_2d
     QwenFast    = 1u, // banz_qwen4_p3::choose_boxes_2d_fast (+ banz_wy::balance_grid_2d fallback)
+    RowWave     = 2u, // dim 0 whole, the rows in one wave over the cores that leaves (a step chain's launches)
 };
 
 uint32_t f2u(float f) noexcept;
@@ -198,7 +213,7 @@ void     choose_boxes(BoxPolicy policy, uint32_t g0, uint32_t g1, uint32_t& b0, 
 
 // Which runner's launch geometry to reproduce where the two hand-written runners differ (index-space
 // boxes, embedding split, INT4 KV boxes). Both are valid for the kernels; they differ in TPC balance.
-enum class LaunchFamily : uint8_t { Glm = 0u, Qwen = 1u };
+enum class LaunchFamily : uint8_t { Glm = 0u, Qwen = 1u, RowWave = 2u };
 
 // Device tensors and scalar facts of one launch, keyed by the kernel's own parameter names.
 //   va():   the op binder builds the dense descriptor from the node's shapes.

@@ -6,8 +6,12 @@ Each case in the cases file names a runner, a start anchor (regex), the kernel h
 environment (C++ member declarations standing in for the runner's locals) and, for typed cases, the binder
 expression. The snippet is the prelude from the anchor to the last ';' before the call, plus the balanced
 make_tpc(...) / make_tpc_params(...) expression. The runners' own helpers (f2u, make_tpc_*d, choose_boxes_2d,
-LoadedKernel, make_tpc / make_tpc_params) and the k* constants a snippet uses are copied verbatim too.
+LoadedKernel, make_tpc / make_tpc_params) and the k* constants a snippet uses are copied verbatim too; a helper the
+runner takes from the core (banz/core/chain/tpc_tensor.hpp) is copied as the runner's own using line.
 Any anchor that no longer matches fails the build with the case named.
+A case with `shared = CALL` copies nothing: the runner takes that launch from a header both its runners share (`shared`
+of RUNNERS, or the case's own `in = FILE`), and the case calls it there, on the env's members; `setup` holds statements
+that fill members the shared header itself owns.
 
 Use: banz_binder_golden_extract.py --root TREE --cases FILE --out FILE.inc
 Exit: 0 written, 1 a case or helper did not extract (named on stderr), 2 usage.
@@ -44,18 +48,16 @@ RUNNERS = {
         "file": "tools/banz_qwen4_runner.cpp",
         "ns": "qwen_shim",
         "free": [r"inline uint32_t f2u\(float f\) noexcept",
-                 r"ge::BlockTpcTensor make_tpc_tensor_nd\(uint64_t dev_va,",
-                 r"inline ge::BlockTpcTensor make_tpc_1d\(",
-                 r"inline ge::BlockTpcTensor make_tpc_2d_strided\(",
-                 r"inline ge::BlockTpcTensor make_tpc_3d\(",
-                 r"inline ge::BlockTpcTensor make_tpc_3d_strided\(",
-                 r"inline ge::BlockTpcTensor make_tpc_4d\(",
                  r"void choose_boxes_2d\(uint32_t g0, uint32_t g1, uint32_t& b0, uint32_t& b1,"],
+        "using": ["make_tpc_1d", "make_tpc_2d_strided", "make_tpc_3d", "make_tpc_3d_strided", "make_tpc_4d",
+                  "make_tpc_tensor_nd"],
         "struct": r"struct LoadedKernel \{",
         "member": r"static ge::TpcLaunchParams make_tpc_params\(const LoadedKernel& kern,",
         "va_field": "va",
         "size_field": "raw_size",
         "extra": [],
+        "shared": {"file": "tools/banz_qwen4_step_launches.hpp", "base": "::banz::qwen4::Drafter",
+                   "use": "::banz::qwen4::shape", "geom": "TpGeom geom = TpGeom::make(1u, 0u);"},
     },
 }
 
@@ -148,6 +150,9 @@ def parse_cases(path: Path) -> list[dict[str, str]]:
 
 def snippet_for(case: dict[str, str], text: str) -> tuple[str, str, int]:
     """(prelude, call, line) for one case."""
+    if "shared" in case:
+        maker = re.match(r"\w+", case["shared"]).group(0)
+        return case.get("setup", ""), case["shared"], line_of(text, find_one(text, rf"^    Launch {maker}\(", case["id"]).start())
     anchor = find_one(text, case["start"], case["id"])
     if anchor.group(0).rstrip().endswith("{"):
         begin = anchor.end()  # anchored on a block header: the snippet is the block body
@@ -174,10 +179,14 @@ def handles_in(snips: list[str]) -> list[str]:
 def render_shim(runner: str, text: str, snips: list[str]) -> str:
     cfg = RUNNERS[runner]
     parts = [f"namespace {cfg['ns']} {{"]
+    if "shared" in cfg:
+        parts.append(f"using namespace {cfg['shared']['use']};")
     for c in constants_used(snips, text):
         parts.append(c)
     for pat in cfg["free"]:
         parts.append(extract_braced(text, pat, f"{runner} helper"))
+    for name in cfg.get("using", []):  # helpers the runner takes from the core raw tensor makers: its own using line
+        parts.append(find_one(text, rf"^using ::banz::core::chain::raw_tensor::{name};", f"{runner} helper").group(0))
     parts.append(extract_braced(text, cfg["struct"], f"{runner} LoadedKernel", semicolon=True))
     parts.append("struct Shim {")
     parts.append("    Shim& self = *this;")
@@ -199,8 +208,15 @@ def render_shim(runner: str, text: str, snips: list[str]) -> str:
     parts.append(f"        return banz::binders::KernelImage{{k.{cfg['va_field']}, k.code_hash, k.small_vlm}};")
     parts.append("    }")
     parts.append("};")
+    if "shared" in cfg:
+        parts.append(f"template <class E> struct SharedShim : Shim, {cfg['shared']['base']}<E> {{ {cfg['shared']['geom']} }};")
     parts.append(f"}} // namespace {cfg['ns']}")
     return "\n".join(parts)
+
+
+def source_file(case: dict[str, str]) -> str:
+    cfg = RUNNERS[case["runner"]]
+    return case.get("in", cfg["shared"]["file"]) if "shared" in case else cfg["file"]
 
 
 def render_case(case: dict[str, str], prelude: str, call: str, line: int, runner: str) -> str:
@@ -209,9 +225,11 @@ def render_case(case: dict[str, str], prelude: str, call: str, line: int, runner
     env = "\n".join("    " + e.strip() for e in case.get("env", "").split("\n") if e.strip())
     mode = case.get("mode", "typed")
     binder = case.get("binder", "false")
+    name = f"Case_{case['id']}"
+    file, base = source_file(case), f"SharedShim<{name}>" if "shared" in case else "Shim"
     return f"""namespace {cfg['ns']} {{
-// {case['id']}: {cfg['file']}:{line} kernel {case['kernel']} ({mode}), verbatim text sha256 {digest}
-struct Case_{case['id']} : Shim {{
+// {case['id']}: {file}:{line} kernel {case['kernel']} ({mode}), verbatim text sha256 {digest}
+struct {name} : {base} {{
 {env}
     ge::TpcLaunchParams runner() {{
 {prelude}
@@ -230,7 +248,7 @@ def render_table(cases: list[dict[str, str]], lines: dict[str, int]) -> str:
     for c in cases:
         ns = RUNNERS[c["runner"]]["ns"]
         typed = "true" if c.get("mode", "typed") == "typed" else "false"
-        rows.append(f'    {{"{c["id"]}", "{c["kernel"]}", "{RUNNERS[c["runner"]]["file"]}:{lines[c["id"]]}", {typed}, '
+        rows.append(f'    {{"{c["id"]}", "{c["kernel"]}", "{source_file(c)}:{lines[c["id"]]}", {typed}, '
                     f"&run_case<{ns}::Case_{c['id']}>}},")
     return "static const GoldenCase kGoldenCases[] = {\n" + "\n".join(rows) + "\n};\n"
 
@@ -345,7 +363,7 @@ def main() -> int:
         snips: dict[str, list[str]] = {r: [] for r in RUNNERS}
         lines: dict[str, int] = {}
         for c in cases:
-            prelude, call, line = snippet_for(c, texts[c["runner"]])
+            prelude, call, line = snippet_for(c, (root / source_file(c)).read_text(encoding="utf-8", errors="replace"))
             lines[c["id"]] = line
             snips[c["runner"]].append(prelude + call + c.get("env", "") + c.get("binder", ""))
             bodies.append(render_case(c, prelude, call, line, c["runner"]))

@@ -12,7 +12,8 @@
 //   5. Fail-closed fallback verification when disabled, misconfigured, or given unsupported requests.
 
 #include "../../tools/banz_qwen4_direct_decode.hpp"
-#include "banz/row_sampler.hpp"
+#include "qwen4_patch_resolve.hpp"
+#include "banz/core/sampling/row_sampler.hpp"
 
 #include <algorithm>
 #include <array>
@@ -133,6 +134,7 @@ Qwen4MmeBank make_synthetic_mme_bank(uint32_t rows) {
     mb.router        = make_synthetic_mme_tmpl(rows, 2048u, 256u);
     mb.sh_gate_up    = make_synthetic_mme_tmpl(rows, 2048u, 1024u);
     mb.sh_down       = make_synthetic_mme_tmpl(rows, 512u, 2048u);
+    for (auto* t : {&mb.router, &mb.sh_gate_up, &mb.sh_down}) t->key.trans_b = 1u;  // as the runner's templates
     mb.lm_head       = make_synthetic_mme_tmpl(rows, 2048u, 248320u, ::ge::MmeDType::BF16, 0LL, 0LL, /*dc=*/8192LL);
     return mb;
 }
@@ -162,7 +164,7 @@ std::vector<Qwen4LayerWeights> make_synthetic_layers(bool include_t1_fp8 = true)
         Qwen4LayerWeights& lw = layers[li];
         fill_hc(lw.attn_hc);
         fill_hc(lw.mlp_hc);
-        lw.is_qsa = Qwen4Topology::is_qsa_layer(li);
+        lw.is_qsa = is_qsa_layer(li);
         if (!lw.is_qsa) {
             lw.gdn_qkvz_va         = alloc();
             lw.gdn_ab_va           = alloc();
@@ -257,7 +259,7 @@ void substitute_sentinels_in_ops(std::vector<::ge::ChainOpSpec>& ops, const Qwen
         int64_t addend    = 0LL;
         if (detail_ecb::match_va_sentinel(va, tag, layer, addend)) {
             uint64_t real_va = 0ULL;
-            if (pv.resolve_va(tag, layer, real_va)) {
+            if (resolve_va(pv, tag, layer, real_va)) {
                 va = static_cast<uint64_t>(static_cast<int64_t>(real_va) + addend);
             }
         }
@@ -276,7 +278,7 @@ void substitute_sentinels_in_ops(std::vector<::ge::ChainOpSpec>& ops, const Qwen
                 uint16_t layer    = kQwen4DirectGlobalPatchLayer;
                 if (detail_ecb::match_srf_sentinel(srf, tag, layer)) {
                     uint32_t real_srf = 0u;
-                    if (pv.resolve_srf(tag, real_srf)) {
+                    if (resolve_srf(pv, tag, real_srf)) {
                         srf = real_srf;
                     }
                 }
@@ -317,6 +319,12 @@ void test_env_buckets_and_topology() {
 
     const Qwen4DirectConfig cfg = Qwen4DirectConfig::from_env();
     CHECK(cfg.enabled && cfg.max_rows == 32u, "from_env must match active env vars");
+    set_test_env("BANZ_QWEN4_DD_FUSED_SPEC", "1");
+    CHECK(!Qwen4DirectConfig::from_env().fused_spec_narrow, "no 4-row block without a flag");
+    set_test_env("BANZ_QWEN4_WIDTH_ADAPT", "1");
+    CHECK(Qwen4DirectConfig::from_env().fused_spec_narrow, "the width choice by kept tokens needs the 4-row block");
+    set_test_env("BANZ_QWEN4_WIDTH_ADAPT", nullptr);
+    set_test_env("BANZ_QWEN4_DD_FUSED_SPEC", nullptr);
 
     // Verify exact supported bucket set {1, 2, 4, 5, 6, 8, 12, 16, 24, 32}
     for (uint32_t b : kQwen4DirectSupportedBuckets) {
@@ -331,13 +339,13 @@ void test_env_buckets_and_topology() {
     uint32_t n_gdn = 0u, n_qsa = 0u;
     const std::array<uint32_t, 10> expected_qsa = {3u, 7u, 11u, 15u, 19u, 23u, 27u, 31u, 35u, 39u};
     for (uint32_t l = 0u; l < kQwen4DirectNumLayers; ++l) {
-        const bool is_q = Qwen4Topology::is_qsa_layer(l);
+        const bool is_q = is_qsa_layer(l);
         if (is_q) {
             CHECK(expected_qsa[n_qsa] == l, "QSA layer index must match qwen4_35b_a3b.json");
-            CHECK(Qwen4Topology::qsa_layer_index(l) == n_qsa, "qsa_layer_index mismatch");
+            CHECK(kLayerMix.index(l) == n_qsa, "qsa_layer_index mismatch");
             ++n_qsa;
         } else {
-            CHECK(Qwen4Topology::gdn_layer_index(l) == n_gdn, "gdn_layer_index mismatch");
+            CHECK(kLayerMix.index(l) == n_gdn, "gdn_layer_index mismatch");
             ++n_gdn;
         }
         CHECK(Qwen4Topology::is_ple_layer(l) == (l == 1u), "Only Layer 1 is PLE");
@@ -763,7 +771,7 @@ struct SyntheticFusedSpecFixture {
         ::ge::TpcLaunchParams p{};
         p.kernel_text_hbm_va = kernel_va;
         p.code_hash          = kernel_va ^ 0xA5A5A5A5ULL;
-        p.tensors.push_back(q4_make_tpc_tensor_1d(0x0000103000000000ULL, ::ge::kTpcDtBf16, 128u));
+        p.tensors.push_back(tpc_tensor_1d(0x0000103000000000ULL, ::ge::kTpcDtBf16, 128u));
         p.srfs.assign(srf_count, tag_srf);
         p.grid_size[0] = 1u;
         p.box_size[0]  = 1u;
@@ -853,7 +861,7 @@ struct SyntheticFusedSpecFixture {
                    uint32_t wait_acc, uint32_t wait_ple, uint32_t blk, bool per_slot_ring) -> bool {
                 last_draft_per_slot = per_slot_ring;
                 const int32_t t_df2 = sob.alloc_tpc();
-                auto op = detail_dag::make_tpc_op_1d({}, {}, {}, 1u, 1u, wait_acc | wait_ple, t_df2);
+                auto op = ::banz::core::chain::tpc_op({}, {}, {}, 1u, 1u, wait_acc | wait_ple, t_df2);
                 op.tpc = make_dummy_tpc(k_df2_va, 2u, (blk << 1u) | (per_slot_ring ? 1u : 0u));
                 ops.push_back(std::move(op));
                 return true;
@@ -931,6 +939,44 @@ void test_fused_spec_any_slot_and_long_context() {
           ("Fused spec engine init failed: " + err).c_str());
     CHECK(engine.supports_fused_spec(kBlk), "supports_fused_spec(8) must be true");
 
+    // Chats in any slots (BANZ_QWEN4_BDF2_LONG=<n>any): convolution state from the bank by row, the save table and the KV rows of the step.
+    {
+        auto dims = fx.dims;
+        dims.kv_row_table = true;
+        dims.conv_cow_slots = dims.cow_stride * dims.max_batch;  // several chats save into these, one chat into its own pool
+        auto layers = fx.layers;
+        for (auto& lw : layers)
+            if (!lw.is_qsa) lw.conv_cow_va = lw.gdn_conv_state_a_va + 0x4000000ULL;
+        Qwen4DirectDecodeEngine any;
+        CHECK(any.init(cfg, dims, backend, fx.kb, mb_map, layers, fx.ws, {kBlk}, &err), ("any slot engine init failed: " + err).c_str());
+        Qwen4StepRequest two = fx.make_fused_req(kBlk, 0u, 512u, 0u, true, false, false, false);
+        two.fused_spec = two.unified_conv = false;
+        two.tokens_per_sequence = kBlk / 2u;
+        const auto plain = any.build_step_patch_values(two);
+        CHECK(!any.can_handle_request(two), "with kv_row_table several chats need their KV rows");
+        two.kv_rows_va = 0x0000103000000000ULL;
+        CHECK(any.can_handle_request(two), "two chats in slots 0 and 1 with their KV rows");
+        two.bank = {0x0000103100000000ULL, 0x100000ULL, 0x0000103200000000ULL, 0x0000103300000000ULL};
+        CHECK(any.can_handle_request(two), "two chats in any slots");
+        const auto pv = any.build_step_patch_values(two);
+        uint64_t ple = 0ULL, table = 0ULL, rows = 0ULL, conv = 0ULL, before = 0ULL;
+        CHECK(resolve_va(pv, Qwen4PatchTag::kPleStateAddr, kQwen4DirectGlobalPatchLayer, ple) && ple == two.bank.ple_va, "PLE state from the bank");
+        CHECK(resolve_va(pv, Qwen4PatchTag::kConvTableAddr, kQwen4DirectGlobalPatchLayer, table) && table == two.bank.conv_table_va, "own save table");
+        CHECK(resolve_va(pv, Qwen4PatchTag::kKvRowsAddr, kQwen4DirectGlobalPatchLayer, rows) && rows == two.kv_rows_va, "KV rows of the step");
+        uint32_t recurrent = 0u;
+        for (uint32_t li = 0u; li < kQwen4DirectNumLayers; ++li) {
+            if (fx.layers[li].is_qsa) continue;
+            CHECK(resolve_va(pv, Qwen4PatchTag::kGdnConvInAddr, static_cast<uint16_t>(li), conv) &&
+                  conv == two.bank.conv_va + uint64_t(recurrent++) * two.bank.conv_layer_stride, "each layer reads its own part of the bank");
+            CHECK(resolve_va(plain, Qwen4PatchTag::kGdnConvInAddr, static_cast<uint16_t>(li), before) && before == fx.layers[li].gdn_conv_state_a_va,
+                  "without a bank: the state itself");
+        }
+        Qwen4StepRequest one = fx.make_fused_req(kBlk, 1u, 512u, 0u, true, false, false, true);
+        CHECK(any.can_handle_request(one), "one chat needs no KV rows");
+        one.bank = two.bank;
+        CHECK(!any.can_handle_request(one), "one chat never reads the bank");
+    }
+
     // Verify eligibility across slots {0, 1, 2, 7} at short, index-only (1800), and long-ctx (65536).
     for (uint32_t slot : {0u, 1u, 2u, 7u}) {
         const auto r_short = fx.make_fused_req(kBlk, slot, 512u, 0u, true, false, false, slot != 0u);
@@ -943,12 +989,12 @@ void test_fused_spec_any_slot_and_long_context() {
         // Verify per-slot patch values are strictly distinct & exact (zero cross-slot aliasing!).
         const Qwen4PatchValues pv = engine.build_step_patch_values(r_long);
         uint64_t ple_va = 0ULL, conv_tab_va = 0ULL;
-        CHECK(pv.resolve_va(Qwen4PatchTag::kPleStateAddr, kQwen4DirectGlobalPatchLayer, ple_va),
+        CHECK(resolve_va(pv, Qwen4PatchTag::kPleStateAddr, kQwen4DirectGlobalPatchLayer, ple_va),
               "kPleStateAddr must resolve");
         CHECK(ple_va == fx.ws.ple_conv_state_va +
                             static_cast<uint64_t>(slot) * fx.dims.ple_conv_slots * fx.dims.hidden4 * sizeof(uint16_t),
               "kPleStateAddr must offset by slot");
-        CHECK(pv.resolve_va(Qwen4PatchTag::kConvTableAddr, kQwen4DirectGlobalPatchLayer, conv_tab_va),
+        CHECK(resolve_va(pv, Qwen4PatchTag::kConvTableAddr, kQwen4DirectGlobalPatchLayer, conv_tab_va),
               "kConvTableAddr must resolve");
         CHECK(conv_tab_va == fx.ws.conv_table_va + static_cast<uint64_t>(slot) * fx.dims.cow_stride * sizeof(int32_t),
               "kConvTableAddr must offset by slot");
@@ -959,13 +1005,13 @@ void test_fused_spec_any_slot_and_long_context() {
         for (uint32_t li = 0u; li < kQwen4DirectNumLayers; ++li) {
             if (!fx.layers[li].is_qsa) continue;
             uint64_t k_ring_va = 0ULL, k_pool_va = 0ULL, k_cache_va = 0ULL, v_cache_va = 0ULL;
-            CHECK(pv.resolve_va(Qwen4PatchTag::kQsaIdxKRingAddr, static_cast<uint16_t>(li), k_ring_va),
+            CHECK(resolve_va(pv, Qwen4PatchTag::kQsaIdxKRingAddr, static_cast<uint16_t>(li), k_ring_va),
                   "kQsaIdxKRingAddr must resolve for every QSA layer");
-            CHECK(pv.resolve_va(Qwen4PatchTag::kQsaIdxKPoolAddr, static_cast<uint16_t>(li), k_pool_va),
+            CHECK(resolve_va(pv, Qwen4PatchTag::kQsaIdxKPoolAddr, static_cast<uint16_t>(li), k_pool_va),
                   "kQsaIdxKPoolAddr must resolve for every QSA layer");
-            CHECK(pv.resolve_va(Qwen4PatchTag::kQsaKCacheAddr, static_cast<uint16_t>(li), k_cache_va),
+            CHECK(resolve_va(pv, Qwen4PatchTag::kQsaKCacheAddr, static_cast<uint16_t>(li), k_cache_va),
                   "kQsaKCacheAddr must resolve for every QSA layer");
-            CHECK(pv.resolve_va(Qwen4PatchTag::kQsaVCacheAddr, static_cast<uint16_t>(li), v_cache_va),
+            CHECK(resolve_va(pv, Qwen4PatchTag::kQsaVCacheAddr, static_cast<uint16_t>(li), v_cache_va),
                   "kQsaVCacheAddr must resolve for every QSA layer");
             CHECK(k_ring_va == fx.layers[li].qsa_idx_k_ring_va + expected_k_ring_off,
                   "kQsaIdxKRingAddr must offset cleanly by slot");
@@ -1047,6 +1093,59 @@ void test_fused_spec_any_slot_and_long_context() {
 // Test 7: Non-Greedy Sampled (`temp > 0, top_p < 1`, + Penalties, + FP8 LM Head)
 //         Fused Spec Eligibility, DAG Ordering, Fail-Closed Guards & Exact Math
 // ============================================================================
+// ============================================================================
+// Test 6b: 4-row fused block (`fused_spec_narrow`): refused when the flag is off, built and
+//          launched as one chain when on, and prepared ahead without a launch.
+// ============================================================================
+void init_narrow_engine(Qwen4DirectDecodeEngine& engine, SyntheticFusedSpecFixture& fx, bool narrow,
+                        const Qwen4DirectBackend& backend) {
+    Qwen4DirectConfig cfg{};
+    cfg.enabled               = true;
+    cfg.max_rows              = 16u;
+    cfg.use_hc_pre_mix_t1_fp8 = true;
+    cfg.use_qsa_sparse_idx    = true;
+    cfg.fused_spec            = true;
+    cfg.fused_spec_narrow     = narrow;
+    std::unordered_map<uint32_t, Qwen4MmeBank> mb_map{{4u, fx.make_mme(4u, false)}, {8u, fx.make_mme(8u, false)}};
+    std::string err;
+    CHECK(engine.init(cfg, fx.dims, backend, fx.kb, mb_map, fx.layers, fx.ws, {4u, 8u}, &err),
+          ("Narrow fused engine init failed: " + err).c_str());
+}
+
+void test_fused_spec_narrow_block() {
+    CHECK(!is_qwen4_fused_spec_blk(4u) && is_qwen4_fused_spec_blk(4u, true) && is_qwen4_fused_spec_blk(8u),
+          "4 rows are a fused block only with the narrow flag");
+    SyntheticFusedSpecFixture fx(/*enable_fp8_lm=*/false);
+    uint32_t launches = 0u;
+    auto backend = Qwen4DirectBackend::make_cpu_mock(
+        [&](const ::ge::PreparedChain& ch, double, std::string*) -> bool { ++launches; return ch.valid(); });
+
+    Qwen4DirectDecodeEngine off;
+    init_narrow_engine(off, fx, false, backend);
+    const auto r4 = fx.make_fused_req(4u, 0u, 40960u, 2048u, true, false, false, false);
+    CHECK(!off.fused_spec_narrow() && !off.supports_fused_spec(4u), "flag off: no 4-row fused support");
+    CHECK(!off.can_handle_request(r4), "flag off: a 4-row fused request is refused");
+    CHECK(off.supports_fused_spec(8u), "flag off: 8-row fused support unchanged");
+
+    Qwen4DirectDecodeEngine on;
+    init_narrow_engine(on, fx, true, backend);
+    CHECK(on.fused_spec_narrow() && on.supports_fused_spec(4u), "flag on: 4-row fused support");
+    CHECK(on.can_handle_request(r4), "flag on: a 4-row fused request at 40K is accepted");
+
+    std::string err;
+    launches = 0u;
+    CHECK(!on.has_prepared_request(r4), "4-row chain not built before the first use");
+    CHECK(on.prepare_request(r4, &err), ("prepare_request failed: " + err).c_str());
+    CHECK(on.has_prepared_request(r4) && launches == 0u, "prepare_request builds the chain without a launch");
+    CHECK(!off.prepare_request(r4, &err) && !err.empty(), "flag off: prepare_request refuses with a reason");
+
+    Qwen4StepStats st{};
+    CHECK(on.try_step(r4, &st, &err), ("4-row fused try_step failed: " + err).c_str());
+    CHECK(launches == 1u && st.chains_submitted == 1u && st.host_breaks == 0u && st.fused_spec,
+          "4-row fused cycle runs as one unbroken chain");
+    CHECK(fx.last_draft_per_slot == false, "slot 0 drafts on the shared ring");
+}
+
 void test_fused_spec_non_greedy_sampled_chain_and_math() {
     constexpr uint32_t kBlk = 8u;
 
@@ -1641,6 +1740,7 @@ int main() {
     RUN_TEST(test_full_40layer_chain_and_mock_execution);
     RUN_TEST(test_fail_closed_safety);
     RUN_TEST(test_fused_spec_any_slot_and_long_context);
+    RUN_TEST(test_fused_spec_narrow_block);
     RUN_TEST(test_fused_spec_non_greedy_sampled_chain_and_math);
     RUN_TEST(test_fused_spec_top64_chain_and_oracle);
     RUN_TEST(test_df2_topk16_wavefront_host_twin);

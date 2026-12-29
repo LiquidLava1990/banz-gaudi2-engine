@@ -12,7 +12,7 @@
 
 #include "banz/hw_direct_scal.hpp"
 #include "banz/scal_packets.hpp"
-#include "banz_mme_prefill_flash_dispatch.hpp"
+#include "banz/core/attention/prefill_flash_dispatch.hpp"
 
 #include <cstdint>
 #include <cstdio>

@@ -1,7 +1,7 @@
 // RoPE tables of the DeepSeek V4.1 1214 against model.py (docs/plans/dsv41-step-driver.md step 6): the frequencies
 // bit for bit, cos and sin within one FP32 ulp at sampled positions up to 1,048,575, the rope_tail_bf16 layout,
 // the 1214 spec's two table keys, and refusals. Reference: engine/tests/rope_1214_ref.txt, written by
-// tools/dsv41_rope_ref.py from model.py's own precompute_freqs_cis.
+// addons/dsv41/pack/dsv41_rope_ref.py from model.py's own precompute_freqs_cis.
 // Use: test_rope_table REPO_ROOT
 #include "banz/layer_graph.hpp"
 #include "banz/rope_table.hpp"

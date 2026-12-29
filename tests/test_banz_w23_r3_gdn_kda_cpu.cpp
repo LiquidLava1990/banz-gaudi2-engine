@@ -9,7 +9,7 @@
 // Pure CPU-only C++20 verification (ZERO Gaudi device touches!).
 // Compile & run:
 //   g++ -O2 -std=c++20 -Wall -Wextra -Werror test_banz_w23_r3_gdn_kda_cpu.cpp -o test_banz_w23_r3_gdn_kda_cpu
-//   ./test_banz_w23_r3_gdn_kda_cpu --tpc-dir "/mnt/data2/Deletable Test/gemini/w23_r4/tpc_elfs"
+//   ./test_banz_w23_r3_gdn_kda_cpu --tpc-dir "/opt/banz-work"
 
 #include <algorithm>
 #include <array>

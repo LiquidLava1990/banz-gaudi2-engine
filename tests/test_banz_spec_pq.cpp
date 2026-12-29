@@ -1,7 +1,7 @@
 // Lossless speculative sampling for sampled chats (plan glm-v111-speed.md section 16): the tokens a guess step writes
 // follow the chat's own sampler whatever the guesser proposes. Distribution checks are chi-square at p = 0.001.
 #include "banz_glm53_spec_verify.hpp"
-#include "banz_topk_sampler.hpp"
+#include "banz/core/sampling/topk64.hpp"
 
 #include <cmath>
 #include <cstdint>

@@ -1,10 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
-// The host RAM tier of DeepSeek V4.1 KV pages (tools/banz_dsv41_kv_host.hpp) over the real page pool, with four fake ranks
+// The host RAM tier of DeepSeek V4.1 KV pages (engine/include/banz/core/kv_host.hpp) over the real page pool, with four fake ranks
 // that finish copies late, each at its own pace, and read a page only when its copy completes. Every card page, window and
 // host frame carries a tag of the whole prefix behind it, so a chat that gets another chat's rows, or its own stale ones,
 // is caught without a card.
-#include "../../tools/banz_dsv41_kv_host.hpp"
-#include "../../tools/banz_dsv41_kv_pages.hpp"
+#include "../../tools/banz_dsv41_serve.hpp"
 
 #include <cstdio>
 #include <random>

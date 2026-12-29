@@ -59,7 +59,10 @@
 //   [57..58] sram_w2_bank1     base VA {lo, hi}
 //   [59]     n_b2              number of 8-slot W2 stages (5 for k_sram=36, max 6)
 //   [60]     k_sram            compact slot cap (<= 0 defaults to 36; clamped to [1..48])
-//   [61..63] reserved
+//   [61]     n_early           W13 stages written active at every launch (banz/core/dyn_qman_fetch.hpp
+//                                kDynQmanEarlyFetchStages: the MME queue can fetch them before this kernel
+//                                patches them, so fresh and stale code must be the same bytes)
+//   [62..63] reserved
 
 #include "tpc_math_safe.h"
 
@@ -145,6 +148,11 @@ void main(tensor t_ffn_x_fp8, tensor t_topk_idx, tensor t_topk_w, tensor t_x_sca
   int n_b2 = tp4q_ld_i32_1d(t_cfg_u32, 59);
   if (n_b2 < 0) n_b2 = 0;
   if (n_b2 > TP4Q_MAX_B2) n_b2 = TP4Q_MAX_B2;
+
+  // Early fetch stages (cfg_u32[61]): all 4 slots written active at every launch, see section 6.
+  int n_early = tp4q_ld_i32_1d(t_cfg_u32, 61);
+  if (n_early < 0) n_early = 0;
+  if (n_early > n_b13) n_early = n_b13;
 
   // 1. Deterministic O(1) SLM deduplication across all 24 TPCs.
   #pragma clang loop unroll(disable)
@@ -295,7 +303,7 @@ void main(tensor t_ffn_x_fp8, tensor t_topk_idx, tensor t_topk_w, tensor t_x_sca
       #pragma clang loop unroll(disable)
       for (int s = 0; s < 4; ++s) {
         const int k = (b << 2) + s;
-        if (k >= n_act) continue;
+        if (k >= n_act && b >= n_early) continue;  // stages below n_early: always active
         const unsigned int da    = (unsigned int)k * x_str;
         const unsigned int db    = (unsigned int)s * w13_st;
         const unsigned int dc    = (unsigned int)k * y13_st;

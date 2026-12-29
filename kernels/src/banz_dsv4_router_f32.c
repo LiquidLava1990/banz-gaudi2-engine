@@ -89,6 +89,9 @@ static inline rt_row rt_take(rt_row r, int nvec) {
   return r;
 }
 
+// The picked weights over their sum.
+static inline float64 rt_renormed(float64 ws, float64 sum) { return dsv4_div(ws, sum + 1e-20f); }
+
 static inline void rt_select(rt_row r, tensor ids_out, tensor w_out, int row, int top_k, int nvec, float scale,
                              int renorm) {
   const int64 lane = (int64)read_lane_id_4b_b();
@@ -100,12 +103,141 @@ static inline void rt_select(rt_row r, tensor ids_out, tensor w_out, int row, in
     ids = v_i32_sel_eq_i32_b(lane, k, r.id, ids);
     ws = v_f32_sel_eq_i32_b(lane, k, r.w, ws);
   }
-  if (renorm && top_k > 1) ws = dsv4_div(ws, sum + 1e-20f);
+  if (renorm && top_k > 1) ws = rt_renormed(ws, sum);
   ws = ws * scale;
   const int5 at = {0, row, 0, 0, 0};
   v_i32_st_tnsr_partial(at, ids_out, ids, (char)(top_k - 1), 0, 0);
   v_f32_st_tnsr_partial(at, w_out, ws, (char)(top_k - 1), 0, 0);
 }
+
+// RT_ROWS4 (build flag, banz_route_rows4_f32): four rows abreast. In rt_take every maximum, minimum and sum over the
+// lanes waits for the one before it, so one row alone leaves most slots empty; the rows are independent and fill them.
+// Each row gets the values of rt_scores, rt_take and rt_select, so the bytes are the same. The experts go two vectors a
+// trip (an odd count gets an empty vector: keys RT_OUT, scores 0), and the pass that retires a key also finds the next
+// maximum. A group past the last row repeats that row and stores the same bytes again; a row left alone takes the
+// one row loop. Under RT_ROWS4_MIN rows a core the fetch of the second loop's code costs more than it wins, so writing
+// steps stay in the one row loop.
+#ifndef RT_ROWS4
+#define RT_ROWS4 0
+#endif
+#ifndef RT_ROWS4_MIN
+#define RT_ROWS4_MIN 12
+#endif
+#ifndef RT_ROWS4_CTL
+#define RT_ROWS4_CTL 0
+#endif
+#if RT_ROWS4
+#include "banz_lanes.h"
+#define RT_G 4
+#define RT_UNROLL _Pragma("unroll")
+#define RT_EACH(g) RT_UNROLL for (int g = 0; g < RT_G; ++g)
+#define RT_ONE_TRIP _Pragma("clang loop unroll(disable)")
+static __local__ int64 g_rt_key4[RT_MAXV][RT_G];
+static __local__ float64 g_rt_score4[RT_MAXV][RT_G];
+
+typedef struct { int row[RT_G], image[RT_G]; } rt_who4;
+typedef struct { int64 r[RT_G]; } rt_i4;    // one vector a row
+typedef struct { float64 r[RT_G]; } rt_f4;
+
+// x of every row reduced over all lanes, one step of all four rows after the other.
+#define RT_FOLD4(name, type, ty, OP)                                                                                  \
+  static inline type name(type x) {                                                                                   \
+    const uchar256 m4 = lane_xor_mask(4u), m2 = lane_xor_mask(2u), m1 = lane_xor_mask(1u);                            \
+    RT_EACH(g) x.r[g] = OP(x.r[g], v_##ty##_mov_dual_group_all_b(x.r[g], 0xFFFFFFFFu, 1, 0, 3, 2, MkWrA(3, 3, 3, 3), 0));\
+    RT_EACH(g) x.r[g] = OP(x.r[g], v_##ty##_mov_dual_group_all_b(x.r[g], 0xFFFFFFFFu, 2, 3, 0, 1, MkWrA(3, 3, 3, 3), 0));\
+    RT_EACH(g) x.r[g] = OP(x.r[g], v_##ty##_mov_group_b(x.r[g], 0xFFFFFFFFu, LANE_SWAP_GRP, 0));                      \
+    RT_EACH(g) x.r[g] = OP(x.r[g], v_##ty##_shuffle_b(x.r[g], m4, 0, 0));                                             \
+    RT_EACH(g) x.r[g] = OP(x.r[g], v_##ty##_shuffle_b(x.r[g], m2, 0, 0));                                             \
+    RT_EACH(g) x.r[g] = OP(x.r[g], v_##ty##_shuffle_b(x.r[g], m1, 0, 0));                                             \
+    return x;                                                                                                         \
+  }
+RT_FOLD4(rt_max4, rt_i4, i32, v_i32_max_b)
+RT_FOLD4(rt_min4, rt_i4, i32, v_i32_min_b)
+#define RT_ADD(a, b) ((a) + (b))
+RT_FOLD4(rt_add4, rt_f4, f32, RT_ADD)
+
+// Scores and keys of four rows; returns the highest key of each lane.
+static inline rt_i4 rt_scores4(tensor logits, rt_who4 who, int experts, int nvec, float inv_temp) {
+  rt_i4 top;
+  RT_EACH(g) {
+    top.r[g] = RT_OUT;
+    g_rt_key4[nvec - 1 + (nvec & 1)][g] = RT_OUT;
+    g_rt_score4[nvec - 1 + (nvec & 1)][g] = 0.0f;
+  }
+  RT_ONE_TRIP for (int v = 0; v < nvec; ++v) {
+    const int64 ids = rt_ids(v);
+    RT_EACH(g) {
+      const int5 at = {v * 64, who.row[g], 0, 0, 0};
+      const float64 s = rt_score(RT_LD_F32(at, logits) * inv_temp);
+      const float64 b = who.image[g] ? g_rt_bias_vl[v] : g_rt_bias[v];
+      const int64 key = v_i32_sel_less_i32_b(ids, experts, rt_radix_key(s + b), RT_OUT);
+      g_rt_score4[v][g] = s;
+      g_rt_key4[v][g] = key;
+      top.r[g] = v_i32_max_b(top.r[g], key);
+    }
+  }
+  return top;
+}
+
+typedef struct {
+  rt_i4 id, top;  // the expert taken last, in every lane; the highest key left, by lane
+  rt_f4 w;        // its unbiased score, in every lane
+} rt_took4;
+
+// rt_take of four rows, `top` the highest key of each lane.
+static inline rt_took4 rt_take4(rt_i4 top, int nvec) {
+  rt_took4 out;
+  const rt_i4 m = rt_max4(top);
+  RT_EACH(g) { out.id.r[g] = RT_NONE; out.top.r[g] = RT_OUT; out.w.r[g] = 0.0f; }
+  RT_ONE_TRIP for (int v = 0; v < nvec; v += 2) {
+    RT_EACH(g) {
+      const int64 a = v_i32_sel_eq_i32_b(g_rt_key4[v][g], m.r[g], rt_ids(v), RT_NONE);
+      const int64 b = v_i32_sel_eq_i32_b(g_rt_key4[v + 1][g], m.r[g], rt_ids(v + 1), RT_NONE);
+      out.id.r[g] = v_i32_min_b(out.id.r[g], v_i32_min_b(a, b));
+    }
+  }
+  out.id = rt_min4(out.id);
+  RT_ONE_TRIP for (int v = 0; v < nvec; v += 2) {
+    RT_UNROLL for (int u = v; u < v + 2; ++u) {
+      const int64 ids = rt_ids(u);
+      RT_EACH(g) {
+        const int64 key = v_i32_sel_eq_i32_b(ids, out.id.r[g], RT_OUT, g_rt_key4[u][g]);
+        out.w.r[g] = out.w.r[g] + v_f32_sel_eq_i32_b(ids, out.id.r[g], g_rt_score4[u][g], 0.0f);
+        out.top.r[g] = v_i32_max_b(out.top.r[g], key);
+        g_rt_key4[u][g] = key;
+      }
+    }
+  }
+  out.w = rt_add4(out.w);
+  return out;
+}
+
+static inline void rt_select4(tensor ids_out, tensor w_out, rt_who4 who, rt_i4 top, int top_k, int nvec, float scale,
+                              int renorm) {
+  const int64 lane = (int64)read_lane_id_4b_b();
+  rt_i4 ids;
+  rt_f4 ws, sum;
+  RT_EACH(g) { ids.r[g] = 0; ws.r[g] = 0.0f; sum.r[g] = 0.0f; }
+  RT_ONE_TRIP for (int k = 0; k < top_k; ++k) {
+    const rt_took4 took = rt_take4(top, nvec);
+    top = took.top;
+    RT_EACH(g) {
+      sum.r[g] = sum.r[g] + took.w.r[g];
+      ids.r[g] = v_i32_sel_eq_i32_b(lane, k, took.id.r[g], ids.r[g]);
+      ws.r[g] = v_f32_sel_eq_i32_b(lane, k, took.w.r[g], ws.r[g]);
+    }
+  }
+  if (renorm && top_k > 1) RT_EACH(g) ws.r[g] = rt_renormed(ws.r[g], sum.r[g]);
+#if RT_ROWS4_CTL
+  ws.r[RT_G - 1] = ws.r[0];  // planted fault: the last row of a group takes the first one's weights
+#endif
+  RT_EACH(g) {
+    const int5 at = {0, who.row[g], 0, 0, 0};
+    v_i32_st_tnsr_partial(at, ids_out, ids.r[g], (char)(top_k - 1), 0, 0);
+    v_f32_st_tnsr_partial(at, w_out, ws.r[g] * scale, (char)(top_k - 1), 0, 0);
+  }
+}
+#endif
 
 void main(tensor logits, tensor bias, tensor bias_vl, tensor is_image, tensor topk_ids, tensor topk_w, int top_k,
           float inv_temp, float route_scale, int use_vl, int renorm) {
@@ -124,7 +256,21 @@ void main(tensor logits, tensor bias, tensor bias_vl, tensor is_image, tensor to
   }
   const int cap = experts < 16 ? experts : 16;
   const int k = top_k < 1 ? 1 : (top_k > cap ? cap : top_k);
-  for (int row = begin[0]; row < r_end; ++row) {
+  int next = begin[0];
+#if RT_ROWS4
+  const int groups = r_end - next >= RT_ROWS4_MIN;
+  RT_ONE_TRIP for (; groups && next + 1 < r_end; next += RT_G) {
+    rt_who4 who;
+    RT_EACH(g) {
+      who.row[g] = s_i32_min(next + g, r_end - 1);
+      const int5 at_i = {who.row[g], 0, 0, 0, 0};
+      who.image[g] = use_vl ? s_i32_ld_g(gen_addr(at_i, is_image)) : 0;
+    }
+    const rt_i4 top = rt_scores4(logits, who, experts, nvec, inv_temp);
+    rt_select4(topk_ids, topk_w, who, top, k, nvec, route_scale, renorm);
+  }
+#endif
+  for (int row = next; row < r_end; ++row) {
     const int5 at_m = {row, 0, 0, 0, 0};
     const int image = use_vl ? s_i32_ld_g(gen_addr(at_m, is_image)) : 0;
     rt_select(rt_scores(logits, image, row, experts, nvec, inv_temp), topk_ids, topk_w, row, k, nvec,

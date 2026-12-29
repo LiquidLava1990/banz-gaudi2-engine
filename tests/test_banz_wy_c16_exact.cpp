@@ -17,7 +17,7 @@
 //       * Stress regimes: standard mixed decay, steep `-5.0` saturation,
 //         correlated high-beta, and non-zero initial SSM state.
 //   - On Linux (`#ifdef __linux__` or `-DBANZ_WY_TEST_HOST_HEADER`), also validates
-//     `tools/banz_wy_prefill.hpp` host planner (`WyConfig::full_hilo`,
+//     `banz/core/attention/wy_prefill.hpp` host planner (`WyConfig::full_hilo`,
 //     `required_sram_bytes`, `required_scratch_bytes`, `plan_scratch`,
 //     `validate_wy_mode46_dtypes`, `validate_wy_mode7_dtypes`, and fail-closed guards).
 
@@ -34,7 +34,7 @@
 #include <vector>
 
 #if defined(__linux__) || defined(BANZ_WY_TEST_HOST_HEADER)
-#include "banz_wy_prefill.hpp"
+#include "banz/core/attention/wy_prefill.hpp"
 #define HAS_BANZ_WY_HOST_HEADER 1
 #else
 #define HAS_BANZ_WY_HOST_HEADER 0

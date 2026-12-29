@@ -19,6 +19,8 @@
 //       serial), a bucket's tables (each row in its own slot, padding rows none, the padding slot past every view),
 //       the 4 row bucket's whole step plan and merged step inputs (m = 2 padded to 4), logits read back only for rows
 //       that want them, and the rank's kernels shared with a bucket driver.
+//   Launch tables set up before ready (BANZ_HOST_TABLES_WARM): on 8 slot slices every bucket from 5 to 2048 rows
+//       leaves the card the same table words after every launch as one set up at its first launch.
 //   Prefill chunks: BANZ_DSV41_PREFILL_CHUNK, a 32 row chunk under the card indexer in one launch at positions 0 and
 //       2048, long prompts in ordered pieces, the widened window rings, and the B=4 and B=8 drain tails after some
 //       slots finish on one step (slot 3, or slots 5 to 7, beside a padding row): each row its own inputs, tables and
@@ -47,9 +49,24 @@
 //       dense ones at the same addresses, and sparse chunks with new picks prepare the new picks' expert blocks.
 //   Delta packed chains (BANZ_CHAIN_DELTA_COMPACTION=1, opt in): every prepare packs them only under the switch.
 //   Eviction tiers: a 16 row chunk out of chain room frees its own chains and keeps every decode chain.
+//   The core chain pool budget on the port (as BANZ_CHAIN_POOL_BUDGET=1 puts it on the card): a hook cache with no
+//       evict path gets its room from the executor's idle chains before the pool is full; with no room at all the
+//       step runs its segments with no kept image; async steps free none in flight; a kept-chain step's host time.
+//       A whole step part's chain build options reach every prepare attempt, retries and runs with no kept image
+//       included, and size what the budget places.
+//       Hook point: the hook chain caches (hc_mixes, dense_fp8, Direct-RX, the CompactMoE lazy chain) prepare through
+//       the full pool route (keep the chain, or run the ops once with no kept image).
+//   A kept chain goes back to the card that prepared it (core13, 12-23: SIGSEGV in free_prepared_chain with no card):
+//       a card port with no card frees nothing and does not crash; a detached driver's idle chain the budget picks
+//       while another driver places, a driver destroyed (or its cache forgotten with no card attached, as the
+//       session's driver goes) with its chains in the pool, a card closed or destroyed with
+//       chains left, and chains still on the card when their driver detached: every chain freed once, through its
+//       card (or not at all once the card is closed or gone), never through a driver's port; the pool and the
+//       counters agree.
 //   FP32 collectives on Direct-RoCE (BANZ_DSV41_ROCE_FP32=1): on a synthetic TP4 mesh the FP32 record sums in rank
 //       order in place while BF16 stays on the host; with no Direct-RoCE it fails closed, and the rank vote ends at
 //       once.
+#include "banz/core/steer/steer_hook.hpp"
 #include "banz/dsv41_driver.hpp"
 #include "banz/dsv41_mtp_graph.hpp"
 #include "banz/dsv41_views.hpp"
@@ -67,18 +84,25 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <ctime>
 #include <filesystem>
+#include <fstream>
 #include <limits>
 #include <map>
 #include <memory>
 #include <optional>
+#include <random>
 #include <set>
+#include <sstream>
 #include <span>
 #include <string>
 #include <thread>
 #include <tuple>
 #include <utility>
 #include <vector>
+
+#include <sys/wait.h>
+#include <unistd.h>
 
 namespace {
 
@@ -259,16 +283,31 @@ void check_pitched_probe(const std::string& repo) {
 // Picks of one token: two experts this rank (0 of 4) owns, locals 2 and 5, and four other ranks' experts.
 const std::vector<int32_t> kPicks = {8, 20, 1, 2, 3, 6};
 
+bool copy_fake_picks(void* host, uint64_t bytes, bool to_device, std::string* err) {
+    if (to_device || bytes < kPicks.size() * sizeof(int32_t)) {
+        if (err != nullptr) *err = "fake picks: unexpected copy";
+        return false;
+    }
+    std::memset(host, 0xFF, bytes);  // -1: no pick
+    std::memcpy(host, kPicks.data(), kPicks.size() * sizeof(int32_t));
+    return true;
+}
+
+// The picks copy; `reads` counts the copies and must outlive every driver that keeps the copy.
 dw::HostCopy fake_picks(size_t& reads) {
     return [&reads](uint64_t, void* host, uint64_t bytes, bool to_device, std::string* err) {
-        if (to_device || bytes < kPicks.size() * sizeof(int32_t)) {
-            if (err != nullptr) *err = "fake picks: unexpected copy";
-            return false;
-        }
-        std::memset(host, 0xFF, bytes);  // -1: no pick
-        std::memcpy(host, kPicks.data(), kPicks.size() * sizeof(int32_t));
-        ++reads;
-        return true;
+        const bool ok = copy_fake_picks(host, bytes, to_device, err);
+        reads += ok ? 1u : 0u;
+        return ok;
+    };
+}
+
+// The same copy owning its counter, so the counter lives as long as the copy (and the driver that keeps it).
+dw::HostCopy fake_picks_owned(const std::shared_ptr<size_t>& reads) {
+    return [reads](uint64_t, void* host, uint64_t bytes, bool to_device, std::string* err) {
+        const bool ok = copy_fake_picks(host, bytes, to_device, err);
+        *reads += ok ? 1u : 0u;
+        return ok;
     };
 }
 
@@ -442,12 +481,16 @@ bool skipped_by_picks(const dw::RankDriver& d, uint32_t i) {
     return e.layer >= 0 && !dw::covers_active(dw::ExpertSpan{e.layer, e.first, e.last}, mask);
 }
 
-bool sparse_driver(const std::string& repo, dw::RankDriver& d, size_t& reads, bool prepared) {
+bool sparse_driver(const std::string& repo, dw::RankDriver& d, dw::HostCopy picks, bool prepared) {
     std::string        err;
-    const dw::FastPath fp{true, prepared, fake_picks(reads)};
+    const dw::FastPath fp{true, prepared, std::move(picks)};
     const bool         ok = moe_driver(repo, d, err) && d.enable_fast_path(fp, &err);
     check(ok && d.skips() != nullptr, "the sparse window plans with a skip plan: " + err);
     return ok && d.skips() != nullptr;
+}
+
+bool sparse_driver(const std::string& repo, dw::RankDriver& d, size_t& reads, bool prepared) {
+    return sparse_driver(repo, d, fake_picks(reads), prepared);
 }
 
 // (a) a skipped op is never bound, (b) a second step on the same buffers binds nothing and launches the same, (c) a
@@ -637,6 +680,48 @@ void check_chain_cache_hit(const std::string& repo) {
     check(five && count("prepare_chain") == 2u * prepared && n->tpc == first.tpc && n->mme == first.mme,
           "(c) a kernel epoch bump prepares every chain again (" + std::to_string(count("prepare_chain")) + ")");
     d.executor().set_launch_port(nullptr);
+}
+
+// Chains prepared by the steps a b b a a b b a, each form run once before; form b cuts its chains at other ops, as a
+// split exchange does. `keyed`: each form names itself (LiveStepBuffers::step_form).
+size_t prepared_by_turns(dw::RankDriver& d, banz::testing::RecordingPort& port, bool keyed, bool& ok, bool& same) {
+    const auto step = [&](uint32_t side) {
+        banz::LiveStepBuffers b = d.buffers(kArenaVa);
+        if (side == 1u) b.op_hooks.async_after = [](const banz::OpDispatchRecord& op) { return op.dispatch_idx % 5u == 0u; };
+        if (keyed) b.step_form = side;
+        banz::LiveStepStatus st;
+        const size_t         from = port.log.names().size();
+        ok = d.executor().execute_live_step_status(d.request(), b, &st) && ok;
+        return banz::testing::count_calls(port.log.names(), from, port.log.names().size(), "launch_chain");
+    };
+    const size_t la = step(0u), lb = step(1u);
+    const auto   prepared = [&] {
+        return banz::testing::count_calls(port.log.names(), 0u, port.log.names().size(), "prepare_chain");
+    };
+    const size_t before = prepared();
+    same                = la != lb;
+    for (const uint32_t side : {0u, 1u, 1u, 0u, 0u, 1u, 1u, 0u}) same = step(side) == (side == 0u ? la : lb) && same;
+    return prepared() - before;
+}
+
+// Two forms of a step taking turns (BANZ_CORE_AB) keep a chain set each: no change prepares a chain. Without the form
+// in the key (the control) every change does.
+void check_two_forms(const std::string& repo) {
+    size_t made[2] = {0u, 0u};
+    bool   ok = true, same[2] = {true, true};
+    for (const bool keyed : {false, true}) {
+        dw::RankDriver d;
+        size_t         reads = 0u;
+        if (!sparse_driver(repo, d, reads, true)) return;
+        banz::testing::RecordingPort port;
+        port.chain_sync = true;
+        d.executor().set_launch_port(&port);
+        made[keyed] = prepared_by_turns(d, port, keyed, ok, same[keyed]);
+        d.executor().set_launch_port(nullptr);
+    }
+    check(ok && same[1] && made[1] == 0u, "two forms taking turns prepare no chain at a change (" +
+                                              std::to_string(made[1]) + "), each launches its own");
+    check(made[0] > 0u, "control: one key for both forms prepares chains again (" + std::to_string(made[0]) + ")");
 }
 
 // The status step launches exactly what execute_live_step does, keeps the one plan, and its kept pre-flight still
@@ -1466,6 +1551,7 @@ void check_meta_slab(const std::string& repo) {
 // ---- Batched steps of several rows (session step_batch) ----
 
 namespace ss = banz::dsv41::session;
+namespace cs_ = banz::core::session;
 
 // The chunk limits of the serving views under a `launch` row cap (the rank's max_bucket; its prefill chunk is at most
 // that): a sink ring of the window plus one chunk (the read split), a ratio 2 compressor tail of tail_rows rows a slot.
@@ -1530,8 +1616,8 @@ void check_batch_split() {
     std::vector<ss::BatchRow> gapped = {{0u, 10, 1, true}, {1u, 3, 1, false}, {1u, 5, 1, true}};
     const ss::BatchSplit      g      = ss::split_rows(gapped.data(), gapped.size(), 4u);
     check(g.batched == std::vector<size_t>{0u} && g.serial == std::vector<size_t>{1u, 2u} &&
-              g.why.find("banz_dsv41_kv_write_bf16") != std::string::npos,
-          "a chunk at gapped positions stays serial, naming the kernels that pair rows by position");
+              g.why.find("the KV write pair launch rows by position") != std::string::npos,
+          "a chunk at gapped positions stays serial, saying what pairs rows by position");
     std::string err;
     const std::vector<ss::BatchRow> off = {{4u, 1, 1, true}}, neg = {{0u, -1, 1, true}}, far = {{0u, 4096, 1, true}};
     check(ss::check_rows(decode.data(), decode.size(), 4u, 4096u, err) && !ss::check_rows(off.data(), 1u, 4u, 4096u, err) &&
@@ -1869,6 +1955,299 @@ void check_batch_plan(const std::string& repo) {
     rows[1]["step.positions"] = ss::Bytes(8u, 0u);
     check(!ss::merge_rows(rows, b.driver.activation_plan(), in, err) && err.find("step.positions") != std::string::npos,
           "a step input off its shape is refused naming it: " + err);
+}
+
+namespace cs_fill = banz::core::session;  // the core's row fill switch
+
+// The card's words of one bucket's tables: each table's words from its device address on, sized as
+// dw::batch_slot_tables gives them, kNever where nothing wrote. `stray` counts words written outside every table.
+struct CardTables {
+    static constexpr int32_t                 kNever = 0x5EED5EED;
+    std::map<uint64_t, std::vector<int32_t>> at;
+    uint64_t                                 written = 0u, stray = 0u;
+
+    // The table word at `va`, nullptr outside every table.
+    int32_t* word_at(uint64_t va) {
+        auto it = at.upper_bound(va);
+        if (it == at.begin()) return nullptr;
+        --it;
+        const uint64_t i = (va - it->first) / 4u;
+        return i < it->second.size() ? &it->second[i] : nullptr;
+    }
+    void put(uint64_t va, int32_t word) {
+        int32_t* w = word_at(va);
+        if (w == nullptr) {
+            ++stray;
+            return;
+        }
+        *w = word;
+        ++written;
+    }
+};
+
+CardTables card_of(const std::vector<dw::TableWrite>& want) {
+    CardTables c;
+    for (const dw::TableWrite& t : want) c.at[t.va] = std::vector<int32_t>(t.values.size(), CardTables::kNever);
+    return c;
+}
+
+// Every put_batch of rank `r` writes into `*into` instead of a card (a slice with no source writes zeros).
+void sink_into(ss::Rank& r, CardTables*& into) {
+    r.card.host_sink = [&into](const std::vector<ss::ct::Card::PutSlice>& slices, std::string&) {
+        for (const ss::ct::Card::PutSlice& s : slices) {
+            for (uint64_t off = 0u; off + 4u <= s.bytes; off += 4u) {
+                int32_t word = 0;
+                if (s.src != nullptr) std::memcpy(&word, static_cast<const char*>(s.src) + off, 4u);
+                into->put(s.dst_va + off, word);
+            }
+        }
+        return true;
+    };
+}
+
+uint64_t words_apart(const CardTables& a, const CardTables& b) {
+    uint64_t n = a.at.size() == b.at.size() ? 0u : 1u;
+    for (const auto& [va, words] : a.at) {
+        const auto it = b.at.find(va);
+        if (it == b.at.end() || it->second.size() != words.size()) {
+            ++n;
+            continue;
+        }
+        for (size_t i = 0; i < words.size(); ++i) n += words[i] != it->second[i] ? 1u : 0u;
+    }
+    return n;
+}
+
+// Words of the launch rows with a slot (>= 0) unlike that slot's tables in `want` (the launch's batch_slot_tables).
+uint64_t rows_unlike(const CardTables& card, const std::vector<dw::TableWrite>& want,
+                     const std::vector<int32_t>& slots) {
+    uint64_t n = 0u;
+    for (const dw::TableWrite& t : want) {
+        const std::vector<int32_t>& words = card.at.at(t.va);
+        const size_t                per   = t.values.size() / slots.size();
+        for (size_t i = 0; i < t.values.size(); ++i) n += slots[i / per] >= 0 && words[i] != t.values[i] ? 1u : 0u;
+    }
+    return n;
+}
+
+// A seeded launch list of a `rows` row bucket over `slots` chat slots, laid out as the session's are (real rows
+// first, padding -1 after: launch_slots and the prompt chunks): verify steps of 6 rows a chat and one chat's prompt
+// chunks, then rows in any order. The first launch leaves padding rows.
+std::vector<std::vector<int32_t>> warm_launches(uint32_t rows, uint32_t slots, uint32_t n) {
+    std::mt19937                      gen(20261223u + rows);
+    std::vector<std::vector<int32_t>> out;
+    for (uint32_t k = 0u; k < n; ++k) {
+        std::vector<int32_t> s(rows, -1);
+        const uint32_t       kind = k == 0u ? 0u : uint32_t(gen() % 3u);
+        const uint32_t       real = k == 0u ? std::max(1u, rows / 2u) : 1u + uint32_t(gen() % rows);
+        for (uint32_t j = 0u; j < real; ++j) {
+            const int32_t any = int32_t(gen() % slots);
+            if (kind == 2u) s[gen() % rows] = any;
+            else s[j] = kind == 0u ? int32_t((j / 6u + k) % slots) : int32_t(k % slots);
+        }
+        out.push_back(std::move(s));
+    }
+    return out;
+}
+
+// Three buckets of one size at equal addresses: `cold` sets its tables up at its first launch, `warm` with padding
+// rows before ready (as warm_bucket_tables does), `bad` with every row at slot 0 before ready (a control).
+struct WarmArms {
+    ss::BucketPlan cold, warm, bad;
+    CardTables     cold_card, warm_card, bad_card;
+};
+
+struct WarmCounts {
+    uint64_t launches = 0u, compared = 0u, apart = 0u, unlike = 0u, control = 0u, stray = 0u;
+    uint64_t cold_launch = 0u, warm_launch = 0u, warm_ready = 0u;
+};
+
+bool arm_views(const dw::StepViews& one, const std::vector<size_t>& lists, uint32_t rows, ss::BucketPlan& b,
+               std::string& err) {
+    Bump m{0x0000030000000000ull};
+    return ss::bucket_views(one, lists, rows, bump_take(m), b, err);
+}
+
+bool arm_launch(ss::Rank& r, ss::BucketPlan& b, CardTables& card, CardTables*& into, const std::vector<int32_t>& slots,
+                std::string& err) {
+    into = &card;
+    return ss::point_batch_tables(r, b, slots, err);
+}
+
+// The three arms set up, the warm and the control written before their first launch.
+bool warm_arms(ss::Rank& r, const dw::StepViews& one, const std::vector<size_t>& lists, uint32_t rows, WarmArms& a,
+               CardTables*& into, std::string& err) {
+    std::vector<dw::TableWrite> want;
+    if (!arm_views(one, lists, rows, a.cold, err) || !arm_views(one, lists, rows, a.warm, err) ||
+        !arm_views(one, lists, rows, a.bad, err) ||
+        !dw::batch_slot_tables(a.cold.views, r.pool, std::vector<int32_t>(rows, -1), want, &err)) {
+        return false;
+    }
+    a.cold_card = a.warm_card = a.bad_card = card_of(want);
+    return arm_launch(r, a.warm, a.warm_card, into, std::vector<int32_t>(rows, -1), err) &&
+           arm_launch(r, a.bad, a.bad_card, into, std::vector<int32_t>(rows, 0), err);
+}
+
+// One bucket size through its launch list: after every launch the warm arm's words against the cold arm's (and the
+// control's), and every row with a slot against its slot's tables.
+void warm_bucket(ss::Rank& r, const dw::StepViews& one, const std::vector<size_t>& lists, uint32_t rows, uint32_t slots,
+                 WarmCounts& n) {
+    CardTables* into = nullptr;
+    sink_into(r, into);
+    auto        a  = std::make_unique<WarmArms>();
+    std::string err;
+    bool        ok = warm_arms(r, one, lists, rows, *a, into, err);
+    const uint64_t ready = a->warm_card.written;
+    for (const std::vector<int32_t>& s : warm_launches(rows, slots, rows >= 512u ? 6u : 24u)) {
+        std::vector<dw::TableWrite> want;
+        ok = ok && dw::batch_slot_tables(a->cold.views, r.pool, s, want, &err) &&
+             arm_launch(r, a->cold, a->cold_card, into, s, err) && arm_launch(r, a->warm, a->warm_card, into, s, err) &&
+             arm_launch(r, a->bad, a->bad_card, into, s, err);
+        if (!ok) break;
+        n.apart += words_apart(a->warm_card, a->cold_card);
+        n.control += words_apart(a->bad_card, a->cold_card);
+        n.unlike += rows_unlike(a->cold_card, want, s) + rows_unlike(a->warm_card, want, s);
+        for (const auto& [va, words] : a->cold_card.at) n.compared += words.size();
+        ++n.launches;
+    }
+    r.card.host_sink = nullptr;
+    check(ok, "the " + std::to_string(rows) + " row bucket's launches ran on the host card: " + err);
+    n.stray += a->cold_card.stray + a->warm_card.stray + a->bad_card.stray;
+    n.cold_launch += a->cold_card.written;
+    n.warm_launch += a->warm_card.written - ready;
+    n.warm_ready += ready;
+}
+
+// BANZ_HOST_TABLES_WARM (warm_bucket_tables) moves where and when the launch tables are set up, not a word of them:
+// on live's 8 slot slices (no shared page pool) each bucket size runs one launch list through the session's own
+// point_batch_tables twice at equal addresses, once set up by its first launch and once with padding rows before
+// ready, and the card (its put_batch on the host) holds the same words after every launch; every row with a slot
+// holds that slot's tables; the warm takes table writes off the launches. A control warm that points its rows at
+// slot 0 must leave other words.
+void check_table_warm(const std::string& repo) {
+    constexpr uint32_t kSlots = 8u;
+    dw::RankDriver     d;
+    dw::StepViews      one;
+    dw::KvPoolLayout   pool;
+    std::string        err;
+    const bool         ok =
+        d.compile(whole_options(repo, 1u, true), &err) && session_views(d.graph(), kSlots, true, one, pool, err);
+    check(ok, "8 slots' one row views are built: " + err);
+    if (!ok) return;
+    ss::Config cfg;
+    cfg.max_slots = kSlots;
+    cfg.split = cfg.indexer = true;
+    ss::Rank r;
+    std::tie(r.cfg, r.views, r.pool) = std::tuple(&cfg, one, pool);
+    WarmCounts n;
+    for (const uint32_t rows : {5u, 6u, 48u, 96u, 512u, 2048u}) {
+        warm_bucket(r, one, ss::list_slices(d.graph(), true, one.kv), rows, kSlots, n);
+    }
+    std::printf("table warm: %llu launches in 6 buckets, %llu table words compared, %llu apart, %llu real row words "
+                "unlike their slot's, %llu stray; control %llu apart; words written at launches cold %llu, warm %llu "
+                "(+%llu before ready)\n",
+                (unsigned long long)n.launches, (unsigned long long)n.compared, (unsigned long long)n.apart,
+                (unsigned long long)n.unlike, (unsigned long long)n.stray, (unsigned long long)n.control,
+                (unsigned long long)n.cold_launch, (unsigned long long)n.warm_launch, (unsigned long long)n.warm_ready);
+    check(n.launches > 0u && n.apart == 0u && n.stray == 0u,
+          "a warmed bucket leaves the card every word a cold one does");
+    check(n.unlike == 0u, "every launch row with a slot holds its slot's tables (dw::batch_slot_tables)");
+    check(n.control > 0u, "control: a warm that points its rows at slot 0 is caught");
+    check(n.warm_launch < n.cold_launch, "the warm takes table writes off the launches");
+}
+
+// A rank whose copies on the card land in the stand-in card's tables, as its host writes do.
+struct FillRank : ss::Rank {
+    CardTables* card_tables = nullptr;
+    uint64_t    copies      = 0u;
+};
+bool card_copy(FillRank& r, ss::BucketPlan&, uint64_t to, uint64_t from, uint64_t bytes, std::string&) {
+    for (uint64_t off = 0u; off < bytes; off += 4u) {
+        const int32_t* word = r.card_tables->word_at(from + off);
+        if (word == nullptr || *word == CardTables::kNever) return false;
+        r.card_tables->put(to + off, *word);
+    }
+    return (++r.copies, to >= from + bytes);
+}
+
+// Pieces of 2 to 4 chats with a writing step of 6 rows a chat after most of them: (rows, a slot a launch row).
+std::vector<std::vector<int32_t>> mixed_launches(uint32_t slots, uint32_t n) {
+    std::mt19937                      gen(20261226u);
+    std::vector<std::vector<int32_t>> out;
+    for (uint32_t k = 0u; k < n; ++k) {
+        std::vector<int32_t> piece(2048u, -1);
+        const uint32_t       chats = 2u + k % 3u, real = k % 4u == 3u ? 1563u : 2048u;
+        for (uint32_t j = 0u, c = 0u; j < real; ++j) {
+            if (c + 1u < chats && gen() % 700u == 0u) ++c;
+            piece[j] = int32_t((k + c) % slots);
+        }
+        out.push_back(std::move(piece));
+        if (k % 5u == 4u) continue;
+        std::vector<int32_t> step(48u, -1);
+        for (uint32_t j = 0u; j < 6u * (1u + k % 8u); ++j) step[j] = int32_t((j / 6u + k) % slots);
+        out.push_back(std::move(step));
+    }
+    return out;
+}
+
+// One rank's launches with every row sent (side 0) and with the rows of a chat filled on the card (side 1).
+void row_fill_rank(const std::string& repo, uint32_t rank) {
+    constexpr uint32_t kSlots = 8u;
+    dw::DriverOptions  o      = whole_options(repo, 1u, true);
+    o.rank                    = rank;
+    dw::RankDriver   d;
+    dw::StepViews    one;
+    dw::KvPoolLayout pool;
+    std::string      err;
+    bool             ok = d.compile(o, &err) && session_views(d.graph(), kSlots, true, one, pool, err);
+    ss::Config       cfg;
+    cfg.max_slots = kSlots;
+    cfg.split = cfg.indexer = true;
+    FillRank r;
+    std::tie(r.cfg, r.views, r.pool) = std::tuple(&cfg, one, pool);
+    CardTables* into = nullptr;
+    sink_into(r, into);
+    const std::vector<size_t> lists = ss::list_slices(d.graph(), true, one.kv);
+    std::map<size_t, std::pair<std::unique_ptr<ss::BucketPlan>, std::unique_ptr<ss::BucketPlan>>> plans;
+    std::map<size_t, std::pair<CardTables, CardTables>>                                         cards;
+    uint64_t apart = 0u, unlike = 0u, launches = 0u;
+    for (const std::vector<int32_t>& s : mixed_launches(kSlots, 14u)) {
+        auto&                       two = plans[s.size()];
+        auto&                       mem = cards[s.size()];
+        std::vector<dw::TableWrite> want;
+        if (two.first == nullptr) {
+            two = {std::make_unique<ss::BucketPlan>(), std::make_unique<ss::BucketPlan>()};
+            ok  = ok && arm_views(one, lists, uint32_t(s.size()), *two.first, err) && arm_views(one, lists, uint32_t(s.size()), *two.second, err);
+        }
+        ok = ok && dw::batch_slot_tables(two.first->views, r.pool, s, want, &err);
+        if (ok && mem.first.at.empty()) mem = {card_of(want), card_of(want)};
+        for (const uint32_t side : {0u, 1u}) {
+            into = r.card_tables = side == 0u ? &mem.first : &mem.second;
+            cs_fill::g_row_fill_turns.turn(side);
+            ok = ok && ss::point_batch_tables(r, side == 0u ? *two.first : *two.second, s, err);
+        }
+        if (!ok) break;
+        apart += words_apart(mem.first, mem.second);
+        unlike += rows_unlike(mem.second, want, s);
+        ++launches;
+    }
+    r.card.host_sink = nullptr;
+    const auto& last = cards[2048u];
+    std::printf("row fill: rank %u, %llu launches, %llu words apart, %llu copies, words written %llu plain, %llu filled (copies in)\n", rank,
+                (unsigned long long)launches, (unsigned long long)apart, (unsigned long long)r.copies,
+                (unsigned long long)last.first.written, (unsigned long long)last.second.written);
+    const std::string tag = "row fill, rank " + std::to_string(rank) + ": ";
+    check(ok && launches == 26u, tag + "every launch's tables are written: " + err);
+    check(apart == 0u && unlike == 0u && last.first.stray + last.second.stray == 0u, tag + "the card holds the words of the plain way");
+    check(r.copies > 0u, tag + "the card filled rows");
+}
+
+// BANZ_CORE_TABLE_ROW_FILL on the 1214's own views: pieces of 2 to 4 chats mixed with writing steps, every rank.
+void check_row_fill(const std::string& repo) {
+    std::string why;
+    check(!cs_fill::row_fill_on() && cs_fill::g_row_fill_turns.open("0", "1", why), "row fill: off, and takes turns: " + why);
+    for (uint32_t rank = 0u; rank < 4u; ++rank) row_fill_rank(repo, rank);
+    cs_fill::g_row_fill_turns.close();
 }
 
 // Launch row j's value c of a merged step input as its kernel indexes it: step.ffn_pre is the attention collapse's
@@ -2695,20 +3074,89 @@ void check_pipe_experts(const std::string& repo) {
 
 // ---- The kept chains, least recently used first out ----
 
+size_t g_card_gone_frees = 0u;  // chain frees that found their card destroyed and touched nothing (check_home_*)
+
 // A chain port with room for `room` chain images at once over a RecordingPort (which records every call): a prepare
 // past the room is refused as the card's scal_allocate_buffer refusal reads. `prepared` and `freed` list the images in
-// order; `peak` is the most held at once.
-class PoolPort final : public banz::LaunchPort {
+// order; `peak` is the most held at once. with_budget() puts a core chain pool budget over the room (each image one
+// 128 KiB class, launches counted, a wait drains them all), as the card does under BANZ_CHAIN_POOL_BUDGET=1.
+class PoolPort final : public banz::LaunchPort, public banz::core::PoolGauge, public banz::core::DeviceClock {
 public:
+    static constexpr uint64_t kImageBytes = 128u * 1024u;
+
     PoolPort(banz::testing::RecordingPort& inner, size_t images) : in(inner), room(images) {}
+    ~PoolPort() override { home->card = nullptr; }
+    PoolPort(const PoolPort&)            = delete;
+    PoolPort& operator=(const PoolPort&) = delete;
+
+    // The card as its kept chains' caches reach it (as DirectScalCard's home): freed here while it lives; once it is
+    // destroyed a free touches nothing and is counted in g_card_gone_frees.
+    class Home final : public ge::ChainHome {
+    public:
+        explicit Home(PoolPort& c) noexcept : card(&c) {}
+        void free_chain(ge::PreparedChain& ch) noexcept override {
+            if (card != nullptr) {
+                card->free_prepared_chain(ch);
+                return;
+            }
+            g_card_gone_frees += ch.valid() ? 1u : 0u;
+            ch = ge::PreparedChain{};
+        }
+        PoolPort* card;
+    };
 
     banz::testing::RecordingPort& in;
+    std::shared_ptr<Home>         home = std::make_shared<Home>(*this);
     size_t                        room    = 0u;
     size_t                        peak    = 0u;
     size_t                        refused = 0u;
     std::set<uint64_t>            live;
     std::vector<uint64_t>         prepared, freed;
     std::vector<ge::ChainBuildOptions> opts_seen;  // every prepare's build options
+    std::shared_ptr<banz::core::ChainPoolBudget> budget;
+    uint64_t                      launches  = 0u;
+    size_t                        temp_runs = 0u;  // chains run with no kept image
+    std::vector<ge::ChainBuildOptions> opts_tried;  // every prepare attempt's build options, refused ones too
+    std::vector<ge::ChainBuildOptions> temp_opts;   // the build options of every run with no kept image
+    std::vector<uint64_t>              placed;      // the bytes each attempt asked the budget for
+    bool                               closed       = false;  // close(): the pool is gone, the budget cut
+    size_t                             freed_closed = 0u;     // chains whose free reached the card once closed
+    size_t                             twice        = 0u;     // frees of an image that was not live (freed before)
+
+    // An image's bytes: twice as many with enable_mme_b2b_no_eb (the hook's options decide what a kept chain needs).
+    static uint64_t image_bytes(const ge::ChainBuildOptions& o) {
+        return o.enable_mme_b2b_no_eb ? 2u * kImageBytes : kImageBytes;
+    }
+
+    void with_budget() {
+        budget = std::make_shared<banz::core::ChainPoolBudget>(this, this, banz::core::ChainPoolLimits{}, "pool port");
+    }
+    // The card closes as DirectScalCard::close does: the budget first, then the pool with every image in it.
+    void close() {
+        if (budget != nullptr) budget->detach();
+        live.clear();
+        closed = true;
+    }
+    bool read(uint64_t& total, uint64_t& free_b) const noexcept override {
+        if (closed) return false;
+        total  = uint64_t(room) * kImageBytes;
+        free_b = uint64_t(room - std::min(room, live.size())) * kImageBytes;
+        return true;
+    }
+    uint64_t submitted() const noexcept override { return launches; }
+    bool     wait_done(uint64_t) noexcept override {
+        std::string e;
+        return in.wait_chain(&e);
+    }
+    banz::core::ChainPoolBudget*   chain_pool_budget() const noexcept override { return budget.get(); }
+    std::shared_ptr<ge::ChainHome> chain_home() const noexcept override { return home; }
+    bool launch_temp_chain_sync(const std::vector<ge::ChainOpSpec>& ops, const ge::ChainBuildOptions& opts,
+                                std::string* err) override {
+        ++temp_runs;
+        ++launches;
+        temp_opts.push_back(opts);
+        return in.launch_temp_chain_sync(ops, opts, err);
+    }
 
     bool is_open() const noexcept override { return in.is_open(); }
     bool poisoned() const noexcept override { return in.poisoned(); }
@@ -2720,8 +3168,13 @@ public:
 
     bool prepare_chain(const std::vector<ge::ChainOpSpec>& ops, ge::PreparedChain& out,
                        const ge::ChainBuildOptions& opts, std::string* err) override {
-        if (live.size() >= room) {
-            ++refused;
+        const auto has_room = [this] {
+            refused += live.size() >= room ? 1u : 0u;
+            return live.size() < room;
+        };
+        opts_tried.push_back(opts);
+        placed.push_back(image_bytes(opts));
+        if (budget != nullptr ? !budget->place(image_bytes(opts), has_room) : !has_room()) {
             if (err != nullptr) *err = "scal_allocate_buffer(PreparedChain) failed";
             return false;
         }
@@ -2733,14 +3186,28 @@ public:
         return true;
     }
     bool launch_chain_sync(const ge::PreparedChain& c, ge::LaunchTimingUs* t, std::string* err) override {
+        ++launches;
         return in.launch_chain_sync(c, t, err);
     }
+    // A closed card frees nothing (its pool went with it), as DirectScalCard::free_prepared_chain on another instance.
     void free_prepared_chain(ge::PreparedChain& c) noexcept override {
-        if (live.erase(c.tpc_exec_dev_va) > 0u) freed.push_back(c.tpc_exec_dev_va);
+        if (closed) {
+            freed_closed += c.valid() ? 1u : 0u;
+            c = ge::PreparedChain{};
+            return;
+        }
+        if (live.erase(c.tpc_exec_dev_va) > 0u) {
+            freed.push_back(c.tpc_exec_dev_va);
+        } else if (c.tpc_exec_dev_va != 0u) {
+            ++twice;
+        }
         in.free_prepared_chain(c);
     }
     bool has_async_chain() const noexcept override { return in.has_async_chain(); }
-    bool launch_chain_async(const ge::PreparedChain& c, std::string* err) override { return in.launch_chain_async(c, err); }
+    bool launch_chain_async(const ge::PreparedChain& c, std::string* err) override {
+        ++launches;
+        return in.launch_chain_async(c, err);
+    }
     bool wait_chain(std::string* err) override { return in.wait_chain(err); }
     bool prepare_tpc_launch(const ge::TpcLaunchParams& p, ge::PreparedLaunch& out, std::string* err,
                             bool icache) override {
@@ -2767,17 +3234,25 @@ public:
     }
 };
 
-// One live step of `d` (its own buffers at kArenaVa); its first error into `err`.
-bool live_step(dw::RankDriver& d, std::string& err) {
-    const banz::StepExecTrace t = d.executor().execute_live_step(d.request(), d.buffers(kArenaVa));
+// One live step of `d` on buffers `b`; its first error into `err`.
+bool live_step_on(dw::RankDriver& d, const banz::LiveStepBuffers& b, std::string& err) {
+    const banz::StepExecTrace t = d.executor().execute_live_step(d.request(), b);
     err                         = t.errors.empty() ? std::string() : t.errors.front();
     return t.ok;
 }
 
-// A sparse driver on `port` (a chain port over `rec`); false when it does not plan.
-bool chain_driver(const std::string& repo, dw::RankDriver& d, banz::testing::RecordingPort& rec, PoolPort& port) {
-    size_t reads = 0u;
-    if (!sparse_driver(repo, d, reads, true)) return false;
+// One live step of `d` (its own buffers at kArenaVa); its first error into `err`.
+bool live_step(dw::RankDriver& d, std::string& err) {
+    return live_step_on(d, d.buffers(kArenaVa), err);
+}
+
+// A sparse driver on `port` (a chain port over `rec`); false when it does not plan. Its picks copy owns the read
+// counter (handed out through `reads` when asked), so no counter outlives its scope while the driver steps.
+bool chain_driver(const std::string& repo, dw::RankDriver& d, banz::testing::RecordingPort& rec, PoolPort& port,
+                  std::shared_ptr<size_t>* reads = nullptr) {
+    const auto counter = std::make_shared<size_t>(0u);
+    if (reads != nullptr) *reads = counter;
+    if (!sparse_driver(repo, d, fake_picks_owned(counter), true)) return false;
     rec.chain_sync = true;
     d.executor().set_launch_port(&port);
     return true;
@@ -2821,6 +3296,38 @@ void check_chain_cap(const std::string& repo) {
     const bool none = banz::chain_cache_cap() == 0u;
     set_env("BANZ_CHAIN_CACHE_CAP", nullptr);
     check(none && banz::chain_cache_cap() == 0u, "BANZ_CHAIN_CACHE_CAP unset or malformed means no cap");
+    d.executor().set_launch_port(nullptr);
+}
+
+// Steps that change their op range (BANZ_CORE_LADDER_LAYERS stops a prompt step before the layer each launch needs,
+// up to 19 layers a bucket, mid segment where a chain runs across a layer edge) keep a chain image for each range:
+// once the whole step and each range ran, going back and forth prepares nothing again and lets no kept chain go for
+// a segment of another length.
+void check_cut_images_kept(const std::string& repo) {
+    banz::testing::RecordingPort rec;
+    PoolPort                     port(rec, size_t(1) << 20u);
+    dw::RankDriver               d;
+    if (!chain_driver(repo, d, rec, port)) return;
+    const size_t        n = d.trace().ops.size();
+    std::vector<size_t> ends{0u};  // the whole step, then 24 range ends spread over the plan
+    for (size_t k = 1u; k <= 24u && n > 25u; ++k) ends.push_back(k * n / 25u);
+    std::string err;
+    const auto  step = [&](size_t end) {
+        banz::LiveStepBuffers b = d.buffers(kArenaVa);
+        b.op_hooks.op_range_end = end;
+        return live_step_on(d, b, err);
+    };
+    bool           ok    = ends.size() == 25u;
+    const size_t   start = port.prepared.size();
+    for (const size_t e : ends) ok = ok && step(e);
+    const size_t   p0 = port.prepared.size();
+    const uint64_t r0 = banz::chain_seg_rebuilds();
+    for (size_t round = 0u; round < 2u; ++round) {
+        for (auto it = ends.rbegin(); it != ends.rend(); ++it) ok = ok && step(*it);
+    }
+    check(ok && p0 > start && port.prepared.size() == p0 && banz::chain_seg_rebuilds() == r0,
+          "25 op ranges back and forth prepare no chain again (prepared " + std::to_string(port.prepared.size() - p0) +
+              ", length rebuilds " + std::to_string(banz::chain_seg_rebuilds() - r0) + "): " + err);
     d.executor().set_launch_port(nullptr);
 }
 
@@ -2883,6 +3390,578 @@ void check_chain_room_shared(const std::string& repo) {
               " of " + std::to_string(p) + " left: " + err);
     a.executor().set_launch_port(nullptr);
     b.executor().set_launch_port(nullptr);
+}
+
+// ---- The core chain pool budget over the executor's chains (BANZ_CHAIN_POOL_BUDGET=1 on the card) ----
+
+// The combine hook's cache as the live session kept it before the budget (DirectRxReduceCache): chains prepared on the
+// card outside the executor, never freed by anyone, in steps of their own.
+struct PlainHookCache {
+    explicit PlainHookCache(PoolPort& p) : port(p) {}
+    ~PlainHookCache() {
+        for (auto& [k, ch] : chains) port.free_prepared_chain(ch);
+    }
+    bool use(uint64_t key) {
+        banz::core::StepScope step(port.chain_pool_budget());
+        if (chains.count(key) != 0u) return true;
+        ge::ChainOpSpec op{};
+        op.engine_group = ge::kScalGroupTpc;
+        ge::PreparedChain ch{};
+        std::string       e;
+        if (!port.prepare_chain({op}, ch, ge::ChainBuildOptions{}, &e)) return false;
+        chains.emplace(key, ch);
+        return true;
+    }
+    PoolPort&                              port;
+    std::map<uint64_t, ge::PreparedChain> chains;
+};
+
+// The live fault on one card: the executor's chains fill the pool, then the hook cache prepares as many: with the
+// budget the executor's idle chains (last used in an earlier step) are freed before the pool is full and no hook
+// prepare is refused; the executor's next step runs; nothing is freed in flight.
+void check_budget_cross_cache(const std::string& repo) {
+    banz::testing::RecordingPort rec;
+    PoolPort                     port(rec, size_t(1) << 20u);
+    port.with_budget();
+    dw::RankDriver d;
+    if (!chain_driver(repo, d, rec, port)) return;
+    std::string  err;
+    const bool   one = live_step(d, err);
+    const size_t p   = d.executor().kept_chain_count();
+    port.room        = p + 2u;
+    port.refused     = 0u;
+    size_t ok        = 0u;
+    {
+        PlainHookCache hook(port);
+        for (uint64_t k = 0u; k < p; ++k) ok += hook.use(k) ? 1u : 0u;
+        const size_t left = d.executor().kept_chain_count();
+        check(one && ok == p && left < p && port.refused == 0u && port.peak <= port.room,
+              "budget: the hook prepares " + std::to_string(ok) + " of " + std::to_string(p) +
+                  " chains, the executor's idle chains freed first (" + std::to_string(left) + " left, " +
+                  std::to_string(port.refused) + " refused)");
+    }
+    const bool two = live_step(d, err);
+    check(two && rec.freed_in_flight == 0u, "budget: the executor's next step runs, none freed in flight: " + err);
+    d.executor().set_launch_port(nullptr);
+}
+
+// No room for even one chain: with the budget the step still runs, every segment once with no kept image.
+void check_budget_no_room(const std::string& repo) {
+    banz::testing::RecordingPort rec;
+    PoolPort                     port(rec, 0u);
+    port.with_budget();
+    dw::RankDriver d;
+    if (!chain_driver(repo, d, rec, port)) return;
+    std::string err;
+    const bool  ran = live_step(d, err);
+    check(ran && port.temp_runs > 0u && port.live.empty() && d.executor().kept_chain_count() == 0u,
+          "budget: with no chain room at all the step runs " + std::to_string(port.temp_runs) +
+              " segments with no kept image: " + err);
+    d.executor().set_launch_port(nullptr);
+}
+
+// A whole step part's chain build options (StepOpHooks::chain_options_fn) under the budget: every prepare attempt
+// (the first and each retry after freeing room) and every run with no kept image get them, and the budget is asked for
+// the bytes of an image built with them.
+bool hook_opts(const ge::ChainBuildOptions& o) { return o.enable_mme_b2b_no_eb && o.in_chain_sob_reset; }
+
+bool hooked_step(dw::RankDriver& d, std::string& err) {
+    banz::LiveStepBuffers b     = d.buffers(kArenaVa);
+    b.op_hooks.chain_options_fn = [](const banz::OpDispatchRecord&, ge::ChainBuildOptions& o) {
+        o                      = ge::ChainBuildOptions{};
+        o.in_chain_sob_reset   = true;
+        o.enable_mme_b2b_no_eb = true;
+        return true;
+    };
+    const banz::StepExecTrace t = d.executor().execute_live_step(d.request(), b);
+    err                         = t.errors.empty() ? std::string() : t.errors.front();
+    return t.ok;
+}
+
+void check_budget_hook_options(const std::string& repo) {
+    banz::testing::RecordingPort rec;
+    PoolPort                     port(rec, size_t(1) << 20u);
+    port.with_budget();
+    dw::RankDriver d;
+    if (!chain_driver(repo, d, rec, port)) return;
+    std::string  err;
+    const bool   one = hooked_step(d, err);
+    const size_t p   = d.executor().kept_chain_count();
+    d.executor().clear_prepared_cache();
+    port.room    = std::max<size_t>(1u, p / 2u);
+    port.refused = 0u;
+    port.opts_tried.clear();
+    port.placed.clear();
+    const bool two   = hooked_step(d, err);
+    const auto all   = [](const auto& v, auto pred) { return !v.empty() && std::all_of(v.begin(), v.end(), pred); };
+    const bool tried = all(port.opts_tried, hook_opts);
+    const bool bytes = all(port.placed, [](uint64_t b) { return b == 2u * PoolPort::kImageBytes; });
+    check(one && two && port.refused > 0u && tried && bytes,
+          "budget: in room for half the step's " + std::to_string(p) + " chains (" + std::to_string(port.refused) +
+              " refusals retried) the hook's chain options reach all " + std::to_string(port.opts_tried.size()) +
+              " prepare attempts and size what the budget places: " + err);
+    d.executor().clear_prepared_cache();
+    port.room = 0u;
+    const bool three = hooked_step(d, err);
+    check(three && all(port.temp_opts, hook_opts),
+          "budget: with no room the " + std::to_string(port.temp_opts.size()) +
+              " runs with no kept image get the hook's chain options too: " + err);
+    d.executor().set_launch_port(nullptr);
+}
+
+// Async chains in room for half a step's chains, under the budget: the step runs, none freed in flight.
+void check_budget_async(const std::string& repo) {
+    banz::testing::RecordingPort rec;
+    PoolPort                     port(rec, size_t(1) << 20u);
+    port.with_budget();
+    dw::RankDriver d;
+    if (!chain_driver(repo, d, rec, port)) return;
+    std::string err;
+    const bool  one = live_step(d, err);
+    const size_t p  = d.executor().kept_chain_count();
+    d.executor().clear_prepared_cache();
+    port.room       = std::max<size_t>(1u, p / 2u);
+    port.peak       = 0u;
+    rec.async_chain = true;
+    set_env("BANZ_ASYNC_CHAIN", "1");
+    const bool two  = live_step(d, err);
+    const bool three = live_step(d, err);
+    set_env("BANZ_ASYNC_CHAIN", nullptr);
+    check(one && two && three && rec.freed_in_flight == 0u && port.peak <= port.room,
+          "budget: async steps of " + std::to_string(p) + " chains in room for " + std::to_string(port.room) +
+              ", none freed in flight (" + std::to_string(rec.freed_in_flight) + "): " + err);
+    d.executor().set_launch_port(nullptr);
+}
+
+// ---- A kept chain goes back to the card that prepared it, whatever became of its driver ----
+//
+// Core13 arm b (12-23, 8 chats of 40,000 tokens) died by SIGSEGV in DirectScalCard::free_prepared_chain with no card:
+// the 1214 session sets a driver's card around each of its steps and detaches it after (set_card(nullptr) leaves the
+// executor's DirectScalLaunchPort with no card), and a card's chain pool budget frees the oldest idle chain of any
+// executor on that card, so a detached driver's chain was freed through that driver's port. Here the card is a
+// PoolPort under the budget and each driver has its own DriverPort onto it, detached as set_card(nullptr) detaches the
+// card port.
+
+// A driver's own port onto a card: every call goes to the card while attached. Detached, a free reaches no card (the
+// card port read a null card there) and is counted; any other call then is a fault of the test. Prepared launches never
+// meet a detached card port in the session (with no card the executor's live port is null and its destructor drops
+// them); only this injected port takes them there, so they are counted apart.
+class DriverPort final : public banz::LaunchPort {
+public:
+    explicit DriverPort(PoolPort& c) : card(&c) {}
+
+    PoolPort* card;                   // nullptr: detached
+    size_t    chains_no_card   = 0u;  // chains freed through this port while detached
+    size_t    launches_no_card = 0u;  // prepared launches freed so
+
+    PoolPort& on() const {
+        if (card == nullptr) {
+            std::fprintf(stderr, "DriverPort: a card call while detached\n");
+            std::abort();
+        }
+        return *card;
+    }
+    bool is_open() const noexcept override { return card != nullptr && card->is_open(); }
+    bool poisoned() const noexcept override { return card != nullptr && card->poisoned(); }
+    void set_abort(ge::AbortCoordinator* c, uint64_t e) noexcept override {
+        if (card != nullptr) card->set_abort(c, e);
+    }
+    uint64_t           kernel_epoch() const noexcept override { return on().kernel_epoch(); }
+    bool               has_qman_chain_sync() const noexcept override { return on().has_qman_chain_sync(); }
+    ge::TpcBinningInfo tpc_binning() const noexcept override { return on().tpc_binning(); }
+    uint32_t           chain_num_tpc() const noexcept override { return on().chain_num_tpc(); }
+    banz::core::ChainPoolBudget* chain_pool_budget() const noexcept override {
+        return card != nullptr ? card->chain_pool_budget() : nullptr;
+    }
+    std::shared_ptr<ge::ChainHome> chain_home() const noexcept override {
+        return card != nullptr ? card->chain_home() : nullptr;
+    }
+
+    bool prepare_chain(const std::vector<ge::ChainOpSpec>& ops, ge::PreparedChain& out,
+                       const ge::ChainBuildOptions& opts, std::string* err) override {
+        return on().prepare_chain(ops, out, opts, err);
+    }
+    bool launch_chain_sync(const ge::PreparedChain& c, ge::LaunchTimingUs* t, std::string* err) override {
+        return on().launch_chain_sync(c, t, err);
+    }
+    void free_prepared_chain(ge::PreparedChain& c) noexcept override {
+        if (card == nullptr) {
+            ++chains_no_card;
+            return;
+        }
+        card->free_prepared_chain(c);
+    }
+    bool has_async_chain() const noexcept override { return on().has_async_chain(); }
+    bool launch_chain_async(const ge::PreparedChain& c, std::string* err) override {
+        return on().launch_chain_async(c, err);
+    }
+    bool wait_chain(std::string* err) override { return on().wait_chain(err); }
+    bool launch_temp_chain_sync(const std::vector<ge::ChainOpSpec>& ops, const ge::ChainBuildOptions& opts,
+                                std::string* err) override {
+        return on().launch_temp_chain_sync(ops, opts, err);
+    }
+
+    bool prepare_tpc_launch(const ge::TpcLaunchParams& p, ge::PreparedLaunch& out, std::string* err,
+                            bool icache) override {
+        return on().prepare_tpc_launch(p, out, err, icache);
+    }
+    bool prepare_mme_launch(const ge::MmeDescriptorTemplate& t, uint64_t a, uint64_t b, uint64_t c,
+                            ge::PreparedLaunch& out, std::string* err) override {
+        return on().prepare_mme_launch(t, a, b, c, out, err);
+    }
+    bool launch_prepared_sync(const ge::PreparedLaunch& l, ge::LaunchTimingUs* t, std::string* err,
+                              uint64_t hash) override {
+        return on().launch_prepared_sync(l, t, err, hash);
+    }
+    void free_prepared_launch(ge::PreparedLaunch& l) noexcept override {
+        if (card == nullptr) {
+            ++launches_no_card;
+            return;
+        }
+        card->free_prepared_launch(l);
+    }
+    bool launch_tpc_sync(const ge::TpcLaunchParams& p, ge::LaunchTimingUs* t, std::string* err) override {
+        return on().launch_tpc_sync(p, t, err);
+    }
+    bool launch_mme_sync(const ge::MmeDescriptorTemplate& tm, uint64_t a, uint64_t b, uint64_t c,
+                         ge::LaunchTimingUs* t, std::string* err) override {
+        return on().launch_mme_sync(tm, a, b, c, t, err);
+    }
+    bool memcpy_h2d(uint64_t dst, uint64_t src, uint64_t bytes, double* us, std::string* err) override {
+        return on().memcpy_h2d(dst, src, bytes, us, err);
+    }
+};
+
+// A driver's step end in the 1214 session (tools/banz_dsv41_session.hpp): set_card(nullptr), which leaves the
+// executor's card port with no card; the driver's own port goes detached the same way here.
+void detach_like_session(dw::RankDriver& d, DriverPort& p) {
+    d.executor().set_card(nullptr);
+    p.card = nullptr;
+}
+
+// Drivers A and B on one card under the budget, each through its own port, after one step each; B then detached as the
+// session detaches a driver after its step, so B's chains are idle from the next step on. Members go in reverse order:
+// the drivers before their ports, the ports before the card.
+struct TwoDrivers {
+    banz::testing::RecordingPort    rec;
+    std::unique_ptr<PoolPort>       card;
+    DriverPort                      pa, pb;
+    size_t                          reads_a = 0u, reads_b = 0u;  // the drivers' pick reads (their hooks count here)
+    std::unique_ptr<dw::RankDriver> a, b;
+    size_t                          na = 0u, nb = 0u;  // chains each driver keeps after its step
+    std::set<uint64_t>              b_images;          // B's images in the pool then
+    size_t                          freed_mark = 0u;   // the card's freed list then
+    bool                            ok = false;
+
+    explicit TwoDrivers(const std::string& repo)
+        : card(std::make_unique<PoolPort>(rec, size_t(1) << 20u)), pa(*card), pb(*card),
+          a(std::make_unique<dw::RankDriver>()), b(std::make_unique<dw::RankDriver>()) {
+        card->with_budget();
+        std::string err;
+        if (!sparse_driver(repo, *a, reads_a, true) || !sparse_driver(repo, *b, reads_b, true)) return;
+        rec.chain_sync = true;
+        a->executor().set_launch_port(&pa);
+        b->executor().set_launch_port(&pb);
+        const bool               one     = live_step(*a, err);
+        const std::set<uint64_t> after_a = card->live;
+        const bool               two     = live_step(*b, err);
+        for (const uint64_t va : card->live) {
+            if (after_a.count(va) == 0u) b_images.insert(va);
+        }
+        na         = a->executor().kept_chain_count();
+        nb         = b->executor().kept_chain_count();
+        freed_mark = card->freed.size();
+        detach_like_session(*b, pb);
+        ok = one && two && na > 0u && nb > 0u && nb == b_images.size();
+        check(ok, "two drivers on one card keep " + std::to_string(na) + " and " + std::to_string(nb) + " chains (" +
+                      std::to_string(b_images.size()) + " images of B): " + err);
+    }
+    // B's images freed into the pool since the drivers' first steps.
+    size_t back_from_b() const {
+        size_t n = 0u;
+        for (size_t i = freed_mark; i < card->freed.size(); ++i) n += b_images.count(card->freed[i]);
+        return n;
+    }
+};
+
+// How a child process ended, for a check line.
+std::string child_end(bool waited, int status) {
+    if (!waited) return "no child";
+    if (WIFSIGNALED(status)) return "signal " + std::to_string(WTERMSIG(status));
+    return "exit " + std::to_string(WEXITSTATUS(status));
+}
+
+// The card port as set_card(nullptr) leaves it, with no card: a chain or a launch freed through it frees nothing and
+// does not crash (core13 read the null card there). In a child process, so a crash fails the check and not the test.
+void check_card_port_no_card() {
+    std::fflush(stdout);
+    std::fflush(stderr);
+    const pid_t pid = ::fork();
+    if (pid == 0) {
+        static int                 scal = 0;
+        ge::DirectScalCard* volatile none = nullptr;  // as set_card(nullptr) leaves it at run time, not a constant
+        banz::DirectScalLaunchPort port(none);
+        ge::PreparedChain          ch{};
+        ch.owner_scal        = &scal;  // a chain of some card instance: the card checks it against its own
+        ch.owner_instance_id = 1u;
+        port.free_prepared_chain(ch);
+        ge::PreparedLaunch launch{};
+        port.free_prepared_launch(launch);
+        ::_exit(0);
+    }
+    int        status = 0;
+    const bool waited = pid > 0 && ::waitpid(pid, &status, 0) == pid;
+    check(waited && WIFEXITED(status) && WEXITSTATUS(status) == 0,
+          "a chain and a launch freed through a card port with no card do not crash (" + child_end(waited, status) + ")");
+}
+
+// The card's own home (DirectScalCard::chain_home) on an unopened card, as host tests make one: its card port hands it
+// out (a port with no card none), a free through it clears the chain (a chain of no instance of this card frees
+// nothing on it), a second free is harmless, and once the card is destroyed a free through the home only clears.
+void check_card_chain_home() {
+    static int        scal = 0;
+    ge::PreparedChain ch{};
+    ch.owner_scal        = &scal;
+    ch.owner_instance_id = 1u;
+    ch.op_count          = 1u;
+    ch.tpc_exec_dev_va   = 0x1000u;
+    ch.tpc_image_bytes   = 256u;
+    std::shared_ptr<ge::ChainHome> home;
+    bool                           handed = false, twice_ok = false;
+    {
+        ge::DirectScalCard card;
+        home   = card.chain_home();
+        handed = home != nullptr && banz::DirectScalLaunchPort(&card).chain_home() == home &&
+                 banz::DirectScalLaunchPort(nullptr).chain_home() == nullptr;
+        ge::PreparedChain on_card = ch;
+        home->free_chain(on_card);
+        home->free_chain(on_card);
+        twice_ok = !on_card.valid() && on_card.owner_scal == nullptr;
+    }
+    home->free_chain(ch);
+    check(handed && twice_ok && !ch.valid() && ch.owner_scal == nullptr,
+          "a card's chain home: handed out by its card port, frees on the card (twice harmless), only clears a chain "
+          "once the card is destroyed");
+}
+
+// A places all its chains again in a pool too small for both drivers: the budget picks B's idle chains (B detached)
+// and frees them through B's card, so the pool has them back and the counters agree; then B goes and frees the rest,
+// each of its images freed once in all.
+void check_home_evicted(const std::string& repo) {
+    TwoDrivers t(repo);
+    if (!t.ok) return;
+    t.a->executor().clear_prepared_cache();      // A prepares every chain again in its next step
+    t.card->room       = t.nb + t.na / 2u + 1u;  // A's chains fit only when about half of B's go
+    const uint64_t ev0 = t.card->budget->stats().evicted, ce0 = banz::chain_evictions();
+    std::string    err;
+    const bool     ran  = live_step(*t.a, err);
+    const size_t   gone = t.nb - t.b->executor().kept_chain_count();
+    const uint64_t ev   = t.card->budget->stats().evicted - ev0, ce = banz::chain_evictions() - ce0;
+    const size_t   back = t.back_from_b();
+    const size_t   kept = t.a->executor().kept_chain_count() + t.b->executor().kept_chain_count();
+    check(ran && gone > 0u && t.pb.chains_no_card == 0u,
+          "the budget picks " + std::to_string(gone) + " idle chains of a detached driver while another driver "
+          "places, none freed through its port with no card (" + std::to_string(t.pb.chains_no_card) + "): " + err);
+    check(back == gone && ev == gone && ce == gone && t.card->live.size() == kept && t.card->twice == 0u,
+          "each picked chain is back in the pool through its card: " + std::to_string(back) + " back, " +
+              std::to_string(ev) + " evicted, " + std::to_string(ce) + " counted, " +
+              std::to_string(t.card->live.size()) + " live for " + std::to_string(kept) + " kept, " +
+              std::to_string(t.card->twice) + " freed twice");
+    t.b.reset();
+    check(t.back_from_b() == t.nb && t.card->twice == 0u && t.pb.chains_no_card == 0u,
+          "then the driver goes: each of its " + std::to_string(t.nb) + " images freed once in all (" +
+              std::to_string(t.back_from_b()) + ")");
+}
+
+// B destroyed while its chains are in the pool, detached as at a session's end: every one goes back through its card,
+// once, none through its port.
+void check_home_destroyed(const std::string& repo) {
+    TwoDrivers t(repo);
+    if (!t.ok) return;
+    t.b.reset();
+    check(t.back_from_b() == t.nb && t.pb.chains_no_card == 0u && t.card->twice == 0u && t.card->live.size() == t.na,
+          "a detached driver destroyed with " + std::to_string(t.nb) + " chains in the pool gives each back through "
+          "its card once (" + std::to_string(t.back_from_b()) + " back, " + std::to_string(t.pb.chains_no_card) +
+              " through no card; " + std::to_string(t.pb.launches_no_card) + " prepared launches on the injected port)");
+}
+
+// B's cache forgotten as the session's driver forgets it, with no card attached (~StepExecutor with no card; here B is
+// set to another card while detached, the same forget_prepared_cache): every chain goes back through its card.
+void check_home_forgotten(const std::string& repo) {
+    ge::DirectScalCard first, other;  // unopened: the executor only tells them apart; they outlive the drivers
+    TwoDrivers         t(repo);
+    if (!t.ok) return;
+    t.b->executor().set_card(&first);  // the card B's chains count as prepared on, as the session attaches it
+    t.b->executor().set_card(nullptr);
+    t.b->executor().set_card(&other);
+    const size_t kept = t.b->executor().kept_chain_count();
+    check(kept == 0u && t.back_from_b() == t.nb && t.pb.chains_no_card == 0u && t.card->twice == 0u,
+          "a detached driver's cache forgotten with no card attached gives each of its " + std::to_string(t.nb) +
+              " chains back through its card (" + std::to_string(t.back_from_b()) + " back, " + std::to_string(kept) +
+              " kept, " + std::to_string(t.pb.chains_no_card) + " through no card)");
+}
+
+// The card closed, then a card destroyed, with both drivers' chains in its pool (both detached): on the closed card
+// each driver's chain frees reach it once and free nothing; with the card gone the frees touch nothing.
+void check_home_card_closed(const std::string& repo) {
+    {
+        TwoDrivers t(repo);
+        if (!t.ok) return;
+        detach_like_session(*t.a, t.pa);
+        t.card->close();
+        t.a.reset();
+        t.b.reset();
+        check(t.card->freed_closed == t.na + t.nb && t.pa.chains_no_card + t.pb.chains_no_card == 0u,
+              "a closed card with " + std::to_string(t.na + t.nb) + " chains left: each free reaches it once and "
+              "frees nothing (" + std::to_string(t.card->freed_closed) + "), none through a port with no card");
+    }
+    TwoDrivers t(repo);
+    if (!t.ok) return;
+    detach_like_session(*t.a, t.pa);
+    const size_t gone0 = g_card_gone_frees;
+    t.card.reset();
+    t.a.reset();
+    t.b.reset();
+    check(g_card_gone_frees - gone0 == t.na + t.nb && t.pa.chains_no_card + t.pb.chains_no_card == 0u,
+          "a destroyed card with " + std::to_string(t.na + t.nb) + " chains left: the later frees touch nothing (" +
+              std::to_string(g_card_gone_frees - gone0) + "), none through a port with no card");
+}
+
+// B's chains still on the card when B detaches (its last launches not waited on): A's placements make the budget free
+// them only after the card finished them, and through B's card.
+void check_home_in_flight(const std::string& repo) {
+    TwoDrivers t(repo);
+    if (!t.ok) return;
+    t.rec.in_flight_vas.insert(t.b_images.begin(), t.b_images.end());
+    t.rec.in_flight += t.b_images.size();
+    t.a->executor().clear_prepared_cache();
+    t.card->room = t.na + 1u;  // A's chains fit only when B's go
+    std::string  err;
+    const bool   ran  = live_step(*t.a, err);
+    const size_t gone = t.nb - t.b->executor().kept_chain_count();
+    check(ran && gone > 0u && t.rec.freed_in_flight == 0u && t.pb.chains_no_card == 0u && t.back_from_b() == gone,
+          "a detached driver's chains still on the card: " + std::to_string(gone) + " freed after the card finished "
+          "them (" + std::to_string(t.rec.freed_in_flight) + " in flight), through its card (" +
+              std::to_string(t.back_from_b()) + " back, " + std::to_string(t.pb.chains_no_card) +
+              " through no card): " + err);
+}
+
+double thread_cpu_us() {
+    timespec ts{};
+    ::clock_gettime(CLOCK_THREAD_CPUTIME_ID, &ts);
+    return double(ts.tv_sec) * 1e6 + double(ts.tv_nsec) / 1e3;
+}
+
+// One side of the kept-chain step cost check: its own recording port, chain port and driver, built before any timing.
+struct KeptBench {
+    banz::testing::RecordingPort rec;
+    PoolPort                     port{rec, size_t(1) << 20u};
+    dw::RankDriver               d;
+    bool                         ok = false;
+};
+
+bool setup_kept_bench(const std::string& repo, KeptBench& b, bool budget_on) {
+    if (budget_on) b.port.with_budget();
+    std::string err;
+    b.ok = chain_driver(repo, b.d, b.rec, b.port) && live_step(b.d, err);  // the first step prepares, then all kept
+    return b.ok;
+}
+
+// The host us of one kept-chain step on `b`: thread CPU over 40 steps; 0 when a step fails.
+double kept_run_us(KeptBench& b) {
+    std::string  err;
+    const double t0 = thread_cpu_us();
+    for (int s = 0; s < 40; ++s) b.ok = live_step(b.d, err) && b.ok;
+    const double us = (thread_cpu_us() - t0) / 40.0;
+    return b.ok ? us : 0.0;
+}
+
+double median7(std::vector<double> v) {
+    std::sort(v.begin(), v.end());
+    return v[3];
+}
+
+// The host time of a step whose chains are all kept (the normal decode step), without and with the budget, as a load
+// proof: both drivers are built first, then 7 pairs of 40 steps run off and on alternately (the order flips each pair),
+// so a load change lands on both sides of a pair. Each pair gives on / (1.10 x off + 3 us); the median of the 7 must be
+// at most 1, which is "on costs at most 10 % + 3 us more than off" without a fixed limit in us.
+void check_budget_step_cost(const std::string& repo) {
+    auto off = std::make_unique<KeptBench>();
+    auto on  = std::make_unique<KeptBench>();
+    const bool built = setup_kept_bench(repo, *off, false) && setup_kept_bench(repo, *on, true);
+    std::vector<double> offs, ons, ratios;
+    for (int r = 0; built && r < 7; ++r) {
+        const bool   on_first = (r % 2) == 1;
+        const double first    = kept_run_us(on_first ? *on : *off);
+        const double second   = kept_run_us(on_first ? *off : *on);
+        const double off_us   = on_first ? second : first;
+        const double on_us    = on_first ? first : second;
+        offs.push_back(off_us);
+        ons.push_back(on_us);
+        ratios.push_back(off_us > 0.0 && on_us > 0.0 ? on_us / (off_us * 1.10 + 3.0) : 1e9);
+    }
+    off->d.executor().set_launch_port(nullptr);
+    on->d.executor().set_launch_port(nullptr);
+    const bool   measured = built && ratios.size() == 7u;
+    const double q        = measured ? median7(ratios) : 1e9;
+    const double off_med  = measured ? median7(offs) : 0.0;
+    const double on_med   = measured ? median7(ons) : 0.0;
+    std::printf("[measure] host us a kept-chain step (thread CPU, 7 alternating pairs of 40): budget off %.2f, on %.2f "
+                "(medians), median on / (1.10 x off + 3 us) %.3f (tested on host)\n", off_med, on_med, q);
+    check(measured && q <= 1.0, "budget: a step of kept chains costs no more than 10 % + 3 us with the budget, paired "
+                                "median " + std::to_string(q) + " (off " + std::to_string(off_med) + ", on " +
+                                std::to_string(on_med) + " us)");
+}
+
+// Two chain drivers alive at once each count their picks reads into their own counter, which lives as long as the
+// driver (chain_driver hands it out): one step on the first, then 20 alternating steps on both.
+void check_chain_driver_counters(const std::string& repo) {
+    banz::testing::RecordingPort rec_a, rec_b;
+    PoolPort                     port_a(rec_a, size_t(1) << 20u), port_b(rec_b, size_t(1) << 20u);
+    std::shared_ptr<size_t>      reads_a, reads_b;
+    auto                         a = std::make_unique<dw::RankDriver>();
+    auto                         b = std::make_unique<dw::RankDriver>();
+    if (!chain_driver(repo, *a, rec_a, port_a, &reads_a) || !chain_driver(repo, *b, rec_b, port_b, &reads_b)) return;
+    std::string  err;
+    bool         ok  = live_step(*a, err);
+    const size_t per = *reads_a;
+    const size_t b0  = *reads_b;
+    for (int s = 0; s < 20; ++s) ok = live_step(*b, err) && live_step(*a, err) && ok;
+    a->executor().set_launch_port(nullptr);
+    b->executor().set_launch_port(nullptr);
+    check(ok && per > 0u && b0 == 0u && *reads_a == 21u * per && *reads_b == 20u * per,
+          "two chain drivers alive at once count into their own counters: " + std::to_string(*reads_a) + " and " +
+              std::to_string(*reads_b) + " reads, " + std::to_string(per) + " a step: " + err);
+}
+
+// Hook point: every hook chain cache that fails the step on a failed prepare goes the budget's way (keep the chain or,
+// on a full pool, run the ops once with no kept image): count the routed prepares in each file.
+size_t count_in_file(const std::string& path, const std::string& what) {
+    std::ifstream      f(path);
+    std::ostringstream s;
+    s << f.rdbuf();
+    const std::string text = s.str();
+    size_t            n    = 0u;
+    for (size_t at = text.find(what); at != std::string::npos; at = text.find(what, at + what.size())) ++n;
+    return n;
+}
+
+void check_hook_routes(const std::string& repo) {
+    const std::string mix = repo + "/engine/include/banz/core/residual/stream_mix.hpp";
+    const size_t hc  = count_in_file(mix, "banz::core::chain::keep_chain(");
+    const size_t df  = count_in_file(repo + "/engine/include/banz/core/ffn/dense_fp8_gemms.hpp", "banz::core::chain::keep_chain(");
+    const size_t rx  = count_in_file(repo + "/engine/include/banz/core/chain/kept_chains.hpp", "dev.prepare_chain_or_temp(");
+    const size_t cm  = count_in_file(repo + "/engine/include/banz/core/experts/compact_loop.hpp", "banz::core::keep_or_run_temp(");
+    const std::string kept = repo + "/engine/include/banz/core/chain/op_chains.hpp";  // keep_chain
+    const size_t      way  = count_in_file(kept, "dev.prepare_chain_or_temp(");
+    const size_t raw = count_in_file(kept, "dev.prepare_chain(") +
+                       count_in_file(mix, "dev.prepare_chain(") +
+                       count_in_file(repo + "/engine/include/banz/core/ffn/dense_fp8_gemms.hpp", "dev.prepare_chain(");
+    check(hc == 1u && df == 1u && way == 1u && rx == 1u && cm == 1u && raw == 0u,
+          "budget: the hook caches prepare through the full pool route (hc_mixes " + std::to_string(hc) +
+              " of 1, dense_fp8 " + std::to_string(df) + " of 1, Direct-RX " + std::to_string(rx) +
+              " of 1, compact_moe lazy chain " + std::to_string(cm) + " of 1, " + std::to_string(raw) +
+              " unrouted)");
 }
 
 // ---- The long2k prefill and the failing batched step's labels ----
@@ -3402,7 +4481,7 @@ void check_batch_diff_trace(const std::string& repo) {
 
 namespace sv = banz::dsv41::serve;
 namespace mt = banz::dsv41::mtp;
-namespace p3 = banz_glm53_p3;
+namespace p3 = ::banz::core::stdio;
 
 const std::vector<std::string> kTapNames = {"L36.hc", "L37.hc", "L38.hc"};
 
@@ -3424,6 +4503,103 @@ size_t bindings_of(const act::ActivationPlan& p, uint32_t index) {
         for (const act::ParamBinding& b : r.params) n += b.role != act::Role::Weight && b.buffer == index ? 1u : 0u;
     }
     return n;
+}
+
+// ---- Core steering in the whole step (BANZ_CORE_STEER, banz/core/steer/steer_session.hpp) ----
+
+namespace st = banz::core::steer;
+
+bool steer_writes(const act::ParamBinding& p) { return p.role == act::Role::Out || p.role == act::Role::InOut; }
+bool steer_reads(const act::ParamBinding& p) { return p.role == act::Role::In || p.role == act::Role::InOut; }
+
+std::shared_ptr<const st::Plan> every_layer(uint32_t hidden, uint32_t layers, uint32_t hc) {
+    std::string v = "[1";
+    for (uint32_t i = 1; i < hidden; ++i) v += ",0";
+    std::string err;
+    std::shared_ptr<const st::Plan> p = st::Plan::from_text(
+        R"({"format": "banz-patch-1", "vectors": {"d": {"values": )" + v + R"(]}}, "dynamic_rules": [{"id": "a", "layers": "0..)" +
+            std::to_string(layers - 1u) + R"(", "op": "add", "vector": "d", "strength": 1.0}]})",
+        "all.json", st::ModelShape{hidden, layers, hc, 64u}, {}, &err);
+    check(p != nullptr && p->layers().size() == layers, "a rule on every layer loads " + err);
+    return p;
+}
+
+void check_layer(const dw::RankDriver& d, size_t at, uint32_t layer) {
+    const auto& ops  = d.trace().ops;
+    const auto& plan = d.activation_plan();
+    const std::string name = "L" + std::to_string(layer) + ".hc";
+    const act::PlannedBuffer* hc = plan.find(name);
+    if (hc == nullptr) return check(false, name + " is a buffer of the plan");
+    size_t late_writes = 0, early_reads = 0, n_writes = 0, later_reads = 0;
+    for (size_t i = 0; i < plan.records.size(); ++i) {
+        for (const act::ParamBinding& p : plan.records[i].params) {
+            if (p.role == act::Role::Weight || p.role == act::Role::External || p.role == act::Role::StepIn) continue;
+            if (p.buffer >= plan.buffers.size() || &plan.buffers[p.buffer] != hc) continue;
+            n_writes += steer_writes(p) ? 1u : 0u;
+            late_writes += steer_writes(p) && i >= at && ops[i].layer_idx == int32_t(layer) ? 1u : 0u;
+            later_reads += steer_reads(p) && i >= at ? 1u : 0u;
+            early_reads += steer_reads(p) && i < at && ops[i].layer_idx != int32_t(layer) ? 1u : 0u;
+        }
+    }
+    check(n_writes > 0u && later_reads > 0u && late_writes == 0u && early_reads == 0u,
+          name + ": steered in front of " + std::to_string(ops[at].layer_idx) + ":" + ops[at].op_name + ", " +
+              std::to_string(n_writes) + " writes, " + std::to_string(late_writes) + " late, " +
+              std::to_string(early_reads) + " early reads");
+}
+
+// The whole step on the recording port without and with a steer op on every layer: as many more TPC launches of the
+// steer kernel's form (5 tensors, a grid of every row's streams) as layers.
+void check_steered_step(dw::RankDriver& d, const std::shared_ptr<const st::Plan>& plan) {
+    std::string err;
+    if (!d.cache_mme(&err) || !register_trace_kernels(d.trace(), d.registry())) return check(false, "steer: step ready: " + err);
+    const uint32_t rows = d.rows() * plan->shape().hc_streams;
+    size_t         forms[2] = {0u, 0u};
+    for (const bool on : {false, true}) {
+        banz::testing::RecordingPort port;
+        port.chain_sync = true;
+        d.executor().set_launch_port(&port);
+        d.executor().set_prepared_launches(true);  // as enable_fast_path sets both in the runner
+        d.executor().set_chained_launches(true);
+        banz::LiveStepBuffers b = d.buffers(kArenaVa);
+        if (!b.collective_cb) b.collective_cb = [](const banz::OpDispatchRecord&, uint64_t, std::string*) { return true; };
+        st::StepInputs in;
+        in.kernel    = {st::kKernelName, 0x7700000000ull, false, 0u};
+        in.tables    = {0x7800000000ull, 0u, 0x7800200000ull, 0x7800300000ull};
+        in.rows      = {0u, d.rows()};
+        in.num_tpcs  = 24u;
+        in.hidden_of = [&d](uint32_t l) { return kArenaVa + d.activation_plan().find("L" + std::to_string(l) + ".hc")->offset; };
+        banz::StepOpHooks hooks;
+        const bool ready = st::wrap_hooks(on ? plan : nullptr, d.trace().ops, in, b.op_hooks, hooks, &err);
+        b.op_hooks       = hooks;
+        const bool ran   = ready && live_step_on(d, b, err);
+        check(ran, std::string("the whole step runs, steering ") + (on ? "on: " : "off: ") + err);
+        for (size_t i = 0; i < port.tpc_grids.size(); ++i) {
+            forms[on ? 1 : 0] += port.tpc_grids[i] == rows && port.tpc_tensor_counts[i] == 5u ? 1u : 0u;
+        }
+        d.executor().clear_prepared_cache();  // the next run prepares, and so shows, every launch again
+        d.executor().set_launch_port(nullptr);
+    }
+    check(forms[1] == forms[0] + plan->layers().size(), "a steer launch a layer: " + std::to_string(forms[0]) + " to " + std::to_string(forms[1]));
+}
+
+// Every layer steered: the record each steer op goes in front of comes after every write of the layer's output rows
+// (L<k>.hc) and before every read of them by a later layer, it is a chained record, and the step runs with the ops.
+void check_steer_points(const std::string& repo, bool taps) {
+    dw::RankDriver d;
+    dw::StepViews  v;
+    std::string    err;
+    const bool ok = taps ? tap_step(repo, d, 4u, v, err) : whole_step(repo, d, 4u, false, v, err);
+    check(ok, std::string("the whole step plans for steering, taps ") + (taps ? "on: " : "off: ") + err);
+    if (!ok) return;
+    const auto& spec = d.graph().spec();
+    const auto  plan = every_layer(spec.hidden_size, spec.num_hidden_layers, spec.residual.hc_mult);
+    std::vector<std::pair<size_t, uint32_t>> at;
+    st::LeadPoints                           points;
+    check(plan && st::lead_targets(*plan, d.trace().ops, at, &err) && st::lead_points(*plan, d.trace().ops, points, &err),
+          "every layer has its steer point: " + err);
+    if (at.size() != spec.num_hidden_layers) return;
+    for (const auto& [pos, layer] : at) check_layer(d, pos, layer);
+    check_steered_step(d, plan);
 }
 
 // Off (NEXTN=0, the plan every earlier wave ran) against on: the same trace and every buffer at its offset, the three
@@ -3475,6 +4651,40 @@ void check_mtp_tap_refusals() {
           "a name given twice moves once: " + err);
 }
 
+// A card with no scratch whose BF16 value at every arena address is known: ((address - arena) / 2) mod 7.
+struct TapCard {
+    struct Dev {
+        void*    scratch_host_ptr() { return nullptr; }
+        uint64_t scratch_dev_va() const { return 0u; }
+        uint64_t scratch_bytes() const { return 0u; }
+        bool     is_open() const { return true; }
+        bool     has_async_chain() const { return false; }
+        bool     poisoned() const { return false; }
+        uint64_t map_host(void*, uint64_t, std::string*) { return 0u; }
+        void     unmap_host(uint64_t) {}
+        ge::HbmAlloc alloc_hbm(uint64_t, std::string*) { return {}; }
+        void     free_hbm(ge::HbmAlloc&) {}
+        bool     submit_pdma_async(ge::SchedPdmaDir, uint64_t, uint64_t, uint64_t, uint64_t*, std::string*) { return false; }
+        bool     wait_pdma_cg(ge::SchedPdmaDir, uint64_t, double, std::string*) { return false; }
+        bool     wait_chain(std::string*, double) { return false; }
+        bool     launch_tpc_sync(const ge::TpcLaunchParams&, void*, std::string*) { return false; }
+        bool     launch_temp_chain_async(const std::vector<ge::ChainOpSpec>&, const ge::ChainBuildOptions&, std::string*,
+                                         double) { return false; }
+    } d;
+    Dev& dev() { return d; }
+    bool put(uint64_t, const void*, uint64_t, std::string&) { return false; }
+    bool get(uint64_t va, void* host, uint64_t bytes, std::string&) {
+        auto* out = static_cast<uint16_t*>(host);
+        for (uint64_t k = 0; k < bytes / 2u; ++k) {
+            out[k] = uint16_t(std::bit_cast<uint32_t>(float(((va - kArenaVa) / 2u + k) % 7u)) >> 16u);
+        }
+        return true;
+    }
+};
+bool load_roce_kernel_file(TapCard::Dev&, const std::string&, const char*, dw::RoceFp32Kernel&, std::string&) {
+    return false;
+}
+
 // The tap read back: launch rows 1 and 2 of 4, every tap collapsed and placed in target order. Each BF16 value of the
 // arena is its element index mod 7 (exact means in quarters).
 void check_mtp_tap_read(const std::string& repo) {
@@ -3482,15 +4692,9 @@ void check_mtp_tap_read(const std::string& repo) {
     dw::StepViews  v;
     std::string    err;
     if (!tap_step(repo, d, 4u, v, err)) return check(false, "the tap plan for the read back: " + err);
-    const dw::HostCopy copy = [](uint64_t va, void* host, uint64_t bytes, bool to_device, std::string*) {
-        auto* out = static_cast<uint16_t*>(host);
-        for (uint64_t k = 0; k < bytes / 2u; ++k) {
-            out[k] = uint16_t(std::bit_cast<uint32_t>(float(((va - kArenaVa) / 2u + k) % 7u)) >> 16u);
-        }
-        return !to_device;
-    };
+    TapCard card;
     std::vector<uint16_t> out;
-    const bool            ok = ss::read_hidden_tap(d, kArenaVa, 1u, 2u, copy, out, err);
+    const bool            ok = cs_::read_taps(card, d, kArenaVa, 1u, 2u, out, err, static_cast<ss::TapWbBuf*>(nullptr), 1u);
     size_t                bad = out.size() == 2u * 3u * 5120u ? 0u : 1u;
     for (size_t j = 0; ok && bad == 0u && j < 2u; ++j) {
         for (size_t t = 0; t < 3u; ++t) {
@@ -3504,9 +4708,9 @@ void check_mtp_tap_read(const std::string& repo) {
         }
     }
     check(ok && bad == 0u, "rows 1 and 2 of the 4 row launch read back as {2, 15360} BF16 hc means in target order: " + err);
-    check(!ss::read_hidden_tap(d, kArenaVa, 3u, 2u, copy, out, err), "rows past the launch are refused");
+    check(!cs_::read_taps(card, d, kArenaVa, 3u, 2u, out, err, static_cast<ss::TapWbBuf*>(nullptr), 1u), "rows past the launch are refused");
     const dw::RankDriver none;
-    check(!ss::read_hidden_tap(none, kArenaVa, 0u, 1u, copy, out, err), "a driver with no tap is refused");
+    check(!cs_::read_taps(card, none, kArenaVa, 0u, 1u, out, err, static_cast<ss::TapWbBuf*>(nullptr), 1u), "a driver with no tap is refused");
 }
 
 uint16_t bf16_of(float f) { return uint16_t(std::bit_cast<uint32_t>(f) >> 16u); }
@@ -3522,10 +4726,10 @@ void check_mtp_collapse() {
     }
     std::vector<uint16_t> out;
     std::string           err;
-    const bool ok = dw::collapse_hc_rows(reinterpret_cast<const uint8_t*>(raw.data()), raw.size() * 2u, 1u, 4u, 3u, out, &err);
+    const bool ok = banz::core::mean_streams(reinterpret_cast<const uint8_t*>(raw.data()), raw.size() * 2u, 1u, 4u, 3u, out, &err);
     check(ok && out == std::vector<uint16_t>{0x3F80u, 0x3F82u, bf16_of(5.0f)},
           "hc means round to BF16 nearest even (1.0, 1.015625, 5.0): " + err);
-    check(!dw::collapse_hc_rows(reinterpret_cast<const uint8_t*>(raw.data()), 10u, 1u, 4u, 3u, out, &err),
+    check(!banz::core::mean_streams(reinterpret_cast<const uint8_t*>(raw.data()), 10u, 1u, 4u, 3u, out, &err),
           "bytes off rows x hc x hidden are refused");
 }
 
@@ -3775,7 +4979,7 @@ V1Run run_v1(OracleDrafts* drafts, const char* nextn, uint32_t depth_cap = 16u) 
     model.depth_cap = depth_cap;
     sv::Loop                       loop(model, wire, inbox, kSpecVocab, 512u);
     std::optional<sv::SpecDecoder> spec;
-    if (drafts != nullptr) spec.emplace(model, *drafts, mt::parse_mtp_config(nextn));
+    if (drafts != nullptr) spec.emplace(model, *drafts, mt::parse_mtp_config(nextn), sv::spec_switches());
     loop.set_speculation(spec.has_value() ? &*spec : nullptr);
     inbox.line(spec_request(7u, 23u, false));
     p3::StdioGenerateReq req;
@@ -3831,7 +5035,7 @@ std::vector<std::vector<int32_t>> run_v2(SpecModel& model, OracleDrafts* drafts,
     cfg.max_positions = 512u;
     sv::BatchLoop                  loop(model, wire, inbox, kSpecVocab, cfg);
     std::optional<sv::SpecDecoder> spec;
-    if (drafts != nullptr) spec.emplace(model, *drafts, mt::parse_mtp_config("auto"));
+    if (drafts != nullptr) spec.emplace(model, *drafts, mt::parse_mtp_config("auto"), sv::spec_switches());
     loop.set_speculation(spec.has_value() ? &*spec : nullptr);
     inbox.line(spec_request(1u, 19u, true));
     inbox.line(spec_request(2u, 27u, true));
@@ -3897,7 +5101,7 @@ void check_suffix_drafter_integration() {
         cfg.max_slots     = 4u;
         cfg.max_positions = 512u;
         sv::BatchLoop   loop(model, wire, inbox, kSpecVocab, cfg);
-        sv::SpecDecoder spec(model, drafts, mt::parse_mtp_config("5"));
+        sv::SpecDecoder spec(model, drafts, mt::parse_mtp_config("5"), sv::spec_switches());
         loop.set_speculation(&spec);
 
         inbox.line(spec_request(11u, 19u, true));
@@ -3924,7 +5128,7 @@ void check_suffix_drafter_integration() {
     {
         SpecModel           model;
         CountingWrongDrafts drafts;
-        sv::SpecDecoder     spec(model, drafts, mt::parse_mtp_config("5"));
+        sv::SpecDecoder     spec(model, drafts, mt::parse_mtp_config("5"), sv::spec_switches());
         const std::vector<int32_t> hist{10, 11, 12, 13, 14};
         spec.observe_chat(100u, hist);
         spec.forget_chat(100u);
@@ -3948,7 +5152,7 @@ void check_suffix_drafter_integration() {
     {
         SpecModel           model;
         CountingWrongDrafts drafts;
-        sv::SpecDecoder     spec(model, drafts, mt::parse_mtp_config("5"));
+        sv::SpecDecoder     spec(model, drafts, mt::parse_mtp_config("5"), sv::spec_switches());
         const std::vector<int32_t> hist{10, 11, 12, 13, 14};
         spec.observe_chat(200u, hist);
         spec.forget_chat(200u);
@@ -3983,7 +5187,7 @@ void check_goodput_k_integration() {
         cfg.max_slots     = 4u;
         cfg.max_positions = 512u;
         sv::BatchLoop   loop(model, wire, inbox, kSpecVocab, cfg);
-        sv::SpecDecoder spec(model, drafts, mt::parse_mtp_config("5"));
+        sv::SpecDecoder spec(model, drafts, mt::parse_mtp_config("5"), sv::spec_switches());
         loop.set_speculation(&spec);
 
         inbox.line(spec_request(31u, 19u, true));
@@ -3996,7 +5200,7 @@ void check_goodput_k_integration() {
                   std::to_string(spec.stats().verifies) + " verifies)");
 
         // Per-slot differentiation: high-accept chat keeps drafts while low-accept chat shrinks K.
-        sv::SpecDecoder spec2(model, drafts, mt::parse_mtp_config("5"));
+        sv::SpecDecoder spec2(model, drafts, mt::parse_mtp_config("5"), sv::spec_switches());
         sv::SpecLane hi{0u, 1, 5, {6, 7, 8, 9, 10}, 0u, 0u, {}, {}, 501u, false};
         sv::SpecLane lo{1u, 1, 5, {6, 7, 8, 9, 10}, 0u, 0u, {}, {}, 502u, false};
         const std::vector<int32_t> hi_toks{6, 7, 8, 9, 10, 11};
@@ -4252,6 +5456,22 @@ void check_mtp_markov_real() {
           "the real Markov head loads as two finite FP32 tables of 129280 x 256: " + err);
 }
 
+// The greedy pair walk of up to `depth` drafts after `anchor` over the top `k` logits of each whole vocab row: the
+// reference the ranks' merged lists are held to.
+std::vector<int32_t> top_walk(const mt::MtpConfig& cfg, const banz::spec::PairTables& pairs,
+                              const std::vector<std::vector<float>>& rows, int32_t anchor, uint32_t depth, uint32_t k) {
+    const uint32_t       steps = std::min(depth, uint32_t(rows.size()));
+    std::vector<int32_t> ids(size_t(steps) * k, -1), top;
+    std::vector<float>   unary(size_t(steps) * k, -std::numeric_limits<float>::infinity()), vals;
+    for (uint32_t s = 0u; s < steps; ++s) {
+        dw::top_candidates(rows[s], k, top, vals);
+        std::copy(top.begin(), top.end(), ids.begin() + std::ptrdiff_t(size_t(s) * k));
+        std::copy(vals.begin(), vals.end(), unary.begin() + std::ptrdiff_t(size_t(s) * k));
+    }
+    if (steps == 0u || k == 0u) return {};
+    return mt::greedy_markov_walk_candidates(cfg, pairs, ids.data(), unary.data(), k, steps, anchor).tokens;
+}
+
 // The host ring: lists of the window's committed rows then the draft rows, rows it does not hold left out, the
 // rollback cut, the tap log, the top candidates and the pack names.
 void check_mtp_host_ring() {
@@ -4323,11 +5543,11 @@ void check_mtp_runs_and_walk() {
     const float                          inf = std::numeric_limits<float>::infinity();
     const std::vector<std::vector<float>> logits = {{0.0f, 3.0f, 2.0f, -inf}, {0.0f, 3.0f, 2.0f, 1.0f}};
     const sv::mtp::MtpConfig             cfg{};
-    check(ss::mtp_walk(cfg, pairs, logits, 0, 2u, 2u) == std::vector<int32_t>{2, 1},
+    check(top_walk(cfg, pairs, logits, 0, 2u, 2u) == std::vector<int32_t>{2, 1},
           "the pair term after anchor 0 lifts token 2 (2 + 5 over 3), then token 1 after 2 (no pair term)");
-    check(ss::mtp_walk(cfg, pairs, logits, 0, 2u, 1u) == std::vector<int32_t>{1, 1},
+    check(top_walk(cfg, pairs, logits, 0, 2u, 1u) == std::vector<int32_t>{1, 1},
           "one candidate a row: token 2 is not a candidate of the first row");
-    check(ss::mtp_walk(cfg, pairs, logits, 0, 1u, 2u).size() == 1u && ss::mtp_walk(cfg, pairs, {}, 0, 5u, 2u).empty(),
+    check(top_walk(cfg, pairs, logits, 0, 1u, 2u).size() == 1u && top_walk(cfg, pairs, {}, 0, 5u, 2u).empty(),
           "the walk stops at the depth and at the rows given");
 }
 
@@ -4350,18 +5570,18 @@ void check_mtp_draft_cycle() {
           "the kept rows are held, the rejected rows are not, and nothing more is owed");
 }
 
-// Setup's shape check, the tap rows a launch logs and the draft logits gather.
+// Setup's shape check and the tap rows a launch logs.
 void check_mtp_session_host(const std::string& repo) {
     ss::Config  cfg;
     ss::Rank    r;
     ss::MtpRank m;
     std::string err;
     if (!mtp_cpu_plans(repo, cfg, r, m, err)) return check(false, "the DSpark plans for the host checks: " + err);
-    check(ss::mtp_shape_ok(m, err), "the planned rings match the host drafter: " + err);
+    check(cs_::rings_ok(ss::Rank::kDraft, m, err), "the planned rings match the host drafter: " + err);
     ss::MtpRank wide;
     wide.views = m.views;
     wide.views.kv[1].list_width += 1u;
-    check(!ss::mtp_shape_ok(wide, err) && err.find("41") != std::string::npos, "a list width off is refused: " + err);
+    check(!cs_::rings_ok(ss::Rank::kDraft, wide, err) && err.find("41") != std::string::npos, "a list width off is refused: " + err);
     const std::vector<ss::BatchRow> rows = {{1u, 7, 3, true}, {0u, 5, 4, false}, {0u, 200, 5, true}};
     ss::Launch l;
     l.at     = {2u, 0u, 1u};
@@ -4369,14 +5589,6 @@ void check_mtp_session_host(const std::string& repo) {
     const std::vector<ss::TapRow> fed = ss::launch_tap_rows(rows.data(), l);
     check(fed.size() == 2u && fed[0].row == 0u && fed[0].position == 200 && fed[1].row == 1u && fed[1].slot == 1u,
           "launch row j is rows[at[j]]; slot 0's position 5 is past the ring of its newest, 200, and is not read");
-    std::vector<std::vector<float>> joined;
-    const std::vector<std::vector<float>> shards = {std::vector<float>(10u, 1.0f), std::vector<float>(10u, 2.0f)};
-    check(ss::gather_draft_rows(shards, 4u, joined, err) && joined.size() == 5u &&
-              joined[4] == std::vector<float>{1.0f, 1.0f, 2.0f, 2.0f},
-          "two ranks' shards of 5 rows join into rows of the whole vocab: " + err);
-    check(!ss::gather_draft_rows({std::vector<float>(9u, 0.0f)}, 9u, joined, err) &&
-              !ss::gather_draft_rows(shards, 5u, joined, err),
-          "a shard off 5 rows and a vocab off are refused");
 }
 
 // The steps' inputs: a commit of 3 rows on the 4 row plan repeats its last row (position, slot and tap) in the padding
@@ -4393,15 +5605,16 @@ void check_mtp_inputs(const std::string& repo) {
     ss::Inputs   in;
     ss::MtpPlan* four = ss::commit_plan(m, 3u);
     const bool   ok   = four != nullptr && four->rows == 4u &&
-                    ss::mtp_commit_inputs(*four, 4u, 2u, 50, 3u, tap.data(), in, err);
+                    cs_::commit_inputs(ss::Rank::kDraft, ss::Rank::kInputs, *four, 4u, 2u, 50, 3u, tap.data(), in, err);
     check(ok && in["step.positions"] == ss::raw_bytes(std::vector<int32_t>{50, 51, 52, 52}) &&
               in["step.row_slots"] == ss::raw_bytes(std::vector<int32_t>{2, 2, 2, 2}) &&
               in["step.tap"].size() == 4u * width * 2u && in["step.tap"][3u * width * 2u] == 3u,
           "a 3 row commit on the 4 row plan repeats its last row: " + err);
     check(ss::commit_plan(m, ss::kMtpCommitRows.back() + 1u) == nullptr &&
-              !ss::mtp_commit_inputs(*four, 4u, 2u, 50, 5u, tap.data(), in, err),
+              !cs_::commit_inputs(ss::Rank::kDraft, ss::Rank::kInputs, *four, 4u, 2u, 50, 5u, tap.data(), in, err),
           "rows past largest commit plan have no commit plan and 5 rows do not fit the 4 row plan");
-    const bool d = ss::mtp_draft_inputs(*m.draft, 4u, 1u, 90, 777, in, err);
+    std::vector<ss::Inputs> block = cs_::draft_rows(ss::Rank::kDraft, ss::Rank::kInputs, *m.draft, 4u, 1u, 90, 777);
+    const bool d = ss::finish_rows(r, block, block.size(), m.draft->driver.activation_plan(), in, err);
     check(d && in["step.token_ids"] == ss::raw_bytes(std::vector<int32_t>{777, 128799, 128799, 128799, 128799}) &&
               in["step.positions"] == ss::raw_bytes(std::vector<int32_t>{90, 91, 92, 93, 94}) &&
               in["step.row_slots"] == ss::raw_bytes(std::vector<int32_t>{1, 1, 1, 1, 1}),
@@ -4414,6 +5627,8 @@ int main(int argc, char** argv) {
         return 2;
     }
     const std::string repo = argv[1];
+    check_card_port_no_card();  // first: it forks, before any thread of the other checks exists
+    check_card_chain_home();
     check_pitch_keys();
     check_pitch_descriptors();
     check_pitched_probe(repo);
@@ -4430,6 +5645,7 @@ int main(int argc, char** argv) {
     check_block_skip(repo);
     check_stable_chains(repo);
     check_chain_cache_hit(repo);
+    check_two_forms(repo);
     check_status_step(repo);
     check_row_buckets_plan(repo);
     check_down_rows(repo);
@@ -4456,6 +5672,8 @@ int main(int argc, char** argv) {
     check_widen_rings(repo);
     check_batch_tables(repo);
     check_batch_plan(repo);
+    check_table_warm(repo);
+    check_row_fill(repo);
     check_batch_rows(repo);
     check_drain_launches(repo);
     check_drain_launches8(repo);
@@ -4472,10 +5690,23 @@ int main(int argc, char** argv) {
     check_pipe_images();
     check_pipe_experts(repo);
     check_chain_cap(repo);
+    check_cut_images_kept(repo);
     check_chain_room(repo, false);
     check_chain_room(repo, true);
     check_chain_no_room(repo);
     check_chain_room_shared(repo);
+    check_budget_cross_cache(repo);
+    check_budget_no_room(repo);
+    check_budget_async(repo);
+    check_home_evicted(repo);
+    check_home_destroyed(repo);
+    check_home_forgotten(repo);
+    check_home_card_closed(repo);
+    check_home_in_flight(repo);
+    check_budget_step_cost(repo);
+    check_chain_driver_counters(repo);
+    check_budget_hook_options(repo);
+    check_hook_routes(repo);
     check_long2k_launches();
     check_prefill_dense_flag();
     check_chain_delta_flag(repo);
@@ -4487,6 +5718,8 @@ int main(int argc, char** argv) {
     check_row_diff();
     check_batch_diff_trace(repo);
     check_mtp_tap_plan(repo);
+    check_steer_points(repo, false);
+    check_steer_points(repo, true);
     check_mtp_tap_refusals();
     check_mtp_tap_read(repo);
     check_mtp_collapse();

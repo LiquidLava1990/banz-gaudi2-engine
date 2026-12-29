@@ -1,0 +1,8 @@
+    {"commit", 0x92db3a13c221627bULL, 32u, 448u},
+    {"epilogue", 0x45aa9b2a05700111ULL, 512u, 1856u},
+    {"one_attn", 0x20128cae4396f830ULL, 32u, 640u},
+    {"one_ffn_lm", 0xf0670a9118ce38cbULL, 128u, 1152u},
+    {"one_ffn_moe", 0x575eef4479ab86f2ULL, 128u, 1024u},
+    {"one_lm", 0x994bde38ba164e87ULL, 128u, 640u},
+    {"stage_attn", 0x29138532916a6470ULL, 1536u, 26624u},
+    {"stage_ffn", 0xdf1ccdb9f776f56fULL, 12288u, 86016u},

@@ -20,10 +20,10 @@ and packs each rank's shard into a compact 256-byte-aligned `.bnzw` binary arena
     checkpoints are preserved unless text-only serving is explicitly selected; saves ~0.83 GiB on Qwen4)
 
 Usage:
-  python3 banz_pack.py --model /mnt/fastmodels/GLM-5.3-Flash-FP8 --spec models/glm53_flash.json --tp 4 --inspect
-  python3 banz_pack.py --model /mnt/fastmodels/GLM-5.3-Flash-FP8 --spec models/glm53_flash.json --tp 4 --pack --out /mnt/fastmodels/banz-packs/glm53f_tp4 --jobs 8
-  python3 banz_pack.py --verify /mnt/fastmodels/banz-packs/glm53f_tp4
-  python3 banz_pack.py --self-test "/mnt/data2/Deletable Test/gemini/bnzw_selftest"
+  python3 banz_pack.py --model /data/models/GLM-5.3-Flash-FP8 --spec models/glm53_flash.json --tp 4 --inspect
+  python3 banz_pack.py --model /data/models/GLM-5.3-Flash-FP8 --spec models/glm53_flash.json --tp 4 --pack --out /data/banz-packs/glm53f_tp4 --jobs 8
+  python3 banz_pack.py --verify /data/banz-packs/glm53f_tp4
+  python3 banz_pack.py --self-test "/opt/banz-work"
 """
 from __future__ import annotations
 
@@ -39,6 +39,11 @@ import sys
 import time
 from typing import Any, Protocol
 import zlib
+
+# The DeepSeek V4.1 pack modules live in the add-on; they are imported by name, only for a spec that needs them.
+_DSV41_PACK_DIR = str(Path(__file__).resolve().parents[1] / "addons" / "dsv41" / "pack")
+if _DSV41_PACK_DIR not in sys.path:
+    sys.path.append(_DSV41_PACK_DIR)
 
 
 class _NdArray(Protocol):
@@ -159,6 +164,9 @@ _ROUTED_MOE_2D_RE = re.compile(
 _ROUTED_MOE_3D_RE = re.compile(
     r"(?:^|\.)experts\.(?:gate_up_proj|gate_proj|up_proj|down_proj)(?:\.weight)?$"
 )
+_DENSE_DECODER_RE = re.compile(
+    r"(?:^|\.)(?:mlp\.(?:gate_up_proj|gate_proj|up_proj|down_proj)|self_attn\.gate_proj)\.weight$"
+)
 _CONV1D_WEIGHT_RE = re.compile(r"(?:^|\.)(?:[a-z0-9_]*conv1d)\.weight$")
 _GDN_PARAM_RE = re.compile(r"(?:^|\.)(?:a_log|dt_bias)$")
 _SHARD_IDX_RE = re.compile(r"^(.*)\.shard_(\d+)(?:\.|$)")
@@ -168,6 +176,7 @@ _NATURAL_SPLIT_RE = re.compile(r"(\d+)")
 G2_FP8_143_MAX = 240.0
 DENSE_FP8_BLOCK = 128
 DENSE_FP8_MIN_DIM = 64
+DENSE_FP8_CHUNK_ROWS = 2048  # rows quantized at a time (a multiple of DENSE_FP8_BLOCK)
 
 _DENSE_FP8_NEVER_TOKENS = (
     "layernorm", ".norm", "norm.", "q_norm", "k_norm", "o_norm", "hc_norm",
@@ -410,7 +419,29 @@ def shift_ocp_e4m3_blocks_to_g2(
     )
 
 
+_FP8_HI16_LUTS: list[Any] = []
+
+
 def f32_to_g2_fp8_143_rhne(x_f32: _NdArray | float | list[float]) -> _NdArray:
+    """FP32 -> native Gaudi 2 IEEE FP8_143 (bias 7, max 240.0, RHNE), bit equal to the arithmetic form below.
+
+    The code of a value depends only on its top 16 bits and on whether its low 16 bits are zero (every rounding
+    boundary, ties included, sits at bit 16 or above for this format, and NaN/Inf are told apart by the same
+    split), so two 65,536-entry tables built once from `_f32_to_g2_fp8_143_rhne_arith` give the same bytes with
+    a few array passes instead of about 25.
+    """
+    np = _require_numpy()
+    if not _FP8_HI16_LUTS:
+        hi = np.arange(1 << 16, dtype=np.uint32) << np.uint32(16)
+        _FP8_HI16_LUTS.append(_f32_to_g2_fp8_143_rhne_arith(hi.view(np.float32)))
+        _FP8_HI16_LUTS.append(_f32_to_g2_fp8_143_rhne_arith((hi | np.uint32(1)).view(np.float32)))
+    u32 = np.array(x_f32, dtype=np.float32).view(np.uint32)  # a contiguous copy that keeps the input shape
+    top = (u32 >> np.uint32(16)).astype(np.uint16)
+    low_nz = (u32 & np.uint32(0xFFFF)) != 0
+    return np.where(low_nz, _FP8_HI16_LUTS[1][top], _FP8_HI16_LUTS[0][top])
+
+
+def _f32_to_g2_fp8_143_rhne_arith(x_f32: _NdArray | float | list[float]) -> _NdArray:
     """Exact vectorized IEEE-754 FP32 -> native Gaudi 2 IEEE FP8_143 (bias 7, max 240.0, RHNE)."""
     np = _require_numpy()
     xf = np.asarray(x_f32, dtype=np.float32)
@@ -449,12 +480,26 @@ def f32_to_g2_fp8_143_rhne(x_f32: _NdArray | float | list[float]) -> _NdArray:
 def quantize_bf16_to_g2_fp8_143_block128(
     w_bf16_u16: _NdArray,
     block_size: int = DENSE_FP8_BLOCK,
+    chunk_rows: int = DENSE_FP8_CHUNK_ROWS,
 ) -> tuple[_NdArray, _NdArray, float]:
     """Quantize a 2D BF16 weight `[N, K]` into block-`[128, 128]` native Gaudi 2 FP8_143 + F32 scales.
 
     Returns `(w_fp8_u8[N, K], weight_scale_inv_f32[ceil(N/blk), ceil(K/blk)], worst_block_cosine)`.
+    Blocks are independent, so tall weights run `chunk_rows` rows at a time (same codes and scales) and the
+    FP32/FP64 temporaries stay bounded (about 60 bytes an element unchunked: 100 GB for a 262K vocab head).
     """
     np = _require_numpy()
+    if w_bf16_u16.ndim == 2 and chunk_rows > 0 and w_bf16_u16.shape[0] > chunk_rows:
+        _require(chunk_rows % block_size == 0, f"chunk_rows={chunk_rows} must be a multiple of block {block_size}")
+        parts = [
+            quantize_bf16_to_g2_fp8_143_block128(w_bf16_u16[r:r + chunk_rows], block_size, 0)
+            for r in range(0, w_bf16_u16.shape[0], chunk_rows)
+        ]
+        return (
+            np.concatenate([p[0] for p in parts], axis=0),
+            np.concatenate([p[1] for p in parts], axis=0),
+            min(p[2] for p in parts),
+        )
     _, _, g2_f32_lut = _get_fp8_np_luts(np)
     if w_bf16_u16.ndim != 2:
         raise ValueError(f"Expected 2D BF16 weight, got shape {w_bf16_u16.shape}")
@@ -497,14 +542,70 @@ def quantize_bf16_to_g2_fp8_143_block128(
     return w_fp8, scale_le, worst_cos
 
 
+def quantize_bf16_to_g2_fp8_143_rows(
+    w_bf16_u16: _NdArray,
+    group_rows: int = 1,
+    chunk_rows: int = DENSE_FP8_CHUNK_ROWS,
+) -> tuple[_NdArray, _NdArray, float]:
+    """Quantize a 2D BF16 weight `[N, K]` to native Gaudi 2 FP8_143 with one F32 scale per `group_rows` output
+    rows over all of K (1 = per output channel, 128 = per 128 output rows).
+
+    Returns `(w_fp8_u8[N, K], scale_f32[ceil(N/group), 1], worst_group_cosine)`; runs `chunk_rows` rows at a time.
+    """
+    np = _require_numpy()
+    _, _, g2_f32_lut = _get_fp8_np_luts(np)
+    if w_bf16_u16.ndim != 2:
+        raise ValueError(f"Expected 2D BF16 weight, got shape {w_bf16_u16.shape}")
+    _require(group_rows > 0 and chunk_rows % group_rows == 0, f"chunk_rows={chunk_rows} must be a multiple of group_rows={group_rows}")
+    rows, cols = w_bf16_u16.shape
+    codes = np.empty((rows, cols), dtype=np.uint8)
+    scales: list[Any] = []
+    worst = 1.0
+    for r0 in range(0, rows, chunk_rows):
+        part = (w_bf16_u16[r0:r0 + chunk_rows].astype(np.uint32) << np.uint32(16)).view(np.float32)
+        n = part.shape[0]
+        ng = (n + group_rows - 1) // group_rows
+        pad = np.pad(part, ((0, ng * group_rows - n), (0, 0))) if ng * group_rows != n else part
+        grp = pad.reshape(ng, group_rows * cols)
+        fin = np.where(np.isfinite(grp), grp, np.float32(0.0))
+        amax = np.abs(fin).max(axis=1)
+        scale = np.where(amax > 0, amax / np.float32(G2_FP8_143_MAX), np.float32(1.0)).astype(np.float32)
+        q = f32_to_g2_fp8_143_rhne(grp * (np.float32(1.0) / scale)[:, None])
+        deq = g2_f32_lut[q].astype(np.float64) * scale[:, None]
+        a64 = fin.astype(np.float64)
+        den = np.sqrt((a64 * a64).sum(axis=1) * (deq * deq).sum(axis=1))
+        nz = den > 0
+        if bool(nz.any()):
+            worst = min(worst, float(((a64 * deq).sum(axis=1)[nz] / den[nz]).min()))
+        codes[r0:r0 + n] = q.reshape(ng * group_rows, cols)[:n]
+        scales.append(scale)
+    return codes, np.ascontiguousarray(np.concatenate(scales).astype(np.dtype("<f4"))[:, None]), worst
+
+
+def _quantize_dense_item(item: dict[str, Any], w_u16: _NdArray) -> tuple[_NdArray, _NdArray, float]:
+    """The planned scale form of one weight (block 128 x 128 unless the plan set a row group)."""
+    group = item.get("quant_row_group")
+    if group is None:
+        return quantize_bf16_to_g2_fp8_143_block128(w_u16, DENSE_FP8_BLOCK)
+    return quantize_bf16_to_g2_fp8_143_rows(w_u16, int(group))
+
+
 def is_dense_fp8_eligible(
     name: str,
     dtype: str,
     shape: list[int],
     existing_scales: set[str],
     quant_lm_head: bool = False,
+    quant_dense_decoder: bool = False,
+    quant_dense_patterns: tuple[str, ...] | list[str] = (),
 ) -> bool:
-    """Return True iff tensor is an eligible 2D BF16 dense projection for `--quant-dense-fp8`."""
+    """Return True iff tensor is an eligible 2D BF16 dense projection for `--quant-dense-fp8`.
+
+    `quant_dense_decoder` adds the dense (non-expert) FFN `mlp.{gate,up,down}_proj` / `mlp.gate_up_proj` of
+    dense decoders, where the FFN is most of the weight bytes, and a separate attention output gate
+    `self_attn.gate_proj`; off, those stay BF16 as before. `quant_dense_patterns` adds the matrices whose name holds
+    one of them, for a checkpoint with projections of its own names.
+    """
     if dtype != "BF16" or len(shape) != 2:
         return False
     if shape[0] < DENSE_FP8_MIN_DIM or shape[1] < DENSE_FP8_MIN_DIM:
@@ -533,7 +634,9 @@ def is_dense_fp8_eligible(
         or "input_mix_weight_" in low
     ):
         return True
-    return False
+    if any(p.lower() in low for p in quant_dense_patterns):
+        return True
+    return bool(quant_dense_decoder and _DENSE_DECODER_RE.search(low))
 
 
 def is_routed_moe_weight_name(name: str, ndim: int) -> bool:
@@ -567,13 +670,56 @@ def synthetic_scale_name_for(weight_name: str) -> str:
     return weight_name + ".weight_scale_inv"
 
 
-def _can_shard_with_block128(item: dict[str, Any], world_size: int, block_size: int = DENSE_FP8_BLOCK) -> bool:
+def _is_ragged_row_shard(item: dict[str, Any], world_size: int, block_size: int = DENSE_FP8_BLOCK) -> bool:
+    """Output-row shard whose per-rank rows are not a whole number of blocks (e.g. a 202,048 vocab head on
+    4 ranks = 50,512 rows): each rank then quantizes its own rows with a short last block."""
+    rows = int(item["shape"][0])
+    return (
+        world_size > 1 and item["mode"] == "shard" and item["axis"] == 0
+        and rows % world_size == 0 and (rows // world_size) % block_size != 0
+    )
+
+
+DENSE_SCALE_FORMS = ("block128", "per_channel", "per_nblk128")
+DENSE_SCALE_ROW_GROUP = {"per_channel": 1, "per_nblk128": DENSE_FP8_BLOCK}
+
+
+def _dense_scale_grid(item: dict[str, Any], world_size: int, form: str) -> tuple[int, int, int]:
+    """Global scale shape `(rows, cols)` of a quantized weight and the divisor of its fused splits.
+
+    `block128`: one scale a 128 x 128 block. `per_channel` / `per_nblk128`: one scale an output row / 128 output
+    rows over all of K, as the matrix engine applies it; a K-split (row-parallel) weight then gets one scale
+    column a rank (each rank quantizes its own K slice), global `[rows, world]`, sharded on axis 1 like the weight.
+    Output-row shards whose rank rows are not whole 128 blocks get a rank-local block grid.
+    """
+    rows, cols = int(item["shape"][0]), int(item["shape"][1])
+    blk = DENSE_FP8_BLOCK
+    ragged = _is_ragged_row_shard(item, world_size, blk)
+    if form == "block128":
+        nr = world_size * ((rows // world_size + blk - 1) // blk) if ragged else (rows + blk - 1) // blk
+        return nr, (cols + blk - 1) // blk, blk
+    if form not in DENSE_SCALE_ROW_GROUP:
+        raise ValueError(f"dense FP8 scale form {form!r} unknown; use one of {', '.join(DENSE_SCALE_FORMS)}")
+    group = DENSE_SCALE_ROW_GROUP[form]
+    k_split = world_size > 1 and item["mode"] == "shard" and item["axis"] == 1
+    if ragged:
+        nr = world_size * ((rows // world_size + group - 1) // group)
+    else:
+        nr = (rows + group - 1) // group
+    return nr, (world_size if k_split else 1), group
+
+
+def _can_shard_with_block128(
+    item: dict[str, Any], world_size: int, block_size: int = DENSE_FP8_BLOCK, ragged_rows: bool = False,
+) -> bool:
     if world_size <= 1:
         return True
     mode = item["mode"]
     axis = item["axis"]
     shape = item["shape"]
     if mode in ("rep", "ep_expert"):
+        return True
+    if ragged_rows and _is_ragged_row_shard(item, world_size, block_size):
         return True
     if mode == "shard":
         return shape[axis] % block_size == 0 and (shape[axis] // world_size) % block_size == 0
@@ -1651,6 +1797,9 @@ def apply_pack_transforms(
     quant_dense_fp8: bool = False,
     quant_lm_head: bool = False,
     upcast_gdn_params: bool = False,
+    quant_dense_decoder: bool = False,
+    dense_fp8_scale: str = "block128",
+    quant_dense_patterns: tuple[str, ...] | list[str] = (),
 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
     """Annotate and reorder `hbm_plan` for optional fast-pack upgrades (no-op when all flags False)."""
     if not (ocp_to_g2_fp8 or pretranspose_moe_n_fast or quant_dense_fp8 or upcast_gdn_params):
@@ -1670,19 +1819,26 @@ def apply_pack_transforms(
         new_scales: list[dict[str, Any]] = []
         for it in plan:
             if not is_dense_fp8_eligible(
-                it["name"], it["dtype"], it["shape"], existing_scales, quant_lm_head=quant_lm_head
+                it["name"], it["dtype"], it["shape"], existing_scales, quant_lm_head=quant_lm_head,
+                quant_dense_decoder=quant_dense_decoder, quant_dense_patterns=quant_dense_patterns,
             ):
                 continue
-            if not _can_shard_with_block128(it, world_size, DENSE_FP8_BLOCK):
+            if not _can_shard_with_block128(it, world_size, DENSE_FP8_BLOCK, ragged_rows=quant_dense_decoder):
                 skipped_misaligned.append(it["name"])
                 continue
             rows, cols = int(it["shape"][0]), int(it["shape"][1])
-            nr = (rows + DENSE_FP8_BLOCK - 1) // DENSE_FP8_BLOCK
-            nc = (cols + DENSE_FP8_BLOCK - 1) // DENSE_FP8_BLOCK
+            nr, nc, split_div = _dense_scale_grid(it, world_size, dense_fp8_scale)
             sc_name = synthetic_scale_name_for(it["name"])
             it["quant_to_fp8_143"] = True
             it["quant_scale_name"] = sc_name
             it["out_dtype"] = "F8_E4M3"
+            if dense_fp8_scale != "block128":
+                it["quant_row_group"] = DENSE_SCALE_ROW_GROUP[dense_fp8_scale]
+                local_rows = rows // world_size if it["mode"] == "shard" and it["axis"] == 0 else rows
+                if quant_dense_decoder and dense_fp8_scale == "per_nblk128" and local_rows % DENSE_FP8_BLOCK:
+                    # each rank's rows padded with zero codes to whole 128 blocks (the head: 202,048 real rows
+                    # -> 202,112 on 1 card, 4 x 50,560 on 4); the TOC keeps "real_rows" for the logits mask
+                    it["pad_rows_block"] = DENSE_FP8_BLOCK
 
             sc_item: dict[str, Any] = {
                 "name": sc_name,
@@ -1696,7 +1852,7 @@ def apply_pack_transforms(
                 "synthetic_scale_for": it["name"],
             }
             if "fused_splits" in it:
-                sc_item["fused_splits"] = [s // DENSE_FP8_BLOCK for s in it["fused_splits"]]
+                sc_item["fused_splits"] = [s // split_div for s in it["fused_splits"]]
             if "kv_heads" in it:
                 sc_item["kv_heads"] = it["kv_heads"]
             new_scales.append(sc_item)
@@ -1712,6 +1868,7 @@ def apply_pack_transforms(
         plan.sort(key=lambda x: (1 if is_fp8_scale_tensor(x["name"]) else 0, _natural_key(x["name"])))
         meta["quant_dense_fp8_plan"] = {
             "quant_lm_head": bool(quant_lm_head),
+            "quant_dense_decoder": bool(quant_dense_decoder),  # in-memory plan only; the manifest adds it when on
             "quantized_tensors": sorted(quantized_names, key=_natural_key),
             "skipped_misaligned_tensors": sorted(skipped_misaligned, key=_natural_key),
             "bf16_bytes_before": bf16_bytes_before,
@@ -2087,6 +2244,13 @@ def pack_single_rank(
         shape, out_global_shape, out_axis = _transform_shape_and_axis(
             raw_shape, global_shape, toc_axis, tmode
         )
+        real_rows = 0
+        if item.get("pad_rows_block"):
+            blk = int(item["pad_rows_block"])
+            real_rows = int(shape[0])
+            shape = [-(-real_rows // blk) * blk, *shape[1:]]
+            parts = global_shape[0] // real_rows  # 1 when the rank holds all rows, world on an output-row split
+            out_global_shape = [parts * shape[0], *out_global_shape[1:]]
         numel = math.prod(shape) if shape else 1
         nbytes = numel * dtype_bytes(out_dtype)
 
@@ -2107,6 +2271,8 @@ def pack_single_rank(
         }
         if local_splits is not None:
             entry["fused_splits"] = local_splits
+        if real_rows:
+            entry["real_rows"] = real_rows
         if tmode == "moe_n_fastest":
             entry["layout"] = "n_fastest"
         elif tmode == "conv1d_channel_fastest":
@@ -2279,7 +2445,10 @@ def pack_single_rank(
                         sname = str(item["quant_scale_name"])
                         w_buf = _read_local_slice_bytes(open_files, item, raw_nbytes, rank, world_size)
                         w_u16 = np.frombuffer(w_buf, dtype=np.dtype("<u2")).reshape(raw_shape)
-                        w_fp8, sc_f32, wcos = quantize_bf16_to_g2_fp8_143_block128(w_u16, DENSE_FP8_BLOCK)
+                        w_fp8, sc_f32, wcos = _quantize_dense_item(item, w_u16)
+                        if item.get("pad_rows_block"):  # zero codes up to whole blocks (scale rows already ceil)
+                            extra_rows = int(entry["shape"][0]) - int(w_fp8.shape[0])
+                            w_fp8 = np.concatenate([w_fp8, np.zeros((extra_rows, w_fp8.shape[1]), np.uint8)], axis=0)
                         computed_scales[sname] = sc_f32
                         quant_ran = True
                         if wcos < quant_worst_cos:
@@ -2295,7 +2464,7 @@ def pack_single_rank(
                             _require(p_local is not None, 'p_local is not None')
                             w_buf = _read_local_slice_bytes(open_files, p_item, p_local[1], rank, world_size)
                             w_u16 = np.frombuffer(w_buf, dtype=np.dtype("<u2")).reshape(p_local[0])
-                            _, sc_f32, _ = quantize_bf16_to_g2_fp8_143_block128(w_u16, DENSE_FP8_BLOCK)
+                            _, sc_f32, _ = _quantize_dense_item(p_item, w_u16)
                             arr = sc_f32
                     elif tmode == "dsv41_fp8_block_to_bf16":  # dsv41 hook: wo_a as convert.py's exact BF16
                         import banz_dsv41_pack  # dsv41
@@ -3704,6 +3873,9 @@ def execute_pack(
     quant_dense_fp8: bool = False,
     quant_lm_head: bool = False,
     upcast_gdn_params: bool = False,
+    quant_dense_decoder: bool = False,
+    dense_fp8_scale: str = "block128",
+    quant_dense_patterns: list[str] | None = None,
 ) -> int:
     t0 = time.monotonic()
     spec: dict[str, Any] | None = None
@@ -3712,7 +3884,7 @@ def execute_pack(
     effective_ep = resolve_ep_flag(spec, ep)
     if isinstance(spec, dict) and "deepseek_v41" in spec:  # dsv41 hook: other models' transforms do not apply
         import banz_dsv41_pack  # dsv41
-        banz_dsv41_pack.refuse_foreign_transforms(spec, ocp_to_g2_fp8=ocp_to_g2_fp8, pretranspose_moe_n_fast=pretranspose_moe_n_fast, quant_dense_fp8=quant_dense_fp8, quant_lm_head=quant_lm_head, upcast_gdn_params=upcast_gdn_params)
+        banz_dsv41_pack.refuse_foreign_transforms(spec, ocp_to_g2_fp8=ocp_to_g2_fp8, pretranspose_moe_n_fast=pretranspose_moe_n_fast, quant_dense_fp8=quant_dense_fp8, quant_lm_head=quant_lm_head, upcast_gdn_params=upcast_gdn_params, quant_dense_decoder=quant_dense_decoder)
 
     cfg, tensors = scan_model(model_dir)
     if max_layers >= 0:
@@ -3732,6 +3904,9 @@ def execute_pack(
         quant_dense_fp8=quant_dense_fp8,
         quant_lm_head=quant_lm_head,
         upcast_gdn_params=upcast_gdn_params,
+        quant_dense_decoder=quant_dense_decoder,
+        dense_fp8_scale=dense_fp8_scale,
+        quant_dense_patterns=quant_dense_patterns or [],
     )
 
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -3854,6 +4029,13 @@ def execute_pack(
             "bytes_saved": max(0, b_before - b_after),
             "worst_block_cosine": round(min(quant_worst_vals), 8) if quant_worst_vals else 1.0,
         }
+        if qp.get("quant_dense_decoder"):  # key only when on, so packs without the switch keep their manifest bytes
+            manifest["quant_dense_fp8"]["quant_dense_decoder"] = True
+        if quant_dense_patterns:
+            manifest["quant_dense_fp8"]["quant_dense_patterns"] = list(quant_dense_patterns)
+        if dense_fp8_scale != "block128":  # row forms: one scale an output row (or 128), shape [rows, 1 or world]
+            manifest["quant_dense_fp8"]["scale_form"] = dense_fp8_scale
+            manifest["quant_dense_fp8"]["block_size"] = [DENSE_SCALE_ROW_GROUP[dense_fp8_scale], "K"]
 
     manifest_path = out_dir / "manifest.json"
     atomic_write_bytes(manifest_path, json.dumps(manifest, indent=2).encode("utf-8"))
@@ -3885,8 +4067,8 @@ def execute_pack(
 
 def default_selftest_dir() -> Path:
     if os.name == "nt":
-        return Path("C:/AI Test/Gemini Test/Temporary/banz_pack_selftest")
-    return Path("/mnt/data2/Deletable Test/gemini/banz_pack_selftest")
+        return Path("./build/scratch")
+    return Path("/opt/banz-work")
 
 
 def main() -> int:
@@ -3939,6 +4121,23 @@ def main() -> int:
         action="store_true",
         help="Include lm_head.weight when --quant-dense-fp8 is set",
     )
+    ap.add_argument(
+        "--quant-dense-decoder",
+        action="store_true",
+        help="With --quant-dense-fp8: also the dense FFN mlp.{gate,up,down}_proj / mlp.gate_up_proj, the attention "
+             "output gate self_attn.gate_proj, and output-row shards whose rank rows are not whole 128 blocks "
+             "(e.g. the output head on 2 or 4 ranks: rank-local scale grid)",
+    )
+    ap.add_argument("--quant-dense-pattern", action="append", default=[],
+                    help="With --quant-dense-fp8: also each 2D BF16 matrix whose name holds this text (repeatable)")
+    ap.add_argument(
+        "--dense-fp8-scale",
+        choices=DENSE_SCALE_FORMS,
+        default="block128",
+        help="Scale form of --quant-dense-fp8: block128 (one scale a 128 x 128 block, default), per_channel (one a "
+             "output row over all K) or per_nblk128 (one a 128 output rows); row forms give K-split weights one "
+             "scale column a rank",
+    )
     ap.add_argument("--verify", default="", help="Verify an existing packed .bnzw directory (ranks + engram host table)")
     ap.add_argument("--verify-c2-broadcast", type=Path, help="Check every routed scale before using C2 decode kernels")
     ap.add_argument("--fnv1a", action="store_true", help="Also compute sample_fnv1a alongside full zlib.crc32 during --verify")
@@ -3976,6 +4175,12 @@ def main() -> int:
 
     if args.quant_lm_head and not args.quant_dense_fp8:
         ap.error("--quant-lm-head requires --quant-dense-fp8")
+    if args.quant_dense_pattern and not args.quant_dense_fp8:
+        ap.error("--quant-dense-pattern requires --quant-dense-fp8")
+    if args.quant_dense_decoder and not args.quant_dense_fp8:
+        ap.error("--quant-dense-decoder requires --quant-dense-fp8")
+    if args.dense_fp8_scale != "block128" and not args.quant_dense_fp8:
+        ap.error("--dense-fp8-scale requires --quant-dense-fp8")
 
     if args.pack and not args.out:
         ap.error("--pack requires --out <dir>")
@@ -4072,6 +4277,9 @@ def main() -> int:
         quant_dense_fp8=args.quant_dense_fp8,
         quant_lm_head=args.quant_lm_head,
         upcast_gdn_params=args.upcast_gdn_params,
+        quant_dense_decoder=args.quant_dense_decoder,
+        dense_fp8_scale=args.dense_fp8_scale,
+        quant_dense_patterns=args.quant_dense_pattern,
     )
 
 

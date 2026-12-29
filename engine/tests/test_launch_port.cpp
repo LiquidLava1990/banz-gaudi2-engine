@@ -105,6 +105,7 @@ bool compile_spec(const std::string& models, const SpecCase& sc, ge::LayerGraph&
     opts.mode               = ge::TurboMode::Tier1Synthetic2Layer;
     opts.batch_rows         = 32u;
     opts.context_len        = 4096u;
+    opts.plan_only          = true;  // the port records launches, no card runs them
     ge::CompileVerificationReport rep{};
     const bool ok = ge::LayerGraph::compile(spec, opts, graph, &rep) && rep.ok;
     check(ok, std::string("compile ") + sc.file + (rep.errors.empty() ? "" : ": " + rep.errors.front()));

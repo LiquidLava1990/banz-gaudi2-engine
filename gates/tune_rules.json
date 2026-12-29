@@ -1,0 +1,12 @@
+{
+  "schema": "banz.tune_rules/1",
+  "note": "Limits of the forge tuner (tools/banz_forge_tune_judge.py), fixed before any run. Percent of the base mean. A switch wins when its mean gain over the counts is above noise_factor times the base noise (spread of the base runs, at least min_noise_pct) and at least min_gain_pct, no count falls more than its own noise plus count_loss_pct, and the median first token does not grow more than the first token noise plus ttft_limit_pct.",
+  "min_noise_pct": 1.0,
+  "noise_factor": 1.0,
+  "min_gain_pct": 1.0,
+  "count_loss_pct": 2.0,
+  "ttft_min_noise_pct": 2.0,
+  "ttft_limit_pct": 5.0,
+  "group_adds_up_share": 0.8,
+  "group_note": "Groups first (tools/banz_forge_tune_groups.py): a winning group whose gain reaches group_adds_up_share of the sum of its parts' expected gains (expected_pct in the register, 0 when unknown) keeps every part unproven alone; otherwise each part gets one leave one out arm."
+}

@@ -441,12 +441,6 @@ struct EightEdmaTransferPlan {
                    : 0.0;
     }
 
-    [[nodiscard]] static constexpr uint32_t select_live_engine_count(const EightEdmaConfig& cfg) noexcept {
-        const bool eligible = !cfg.hcl_scaleup_nic_active &&
-                              (cfg.world_size == 1u || cfg.using_fast_ar_shm);
-        return (eligible && kEightEdmaSiliconValidated) ? kTotalReclaimEdmaCount : kComputeEdmaCount;
-    }
-
     // Builds an exact 128B-aligned strictly disjoint transfer plan with ZERO bytes overrun
     // and ZERO bytes overlapped across engines. Fails closed on invalid/unaligned/null inputs
     // or when 8-EDMA network engines are active with `nic_sob_addr_lsb == 0`.
@@ -611,7 +605,7 @@ struct DualStreamDagNode {
     ::ge::VirtSobIds      wait_vsob_ids{};
     std::vector<uint32_t> deps;
     bool                  explicit_sync_barrier = false;
-    // Opus Delta Re-Vet N-2: optional producer signal ordinal/slot (0 = auto-compute 1-based ordinal).
+    // Review Delta Re-Vet N-2: optional producer signal ordinal/slot (0 = auto-compute 1-based ordinal).
     uint32_t              prod_signal_ordinal   = 0u;
     uint16_t              prod_sob_slot_idx     = 0u;
     uint16_t              prod_sob_threshold    = 0u;
@@ -711,19 +705,6 @@ public:
     explicit DualStreamMonotonicSobPlanner(const DualStreamSobProbeConfig& cfg = {}) noexcept
         : cfg_(cfg) {}
 
-    [[nodiscard]] bool is_probe_enabled() const noexcept {
-        return cfg_.enable_monotonic_sob_probe || kDualStreamSobSiliconValidated;
-    }
-
-    // Resets shared monotonic cursors ONLY when an explicit epoch drain barrier releases the SO set.
-    [[nodiscard]] bool reset_at_epoch_barrier(bool epoch_drained) noexcept {
-        if (!epoch_drained) return false;
-        tpc_slot_ = 0u; tpc_thresh_ = 0u; tpc_ord_ = 0u;
-        mme_pair_ = 0u; mme_thresh_ = 0u; mme_ord_ = 0u;
-        edma_sub_ = 0u; edma_thresh_ = 0u; edma_ord_ = 0u;
-        return true;
-    }
-
     [[nodiscard]] std::optional<MonotonicSobToken> record_tpc_producer(
         uint8_t lane_id, uint32_t num_tpc_engines, uint16_t sig_inc_value) noexcept {
         const auto units_opt = compute_tpc_vsob_threshold_units(num_tpc_engines, sig_inc_value);
@@ -765,27 +746,6 @@ public:
         tok.threshold      = mme_thresh_;
         tok.raw_vsob       = ::ge::pack_mme_virt_sob(mme_thresh_, static_cast<uint8_t>(mme_pair_));
         tok.global_ordinal = mme_ord_;
-        return tok;
-    }
-
-    [[nodiscard]] std::optional<MonotonicSobToken> record_edma_producer(
-        uint8_t lane_id, uint16_t sig_inc_value = 1u) noexcept {
-        if (sig_inc_value == 0u || sig_inc_value > kMaxEdmaVirtSobThreshold) return std::nullopt;
-        if (static_cast<uint32_t>(edma_thresh_) + sig_inc_value > kMaxEdmaVirtSobThreshold) {
-            if (edma_sub_ >= 1u) return std::nullopt;
-            ++edma_sub_;
-            edma_thresh_ = sig_inc_value;
-        } else {
-            edma_thresh_ = static_cast<uint16_t>(edma_thresh_ + sig_inc_value);
-        }
-        edma_ord_ += sig_inc_value;
-        MonotonicSobToken tok{};
-        tok.lane_id        = lane_id;
-        tok.vsob_bit       = ::ge::kVirtSobBitEdma;
-        tok.sob_slot       = edma_sub_;
-        tok.threshold      = edma_thresh_;
-        tok.raw_vsob       = ::ge::pack_edma_virt_sob(edma_thresh_, static_cast<uint8_t>(edma_sub_));
-        tok.global_ordinal = edma_ord_;
         return tok;
     }
 
@@ -1232,7 +1192,7 @@ struct ChainedOpRecord {
     std::vector<uint32_t> deps;
     bool                  explicit_sync_barrier = false;
     bool                  dual_output_mme       = false;
-    // Opus Delta Re-Vet N-2: cumulative producer signal ordinal within (engine_group, lane_parity).
+    // Review Delta Re-Vet N-2: cumulative producer signal ordinal within (engine_group, lane_parity).
     uint32_t              prod_signal_ordinal   = 0u;
     uint16_t              prod_sob_slot_idx     = 0u;
     uint16_t              prod_sob_threshold    = 0u;
@@ -1342,28 +1302,12 @@ struct ChainedStepImage {
 
     [[nodiscard]] bool valid() const noexcept { return valid_flag; }
 
-    [[nodiscard]] std::span<const uint8_t> dynamic_ecb() const noexcept {
-        if (!valid_flag ||
-            static_cast<uint64_t>(dynamic_ecb_offset) + dynamic_ecb_size > hbm_image.size()) {
-            return {};
-        }
-        return std::span<const uint8_t>(hbm_image.data() + dynamic_ecb_offset, dynamic_ecb_size);
-    }
-
     [[nodiscard]] std::span<const uint8_t> static_ecb() const noexcept {
         if (!valid_flag ||
             static_cast<uint64_t>(static_ecb_offset) + static_ecb_size > hbm_image.size()) {
             return {};
         }
         return std::span<const uint8_t>(hbm_image.data() + static_ecb_offset, static_ecb_size);
-    }
-
-    [[nodiscard]] std::span<const uint8_t> payload_blob() const noexcept {
-        if (!valid_flag ||
-            static_cast<uint64_t>(payload_offset) + payload_size > hbm_image.size()) {
-            return {};
-        }
-        return std::span<const uint8_t>(hbm_image.data() + payload_offset, payload_size);
     }
 
     // Fail-closed anti-stale hot-swap verification (P1-T1-4).
@@ -1573,9 +1517,6 @@ public:
     [[nodiscard]] bool valid() const noexcept { return valid_; }
     [[nodiscard]] bool is_in_flight(uint8_t flight_slot) const noexcept {
         return flight_slot < kSlots && in_flight_[flight_slot];
-    }
-    [[nodiscard]] uint64_t active_step_id(uint8_t flight_slot) const noexcept {
-        return (flight_slot < kSlots) ? step_id_[flight_slot] : 0ull;
     }
 
     [[nodiscard]] const ChainedStepImage* slot_image(uint8_t flight_slot) const noexcept {

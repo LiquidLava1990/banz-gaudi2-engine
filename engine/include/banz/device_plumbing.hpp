@@ -21,6 +21,8 @@ struct HlThunkApiTable {
     void* hlthunk_host_memory_map = nullptr;
     void* hlthunk_host_memory_map_flags = nullptr;
     void* hlthunk_memory_unmap = nullptr;
+    // Card open idle check; not counted in kTotalSymbols: without it a card open with the check on is refused.
+    void* hlthunk_get_busy_engines_mask = nullptr;
 
     uint32_t resolved_count = 0;
     static constexpr uint32_t kTotalSymbols = 10;

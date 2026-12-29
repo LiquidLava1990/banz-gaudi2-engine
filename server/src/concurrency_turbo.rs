@@ -145,9 +145,9 @@ impl TpTier {
                 tp_size: 2,
                 nominal_min_c: 1,
                 nominal_max_c: 6,
-                burst_max_c: 12,
+                burst_max_c: 16,
                 nominal_cutoff: BatchCutoffLadder::custom(2, 4, 7),
-                burst_cutoff: BatchCutoffLadder::custom(3, 6, 12),
+                burst_cutoff: BatchCutoffLadder::custom(3, 6, 16),
             },
             TpTier::Tp4 => TpTierConcurrencyPreset {
                 tier: self,
@@ -3050,10 +3050,10 @@ mod tests {
 
     #[test]
     fn test_selective_mtp_tp_tier_presets_and_budget_exceeded_p2_10_p2_12() {
-        // Pass-7 Wave 2 #5 TP concurrency matrix: TP1 (C1-4/32), TP2 (C1-6/12), TP4 (C1-9/32), TP8 (C1-16/32).
+        // Pass-7 Wave 2 #5 TP concurrency matrix: TP1 (C1-4/32), TP2 (C1-6/16), TP4 (C1-9/32), TP8 (C1-16/32).
         for &(tier, tp_sz, nom_max, burst_max) in &[
             (TpTier::Tp1, 1usize, 4usize, 32usize),
-            (TpTier::Tp2, 2, 6, 12),
+            (TpTier::Tp2, 2, 6, 16),
             (TpTier::Tp4, 4, 9, 32),
             (TpTier::Tp8, 8, 16, 32),
         ] {
@@ -3999,7 +3999,7 @@ mod tests {
     fn r4_01_tp_tier_max_batch_unlocks_qwen4_b32_b64_and_glm_c16_c24_preserving_defaults() {
         // Default presets stay completely unchanged when max_batch is None.
         assert_eq!(TpTier::Tp1.preset_with_max_batch(None).unwrap().burst_max_c, 32);
-        assert_eq!(TpTier::Tp2.preset_with_max_batch(None).unwrap().burst_max_c, 12);
+        assert_eq!(TpTier::Tp2.preset_with_max_batch(None).unwrap().burst_max_c, 16);
         assert_eq!(TpTier::Tp4.preset_with_max_batch(None).unwrap().burst_max_c, 32);
         assert_eq!(TpTier::Tp8.preset_with_max_batch(None).unwrap().burst_max_c, 32);
 

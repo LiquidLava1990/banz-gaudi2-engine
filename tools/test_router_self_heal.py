@@ -41,6 +41,8 @@ class FakeCopy:
             head = await reader.readuntil(b"\r\n\r\n")
             if b" /ready " in head:
                 writer.write(b"HTTP/1.1 %d X\r\nContent-Length: 0\r\n\r\n" % (200 if self.ready else 503))
+            elif b" /v1/models " in head:
+                writer.write(b"HTTP/1.1 404 X\r\nContent-Length: 0\r\n\r\n")
             else:
                 self.chats += 1
                 await self._chat(writer)
@@ -154,11 +156,11 @@ def test_health_loop_survives_a_failing_round() -> None:
 
             async def flaky(**_kw: object) -> int:
                 rounds.append(1)
-                raise RuntimeError("boom")
+                raise (RuntimeError, TypeError)[len(rounds) % 2]("boom")
 
             router.probe_all_once = flaky  # type: ignore[method-assign]
             await asyncio.sleep(0.6)
-            assert len(rounds) >= 2
+            assert len(rounds) >= 3
             await router.stop()
     asyncio.run(run())
 

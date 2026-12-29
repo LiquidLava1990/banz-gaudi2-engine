@@ -1,7 +1,7 @@
 // Host test for banz::spec::WriteStepStats: per path step, lane, row, guess, token and time totals, at Qwen sizes
 // (one DFlash2 chat verifying 7 guesses beside 4 plain lanes) and DeepSeek V4.1 Flash TP8 sizes (16 lanes verifying
 // 3 MTP guesses each, 64 rows). No card needed.
-#include "banz/spec_write_stats.hpp"
+#include "banz/core/drafts/spec_write_stats.hpp"
 
 #include <cstdio>
 #include <cstring>

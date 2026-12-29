@@ -1,0 +1,25 @@
+# CTest script: runs the old runner and banz_engine with the same arguments (stdin empty) and passes when their
+# stdout bytes are equal. -DOLD=<runner> -DENGINE=<banz_engine> -DARGS=<;-list> -DOUT=<prefix> -DWORKDIR=<dir>
+foreach(var OLD ENGINE ARGS OUT WORKDIR)
+    if(NOT DEFINED ${var})
+        message(FATAL_ERROR "wp3_dry_compare: -D${var}= is required")
+    endif()
+endforeach()
+string(REPLACE "|" ";" args "${ARGS}")
+execute_process(COMMAND ${OLD} ${args} WORKING_DIRECTORY ${WORKDIR} INPUT_FILE /dev/null
+                OUTPUT_FILE ${OUT}.old.out ERROR_FILE ${OUT}.old.err RESULT_VARIABLE old_rc)
+execute_process(COMMAND ${ENGINE} ${args} WORKING_DIRECTORY ${WORKDIR} INPUT_FILE /dev/null
+                OUTPUT_FILE ${OUT}.engine.out ERROR_FILE ${OUT}.engine.err RESULT_VARIABLE engine_rc)
+file(READ ${OUT}.old.out old_text)
+file(READ ${OUT}.engine.out engine_text)
+string(LENGTH "${old_text}" old_len)
+if(NOT old_rc STREQUAL engine_rc)
+    message(FATAL_ERROR "exit codes differ: old ${old_rc}, banz_engine ${engine_rc} (${OUT}.*.err)")
+endif()
+if(old_len EQUAL 0)
+    message(FATAL_ERROR "the old runner printed nothing (exit ${old_rc}, ${OUT}.old.err)")
+endif()
+if(NOT old_text STREQUAL engine_text)
+    message(FATAL_ERROR "stdout differs: ${OUT}.old.out against ${OUT}.engine.out")
+endif()
+message(STATUS "equal stdout, ${old_len} bytes, exit ${old_rc}")

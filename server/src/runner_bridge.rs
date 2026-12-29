@@ -35,8 +35,9 @@ use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore, mpsc, oneshot};
 use crate::short_tail_batch::{CoalesceDecision, ShortTailBatchPolicy, ShortTailRequestMeta};
 use crate::vocab_bitmask::VocabBitmaskMetadata;
 
-/// Default `--max-repeat-window` guarding against degenerate infinite repetition loops (`0` disables).
-pub const DEFAULT_MAX_REPEAT_WINDOW: usize = 64;
+/// Default `--max-repeat-window`: 0, no repetition loop guard. The guard alters answers, so a model's start
+/// settings switch it on (`--max-repeat-window <window>`).
+pub const DEFAULT_MAX_REPEAT_WINDOW: usize = 0;
 
 /// Default runner cold-startup timeout in seconds before `{"event":"ready"}` (`300s`).
 pub const DEFAULT_RUNNER_STARTUP_TIMEOUT_SECS: u64 = 300;
@@ -151,6 +152,34 @@ pub struct RunnerProtocolCaps {
     /// True only when the runner advances grammar/tool-call bitmasks per token step instead of
     /// applying a single static initial `vocab_bitmask` on every decode step (Bug #8: default `false`).
     pub per_step_vocab_bitmask: bool,
+    /// True when the runner holds a chat to the answer format of its `guided` field (`resin_http::guided`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub guided_json: bool,
+    /// Chats the server may send beyond `max_slots` (`queue_room` of the ready line): a runner whose hold rule keeps
+    /// queued chats aside names it; `send_limit` caps it at `max_inflight`; `0` (absent) keeps today's limit and caps.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub queue_room: usize,
+}
+
+fn is_zero(v: &usize) -> bool {
+    *v == 0
+}
+
+/// The ready line's `queue_room`; absent or malformed is `0`.
+fn parse_queue_room(raw: Option<u64>) -> usize {
+    raw.and_then(|v| usize::try_from(v).ok()).unwrap_or(0)
+}
+
+/// The error of a waiting chat ended because the engine made no progress for `slot_wait_timeout`, in the server's
+/// queue or in the runner's (owner rule: slower is fine, refusing or cutting short is not).
+fn no_progress_message(limit: Duration) -> String {
+    format!("runner slot gate: the engine made no progress for {} s", limit.as_secs_f64())
+}
+
+/// Epoch ms from which a waiting chat's wait limit counts: the later of its submit and the engine's last progress
+/// (a token of any chat or a prompt piece read; a queued heartbeat is no progress).
+fn wait_anchor_ms(submitted_ms: u64, engine_progress_ms: u64) -> u64 {
+    submitted_ms.max(engine_progress_ms)
 }
 
 impl Default for RunnerProtocolCaps {
@@ -169,6 +198,21 @@ impl RunnerProtocolCaps {
             prefix_checkpoints: false,
             queued_progress: false,
             per_step_vocab_bitmask: false,
+            guided_json: false,
+            queue_room: 0,
+        }
+    }
+
+    /// Chats sent to the runner at most: its places plus its queue room under continuous batching, else
+    /// `max_inflight`; never above `max_inflight`, never 0.
+    pub fn send_limit(&self, max_inflight: usize) -> usize {
+        if self.continuous_batching {
+            self.max_slots
+                .saturating_add(self.queue_room)
+                .min(max_inflight)
+                .max(1)
+        } else {
+            max_inflight.max(1)
         }
     }
 
@@ -194,6 +238,10 @@ impl RunnerProtocolCaps {
             .get("per_step_vocab_bitmask")
             .and_then(Value::as_bool)
             .unwrap_or(false);
+        let guided_json = val
+            .get("guided_json")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
         if ver >= 2 && max_slots > 1 && cb {
             let chunked_prefill = val
                 .get("chunked_prefill")
@@ -215,10 +263,13 @@ impl RunnerProtocolCaps {
                 prefix_checkpoints,
                 queued_progress,
                 per_step_vocab_bitmask,
+                guided_json,
+                queue_room: parse_queue_room(val.get("queue_room").and_then(Value::as_u64)),
             }
         } else {
             Self {
                 per_step_vocab_bitmask,
+                guided_json,
                 ..Self::legacy_v1()
             }
         }
@@ -369,6 +420,12 @@ pub struct RunnerBridgeConfig {
     /// Opt-in concurrent short-tail warm-prefix batch prefill policy (`BANZ_SHORT_TAIL_*`,
     /// fail-closed OFF by default).
     pub short_tail_policy: ShortTailBatchPolicy,
+    /// Open chats go on after a runner restart, each at most once (`BANZ_RESUME_AFTER_RESTART=1`, default off).
+    pub continue_chats: bool,
+    /// Answer formats go to the runner as `guided` (`BANZ_CORE_GUIDED=1`, default off).
+    pub guided: bool,
+    /// Set for the runner on top of the server's own environment.
+    pub runner_env: Vec<(String, std::ffi::OsString)>,
 }
 
 impl RunnerBridgeConfig {
@@ -391,6 +448,9 @@ impl RunnerBridgeConfig {
             slot_wait_timeout: Duration::from_secs(DEFAULT_RUNNER_STARTUP_TIMEOUT_SECS),
             admit_coalesce_us: default_admit_coalesce_us(),
             short_tail_policy: ShortTailBatchPolicy::from_env(),
+            continue_chats: false,
+            guided: false,
+            runner_env: Vec::new(),
         }
     }
 }
@@ -452,6 +512,9 @@ pub struct RunnerGenerateRequest {
     pub prefill_budget_config: Option<usize>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub vocab_bitmask: Option<VocabBitmaskMetadata>,
+    /// The answer format the runner holds this chat to (`resin_http::guided::plan_of`), only when it has one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub guided: Option<Value>,
     #[serde(default, skip_serializing_if = "is_empty_levers_value")]
     pub levers: Value,
     /// Optional per-request runtime steering toggle (`false` disables active steering on this slot;
@@ -461,7 +524,8 @@ pub struct RunnerGenerateRequest {
     /// Optional per-request runtime patch name/header selector (omitted when `None`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub patch: Option<String>,
-    /// DeepSeek V4.1 image hand-off file (`dsv41_vision::stage_bytes`), sent only with images.
+    /// Image hand-off file, sent only with images: DeepSeek V4.1 (`dsv41_vision::stage_bytes`) or Muse-Glimmer
+    /// (`mg_vision::stage_bytes`, read by `tools/banz_mg_vision.hpp`; it sends no `token_types`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub vision_stage: Option<String>,
     /// Per position types (-1 text, 0 image start, 1 image, 2 row end, 3 image end), only with images.
@@ -497,6 +561,7 @@ impl Default for RunnerGenerateRequest {
             fence_generation: None,
             prefill_budget_config: None,
             vocab_bitmask: None,
+            guided: None,
             levers: Value::Null,
             steer: None,
             patch: None,
@@ -565,6 +630,15 @@ fn push_i8_ascii(buf: &mut Vec<u8>, v: i8) {
     } else {
         push_u64_ascii(buf, v as u64);
     }
+}
+
+/// The runner's line for one chat; a chat with an answer format never goes to a runner that would not follow it.
+fn generate_line(req: &RunnerGenerateRequest, follows_formats: bool) -> Result<String, String> {
+    if req.guided.is_some() && !follows_formats {
+        return Err("invalid request: this model's runner cannot follow an answer format (response_format)".into());
+    }
+    serialize_generate_request_fast(req)
+        .map_err(|e| format!("failed to serialize runner generate request: {e}"))
 }
 
 /// Fast, pre-sized NDJSON serializer for [`RunnerGenerateRequest`].
@@ -672,6 +746,10 @@ pub(crate) fn serialize_generate_request_fast(
     if let Some(ref bm) = req.vocab_bitmask {
         buf.extend_from_slice(b",\"vocab_bitmask\":");
         serde_json::to_writer(&mut buf, bm).map_err(|e| e.to_string())?;
+    }
+    if let Some(ref plan) = req.guided {
+        buf.extend_from_slice(b",\"guided\":");
+        serde_json::to_writer(&mut buf, plan).map_err(|e| e.to_string())?;
     }
     if !is_empty_levers_value(&req.levers) {
         buf.extend_from_slice(b",\"levers\":");
@@ -810,6 +888,9 @@ pub struct RunnerTokenEvent {
     pub tool_call: Option<RunnerToolCallEvent>,
     #[serde(default)]
     pub stats: Option<RunnerEventStats>,
+    /// Set by the bridge, never by the wire: the runner process went away under this request.
+    #[serde(skip)]
+    pub runner_lost: bool,
 }
 
 /// Bounded per-generation ring of runner-announced LRU `checkpoint_evicted` IDs (`P2-7`)
@@ -900,11 +981,13 @@ struct RunnerMetrics {
     supervisor_exhausted: AtomicBool,
     protocol_version: AtomicU32,
     runner_max_slots: AtomicUsize,
+    runner_queue_room: AtomicUsize,
     continuous_batching: AtomicBool,
     chunked_prefill: AtomicBool,
     prefix_checkpoints: AtomicBool,
     queued_progress: AtomicBool,
     per_step_vocab_bitmask: AtomicBool,
+    guided_json: AtomicBool,
     inflight: AtomicU64,
     awaiting_first_token: AtomicU64,
     zombie_slots: AtomicU64,
@@ -918,6 +1001,10 @@ struct RunnerMetrics {
     slot_evictions_sent: AtomicU64,
     late_checkpoint_evictions: AtomicU64,
     slot_evictions_acked: AtomicU64,
+    /// Steps a rank refused that ran once more (runner `step_rerun` frames, added up across restarts).
+    step_reruns: AtomicU64,
+    /// Of those, the ones refused again: only the chats of that step ended.
+    step_reruns_refused_twice: AtomicU64,
     runner_checkpoint_evictions: AtomicU64,
     idle_offloads_sent: AtomicU64,
     terminal_slot_deliveries: AtomicU64,
@@ -951,11 +1038,13 @@ impl RunnerMetrics {
             supervisor_exhausted: AtomicBool::new(false),
             protocol_version: AtomicU32::new(1),
             runner_max_slots: AtomicUsize::new(1),
+            runner_queue_room: AtomicUsize::new(0),
             continuous_batching: AtomicBool::new(false),
             chunked_prefill: AtomicBool::new(false),
             prefix_checkpoints: AtomicBool::new(false),
             queued_progress: AtomicBool::new(false),
             per_step_vocab_bitmask: AtomicBool::new(false),
+            guided_json: AtomicBool::new(false),
             inflight: AtomicU64::new(0),
             awaiting_first_token: AtomicU64::new(0),
             zombie_slots: AtomicU64::new(0),
@@ -969,6 +1058,8 @@ impl RunnerMetrics {
             slot_evictions_sent: AtomicU64::new(0),
             late_checkpoint_evictions: AtomicU64::new(0),
             slot_evictions_acked: AtomicU64::new(0),
+            step_reruns: AtomicU64::new(0),
+            step_reruns_refused_twice: AtomicU64::new(0),
             runner_checkpoint_evictions: AtomicU64::new(0),
             idle_offloads_sent: AtomicU64::new(0),
             terminal_slot_deliveries: AtomicU64::new(0),
@@ -995,6 +1086,8 @@ impl RunnerMetrics {
             .store(caps.protocol_version, Ordering::Release);
         self.runner_max_slots
             .store(caps.max_slots.max(1), Ordering::Release);
+        self.runner_queue_room
+            .store(caps.queue_room, Ordering::Release);
         self.chunked_prefill
             .store(caps.chunked_prefill, Ordering::Release);
         self.prefix_checkpoints
@@ -1003,6 +1096,7 @@ impl RunnerMetrics {
             .store(caps.queued_progress, Ordering::Release);
         self.per_step_vocab_bitmask
             .store(caps.per_step_vocab_bitmask, Ordering::Release);
+        self.guided_json.store(caps.guided_json, Ordering::Release);
         // Publish `continuous_batching` last with Release so readers observing `true` also see updated `max_slots`.
         self.continuous_batching
             .store(caps.continuous_batching, Ordering::Release);
@@ -1011,6 +1105,7 @@ impl RunnerMetrics {
     fn protocol_caps(&self) -> RunnerProtocolCaps {
         let cb = self.continuous_batching.load(Ordering::Acquire);
         let per_step_vocab_bitmask = self.per_step_vocab_bitmask.load(Ordering::Acquire);
+        let guided_json = self.guided_json.load(Ordering::Acquire);
         if cb {
             RunnerProtocolCaps {
                 protocol_version: self.protocol_version.load(Ordering::Acquire).max(2),
@@ -1020,10 +1115,13 @@ impl RunnerMetrics {
                 prefix_checkpoints: self.prefix_checkpoints.load(Ordering::Acquire),
                 queued_progress: self.queued_progress.load(Ordering::Acquire),
                 per_step_vocab_bitmask,
+                guided_json,
+                queue_room: self.runner_queue_room.load(Ordering::Acquire),
             }
         } else {
             RunnerProtocolCaps {
                 per_step_vocab_bitmask,
+                guided_json,
                 ..RunnerProtocolCaps::legacy_v1()
             }
         }
@@ -1092,7 +1190,7 @@ impl RunnerMetrics {
             watchdog_kills: self.watchdog_kills.load(Ordering::Relaxed),
             poison_restarts: self.poison_restarts.load(Ordering::Relaxed),
             pings_sent: self.pings_sent.load(Ordering::Relaxed),
-            pongs_received: self.pongs_received.load(Ordering::Relaxed),
+            pongs_received: self.pongs_received.load(Ordering::Acquire),
         }
     }
 }
@@ -1162,6 +1260,61 @@ struct InflightEntry {
     overflowed: Arc<AtomicBool>,
     awaiting_first_token: AtomicBool,
     last_progress_ms: AtomicU64,
+    /// Epoch ms of its submit.
+    submitted_ms: u64,
+    /// The runner reports it queued: its last progress frame was a `queued` heartbeat.
+    queued: AtomicBool,
+}
+
+impl InflightEntry {
+    /// The runner reports it queued, before its first token, and the engine made no progress for `limit_ms` since
+    /// the later of its submit and the last progress (`0` = no limit). How fresh its heartbeat is decides nothing.
+    fn queue_late(&self, now_ms: u64, engine_progress_ms: u64, limit_ms: u64) -> bool {
+        limit_ms != 0
+            && self.queued.load(Ordering::Relaxed)
+            && self.awaiting_first_token.load(Ordering::Acquire)
+            && now_ms.saturating_sub(wait_anchor_ms(self.submitted_ms, engine_progress_ms)) >= limit_ms
+    }
+}
+
+/// With queue room, chats late in the runner queue leave the table as zombies until the runner confirms their cancel.
+fn take_queue_late(
+    table: &mut InflightTable,
+    metrics: &RunnerMetrics,
+    now_ms: u64,
+    limit_ms: u64,
+) -> Vec<(u64, InflightEntry)> {
+    if metrics.runner_queue_room.load(Ordering::Acquire) == 0 {
+        return Vec::new();
+    }
+    let engine_ms = metrics.last_compute_progress_ms.load(Ordering::Acquire);
+    let late: Vec<u64> =
+        table.entries.iter().filter(|(_, e)| e.queue_late(now_ms, engine_ms, limit_ms)).map(|(id, _)| *id).collect();
+    let mut out = Vec::with_capacity(late.len());
+    for id in late {
+        if let Some(entry) = table.entries.remove(&id) {
+            table.zombies.insert(id, now_ms);
+            out.push((id, entry));
+        }
+    }
+    if !out.is_empty() {
+        sync_inflight_metrics_locked(metrics, table);
+    }
+    out
+}
+
+/// Ends each late queued chat with the server queue's error and sends the runner its cancel.
+fn deliver_queue_late(shared: &SharedState, late: Vec<(u64, InflightEntry)>) {
+    let message = no_progress_message(shared.cfg.slot_wait_timeout);
+    for (id, entry) in late {
+        shared.metrics.requests_failed.fetch_add(1, Ordering::Relaxed);
+        let event = RunnerTokenEvent { id, req_id: Some(id), done: true, error: Some(message.clone()), ..RunnerTokenEvent::default() };
+        let (_, used_slot) = deliver_terminal_event(entry.tx, entry.terminal_tx, event);
+        if used_slot {
+            shared.metrics.terminal_slot_deliveries.fetch_add(1, Ordering::Relaxed);
+        }
+        let _ = shared.send_line(shared.format_cancel_line(id));
+    }
 }
 
 /// Non-blocking terminal delivery helper (`P6-26`): tries the ordered `mpsc` first; if the data
@@ -1275,6 +1428,7 @@ impl SharedState {
                     req_id: Some(id),
                     done: true,
                     error: Some(reason.to_owned()),
+                    runner_lost: true,
                     ..RunnerTokenEvent::default()
                 },
             );
@@ -1536,6 +1690,8 @@ pub struct RunnerStreamHandle {
     overflowed: Arc<AtomicBool>,
     shared: Arc<SharedState>,
     permit: Option<OwnedSemaphorePermit>,
+    /// Keep `permit` past the last event, for a chat that may go on with the next runner.
+    hold_permit: bool,
     finished: bool,
     cancelled: bool,
 }
@@ -1550,6 +1706,23 @@ impl RunnerStreamHandle {
         self.admitted_generation
     }
 
+    pub(crate) fn hold_permit(&mut self, hold: bool) {
+        self.hold_permit = hold;
+        if self.finished {
+            self.release_permit();
+        }
+    }
+
+    pub(crate) fn take_permit(&mut self) -> Option<OwnedSemaphorePermit> {
+        self.permit.take()
+    }
+
+    fn release_permit(&mut self) {
+        if !self.hold_permit {
+            self.permit.take();
+        }
+    }
+
     /// Receives the next streaming event from the runner subprocess.
     ///
     /// When the bounded data queue (`event_channel_capacity`) filled up right before a terminal
@@ -1562,7 +1735,7 @@ impl RunnerStreamHandle {
         if self.overflowed.load(Ordering::Acquire) {
             self.finished = true;
             self.terminal_rx = None;
-            self.permit.take();
+            self.release_permit();
             return Some(RunnerTokenEvent {
                 id: self.id,
                 req_id: Some(self.id),
@@ -1579,7 +1752,7 @@ impl RunnerStreamHandle {
         {
             self.finished = true;
             self.terminal_rx = None;
-            self.permit.take();
+            self.release_permit();
             return ev;
         }
         if ev.is_none() {
@@ -1589,12 +1762,12 @@ impl RunnerStreamHandle {
                 self.terminal_rx = None;
                 if let Ok(term_ev) = res {
                     self.finished = true;
-                    self.permit.take();
+                    self.release_permit();
                     return Some(term_ev);
                 }
             }
             self.finished = true;
-            self.permit.take();
+            self.release_permit();
             if self.overflowed.load(Ordering::Acquire) {
                 return Some(RunnerTokenEvent {
                     id: self.id,
@@ -1771,6 +1944,16 @@ impl RunnerBridge {
         self.shared.metrics.snapshot()
     }
 
+    /// Returns `(reruns, refused_twice)`: steps a rank refused that ran once more, and how many of them were
+    /// refused again, added up over every runner this bridge started.
+    pub fn step_rerun_counts(&self) -> (u64, u64) {
+        let m = &self.shared.metrics;
+        (
+            m.step_reruns.load(Ordering::Relaxed),
+            m.step_reruns_refused_twice.load(Ordering::Relaxed),
+        )
+    }
+
     /// Returns `(coalesced_batches, coalesced_enqueues)` flushed via burst-coalesced stdin admission.
     pub fn stdin_coalesced_stats(&self) -> (u64, u64) {
         (
@@ -1837,6 +2020,11 @@ impl RunnerBridge {
     /// Returns `true` once [`RunnerBridge::shutdown`] has been invoked.
     pub fn is_shutting_down(&self) -> bool {
         self.shared.shutting_down.load(Ordering::Acquire)
+    }
+
+    /// Whether answer formats are followed (or refused) here.
+    pub fn follows_formats(&self) -> bool {
+        self.shared.cfg.guided
     }
 
     /// Returns the negotiated NDJSON stdio protocol capabilities (`v1` FIFO vs `v2` continuous batching).
@@ -1979,18 +2167,77 @@ impl RunnerBridge {
     /// Submits a request with bounded backpressure, strict FIFO ready/slot-gate queuing (`P2-3`,
     /// `P2-4`), duplicate `req_id` rejection (`NIT 1`), unconfirmed zombie-slot accounting (`P2-1`),
     /// and atomic restart-generation checkpoint fencing (`P1-2`).
-    pub async fn submit(&self, mut req: RunnerGenerateRequest) -> Result<RunnerStreamHandle, String> {
+    pub async fn submit(&self, req: RunnerGenerateRequest) -> Result<RunnerStreamHandle, String> {
+        self.submit_with_permit(req, None).await
+    }
+
+    /// True when open chats go on after a runner restart.
+    pub(crate) fn continues_chats(&self) -> bool {
+        self.shared.cfg.continue_chats
+    }
+
+    /// A chat past `max_inflight` waits for a place while the engine moves, never refused.
+    async fn wait_for_permit(&self, submitted_ms: u64) -> Result<OwnedSemaphorePermit, String> {
+        match self.while_engine_moves(submitted_ms, Arc::clone(&self.shared.inflight_sem).acquire_owned()).await {
+            Some(Ok(permit)) => Ok(permit),
+            Some(Err(_)) => Err("runner bridge is shutting down".to_owned()),
+            None => Err(no_progress_message(self.shared.cfg.slot_wait_timeout)),
+        }
+    }
+
+    /// Awaits `ready` while the engine moves: `None` once it made no progress for `slot_wait_timeout`, counted from
+    /// the later of `submitted_ms` and its last progress (no limit when zero).
+    async fn while_engine_moves<F: std::future::Future>(&self, submitted_ms: u64, ready: F) -> Option<F::Output> {
+        tokio::pin!(ready);
+        let limit = self.shared.cfg.slot_wait_timeout;
+        loop {
+            if limit.is_zero() {
+                return Some(ready.as_mut().await);
+            }
+            let engine = self.shared.metrics.last_compute_progress_ms.load(Ordering::Acquire);
+            let idle = Duration::from_millis(now_epoch_ms().saturating_sub(wait_anchor_ms(submitted_ms, engine)));
+            let left = limit.checked_sub(idle).filter(|d| !d.is_zero())?;
+            if let Ok(out) = tokio::time::timeout(left, ready.as_mut()).await {
+                return Some(out);
+            }
+        }
+    }
+
+    /// Waits until a runner newer than `lost_generation` is ready, at most `slot_wait_timeout`.
+    pub(crate) async fn wait_for_runner_after(&self, lost_generation: u64) -> Result<(), String> {
+        const LOOK_AGAIN: Duration = Duration::from_millis(250);
+        let limit = self.shared.cfg.slot_wait_timeout;
+        let started = Instant::now();
+        loop {
+            let changed = self.shared.slot_freed_notify.notified();
+            if self.is_shutting_down() || self.is_exhausted() {
+                return Err("the runner does not come back".to_owned());
+            }
+            if self.generation() > lost_generation && self.is_ready() {
+                return Ok(());
+            }
+            if !limit.is_zero() && started.elapsed() >= limit {
+                return Err(format!("no new runner after {} ms", limit.as_millis()));
+            }
+            // A missed notice only costs one look.
+            let _ = tokio::time::timeout(LOOK_AGAIN, changed).await;
+        }
+    }
+
+    /// `submit` for a caller that may already hold an admission permit.
+    pub(crate) async fn submit_with_permit(
+        &self,
+        mut req: RunnerGenerateRequest,
+        permit: Option<OwnedSemaphorePermit>,
+    ) -> Result<RunnerStreamHandle, String> {
         if self.shared.shutting_down.load(Ordering::Acquire) {
             return Err("runner bridge is shutting down".to_owned());
         }
-        let permit = Arc::clone(&self.shared.inflight_sem)
-            .try_acquire_owned()
-            .map_err(|_| {
-                format!(
-                    "runner backpressure limit reached (max_inflight={})",
-                    self.shared.cfg.max_inflight
-                )
-            })?;
+        let submitted_ms = now_epoch_ms();
+        let permit = match permit {
+            Some(held) => held,
+            None => self.wait_for_permit(submitted_ms).await?,
+        };
 
         if req.id == 0 {
             req.id = self.next_request_id();
@@ -2047,9 +2294,9 @@ impl RunnerBridge {
             overflowed: Arc::clone(&overflowed),
             awaiting_first_token: AtomicBool::new(true),
             last_progress_ms: AtomicU64::new(now_epoch_ms()),
+            submitted_ms,
+            queued: AtomicBool::new(false),
         });
-        let queue_deadline = (!self.shared.cfg.slot_wait_timeout.is_zero())
-            .then(|| tokio::time::Instant::now() + self.shared.cfg.slot_wait_timeout);
 
         let (
             negotiated_caps,
@@ -2081,11 +2328,7 @@ impl RunnerBridge {
                 && self.shared.metrics.ready.load(Ordering::Acquire);
             if child_ready {
                 let caps = self.shared.protocol_caps();
-                let active_limit = if caps.continuous_batching {
-                    caps.max_slots.min(self.shared.cfg.max_inflight).max(1)
-                } else {
-                    self.shared.cfg.max_inflight.max(1)
-                };
+                let active_limit = caps.send_limit(self.shared.cfg.max_inflight);
                 let mut table = self
                     .shared
                     .inflight_map
@@ -2177,18 +2420,8 @@ impl RunnerBridge {
                     );
                 }
             }
-            if let Some(dl) = queue_deadline {
-                if tokio::time::timeout_at(dl, notified.as_mut())
-                    .await
-                    .is_err()
-                {
-                    return Err(format!(
-                        "runner slot gate queue timeout after {} ms",
-                        self.shared.cfg.slot_wait_timeout.as_millis()
-                    ));
-                }
-            } else {
-                notified.as_mut().await;
+            if self.while_engine_moves(submitted_ms, notified.as_mut()).await.is_none() {
+                return Err(no_progress_message(self.shared.cfg.slot_wait_timeout));
             }
         };
 
@@ -2239,7 +2472,7 @@ impl RunnerBridge {
             *bm = VocabBitmaskMetadata::all_allowed(bm.active_cols, bm.constraint.clone())
                 .with_defer_until_think_close(defer);
         }
-        let line = match serialize_generate_request_fast(&req) {
+        let line = match generate_line(&req, negotiated_caps.guided_json) {
             Ok(s) => s,
             Err(e) => {
                 if let Ok(mut table) = self.shared.inflight_map.write() {
@@ -2247,7 +2480,7 @@ impl RunnerBridge {
                     sync_inflight_metrics_locked(&self.shared.metrics, &table);
                 }
                 self.shared.slot_freed_notify.notify_waiters();
-                return Err(format!("failed to serialize runner generate request: {e}"));
+                return Err(e);
             }
         };
         self.shared
@@ -2302,6 +2535,7 @@ impl RunnerBridge {
             overflowed,
             shared: Arc::clone(&self.shared),
             permit: Some(permit),
+            hold_permit: false,
             finished: false,
             cancelled: false,
         })
@@ -2406,6 +2640,7 @@ fn spawn_child_once(
     if !has_serve_flag {
         cmd.arg("--serve-stdio");
     }
+    cmd.envs(shared.cfg.runner_env.iter().map(|(k, v)| (k, v)));
     cmd.stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -2727,6 +2962,10 @@ struct WireReadyFrame {
     queued_progress: Option<bool>,
     #[serde(default)]
     per_step_vocab_bitmask: Option<bool>,
+    #[serde(default)]
+    guided_json: Option<bool>,
+    #[serde(default)]
+    queue_room: Option<u64>,
 }
 
 impl WireReadyFrame {
@@ -2735,6 +2974,7 @@ impl WireReadyFrame {
         let max_slots = self.max_slots.unwrap_or(1);
         let cb = self.continuous_batching.unwrap_or(false);
         let per_step_vocab_bitmask = self.per_step_vocab_bitmask.unwrap_or(false);
+        let guided_json = self.guided_json.unwrap_or(false);
         if ver >= 2 && max_slots > 1 && cb {
             RunnerProtocolCaps {
                 protocol_version: ver,
@@ -2744,14 +2984,25 @@ impl WireReadyFrame {
                 prefix_checkpoints: self.prefix_checkpoints.unwrap_or(false),
                 queued_progress: self.queued_progress.unwrap_or(false),
                 per_step_vocab_bitmask,
+                guided_json,
+                queue_room: parse_queue_room(self.queue_room),
             }
         } else {
             RunnerProtocolCaps {
                 per_step_vocab_bitmask,
+                guided_json,
                 ..RunnerProtocolCaps::legacy_v1()
             }
         }
     }
+}
+
+#[derive(Debug, Deserialize)]
+struct WireStepRerunFrame {
+    #[serde(default)]
+    reruns: u64,
+    #[serde(default)]
+    refused_twice: u64,
 }
 
 #[derive(Debug, Deserialize)]
@@ -2786,6 +3037,8 @@ struct WireProgressFrame {
     req_id: Option<u64>,
     #[serde(default)]
     id: Option<u64>,
+    #[serde(default)]
+    queued: Option<bool>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -2908,6 +3161,7 @@ impl WireBatchEventItem {
             prefix_prefill_skipped: self.prefix_prefill_skipped,
             tool_call: self.tool_call,
             stats: self.stats,
+            runner_lost: false,
         };
         normalize_runner_token_event(&mut ev, forced_done, fallback_err);
         (ev, self.fatal)
@@ -2929,6 +3183,7 @@ enum TaggedRunnerWireFrame {
     #[serde(alias = "slot_offloaded")]
     SlotEvicted {},
     CheckpointEvicted(WireCheckpointEvictedFrame),
+    StepRerun(WireStepRerunFrame),
     Cancelled(WireCancelledFrame),
     Progress(WireProgressFrame),
     Pong(WirePongFrame),
@@ -3060,7 +3315,7 @@ const RUNNER_POISON_MARKERS: [&str; 5] = [
 ];
 
 /// True when a runner error says its card or compute stream is poisoned for good.
-fn is_runner_poison_error(msg: &str) -> bool {
+pub(crate) fn is_runner_poison_error(msg: &str) -> bool {
     RUNNER_POISON_MARKERS.iter().any(|m| msg.contains(m))
 }
 
@@ -3352,6 +3607,13 @@ fn handle_stdout_line_for_gen(shared: &Arc<SharedState>, line: &str, child_gen: 
                     .fetch_add(1, Ordering::Relaxed);
                 return;
             }
+            TaggedRunnerWireFrame::StepRerun(ev) => {
+                let m = &shared.metrics;
+                m.step_reruns.fetch_add(ev.reruns, Ordering::Relaxed);
+                m.step_reruns_refused_twice
+                    .fetch_add(ev.refused_twice, Ordering::Relaxed);
+                return;
+            }
             TaggedRunnerWireFrame::CheckpointEvicted(ev) => {
                 let mut single_seen = 0u64;
                 if let Some(ck_id) = ev.checkpoint_id
@@ -3401,12 +3663,14 @@ fn handle_stdout_line_for_gen(shared: &Arc<SharedState>, line: &str, child_gen: 
                     let updated = shared.inflight_map.read().ok().is_some_and(|t| {
                         if let Some(entry) = t.entries.get(&rid) {
                             entry.last_progress_ms.store(now_ms, Ordering::Relaxed);
+                            entry.queued.store(ev.queued == Some(true), Ordering::Relaxed);
                             true
                         } else {
                             false
                         }
                     });
-                    if updated {
+                    // A queued heartbeat says a chat still waits; it is no progress of the engine.
+                    if updated && ev.queued != Some(true) {
                         shared.metrics.touch_compute_progress(now_ms);
                     }
                 }
@@ -3421,7 +3685,7 @@ fn handle_stdout_line_for_gen(shared: &Arc<SharedState>, line: &str, child_gen: 
                 shared
                     .metrics
                     .pongs_received
-                    .fetch_add(1, Ordering::Relaxed);
+                    .fetch_add(1, Ordering::Release);
                 return;
             }
             TaggedRunnerWireFrame::Token(mut ev) => {
@@ -3484,7 +3748,7 @@ fn handle_stdout_line_for_gen(shared: &Arc<SharedState>, line: &str, child_gen: 
         shared
             .metrics
             .pongs_received
-            .fetch_add(1, Ordering::Relaxed);
+            .fetch_add(1, Ordering::Release);
         return;
     }
     if let Some(events) = legacy.events {
@@ -3512,6 +3776,7 @@ fn handle_stdout_line_for_gen(shared: &Arc<SharedState>, line: &str, child_gen: 
         prefix_prefill_skipped: legacy.prefix_prefill_skipped,
         tool_call: legacy.tool_call,
         stats: legacy.stats,
+        runner_lost: false,
     };
     normalize_runner_token_event(&mut ev, false, None);
     dispatch_single_token_event(shared, ev, legacy.fatal, child_gen);
@@ -3646,6 +3911,7 @@ async fn watchdog_loop(shared: Arc<SharedState>) {
 
         let mut kill_reason: Option<String> = None;
         let mut individually_stalled: Vec<(u64, InflightEntry, u64, &'static str)> = Vec::new();
+        let mut queue_late: Vec<(u64, InflightEntry)> = Vec::new();
         let is_v2_cb = shared.metrics.continuous_batching.load(Ordering::Acquire);
         let has_queued_progress = shared.metrics.queued_progress.load(Ordering::Acquire);
         if let Ok(mut table) = shared.inflight_map.write() {
@@ -3669,22 +3935,22 @@ async fn watchdog_loop(shared: Arc<SharedState>) {
             }
             if kill_reason.is_none() && !table.entries.is_empty() {
                 if is_v2_cb {
+                    let limit_ms = shared.cfg.slot_wait_timeout.as_millis() as u64;
+                    queue_late = take_queue_late(&mut table, &shared.metrics, now_ms, limit_ms);
                     // P6-01 / P2-2: Evaluate EVERY active v2 slot against its progress deadline:
                     // - Decoding slots strictly use their own `last_progress_ms` (immune to pong & siblings!).
-                    // - Awaiting-first-token slots use their own `last_progress_ms` when the runner
-                    //   advertises `queued_progress: true`, otherwise anchor at `max(last_progress_ms, last_compute_ms)`
-                    //   so queued 128K prompts behind another slot's prefill are not prematurely cancelled.
+                    // - Awaiting-first-token slots the runner seated use their own `last_progress_ms` when it
+                    //   advertises `queued_progress: true`; a chat it reports queued, or any chat without queued
+                    //   progress, anchors at `max(last_progress_ms, last_compute_ms)`: a waiting chat ends only when
+                    //   the engine stops (a queued heartbeat is no compute progress).
                     let mut stale_ids: Vec<(u64, u64, &'static str, Duration)> = Vec::new();
                     for (&id, e) in table.entries.iter() {
                         let last_prog = e.last_progress_ms.load(Ordering::Relaxed);
                         let (deadline, phase, anchor) =
                             if e.awaiting_first_token.load(Ordering::Acquire) {
-                                let a = if has_queued_progress {
-                                    last_prog
-                                } else {
-                                    last_prog.max(last_compute_ms)
-                                };
-                                (ttft_timeout, "prefill", a)
+                                let own_clock = has_queued_progress && !e.queued.load(Ordering::Relaxed);
+                                let anchor = if own_clock { last_prog } else { last_prog.max(last_compute_ms) };
+                                (ttft_timeout, "prefill", anchor)
                             } else {
                                 (inter_token_timeout, "decode", last_prog)
                             };
@@ -3792,6 +4058,7 @@ async fn watchdog_loop(shared: Arc<SharedState>) {
         if !individually_stalled.is_empty() && !is_v2_cb {
             shared.slot_freed_notify.notify_waiters();
         }
+        deliver_queue_late(&shared, queue_late);
         for (id, entry, gap_ms, phase) in individually_stalled {
             shared
                 .metrics
@@ -4249,13 +4516,16 @@ impl StreamingTagParser {
     }
 
     fn is_declared_string(&self, tool_name: &str, key: &str) -> bool {
-        self.declared_single_type(tool_name, key) == Some("string")
+        self.param_schema(tool_name, key).is_some_and(resin_recipe::schema_is_text)
     }
 
     fn coerce_arg_value(&self, tool_name: &str, key: &str, raw: &str, qwen_mode: bool) -> Value {
         let single_ty = self.declared_single_type(tool_name, key);
-        if single_ty == Some("string") {
+        if self.is_declared_string(tool_name, key) {
             return Value::String(raw.to_owned());
+        }
+        if self.param_schema(tool_name, key).is_some_and(resin_recipe::schema_takes_text) {
+            return resin_recipe::text_or_null(raw);
         }
         let parse_slice = if qwen_mode { raw.trim() } else { raw };
         if qwen_mode && single_ty == Some("boolean") {
@@ -5006,6 +5276,7 @@ impl StreamingTagParser {
     /// Returns `true` if a `<tool_call>` block is currently open and incomplete (P1-3).
     pub fn has_incomplete_tool_call(&self) -> bool {
         self.active_tool.is_some()
+            || self.dsml.as_ref().is_some_and(|block| block.in_block())
             || matches!(
                 self.mode,
                 Some(
@@ -5081,6 +5352,431 @@ impl StreamingTagParser {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    fn v2_ready(extra: Value) -> RunnerProtocolCaps {
+        let mut v = json!({"event": "ready", "protocol_version": 2, "max_slots": 8, "continuous_batching": true});
+        if let (Some(m), Some(e)) = (v.as_object_mut(), extra.as_object()) {
+            m.extend(e.clone());
+        }
+        RunnerProtocolCaps::from_ready_json(&v)
+    }
+
+    // Places 2, room 1: the server sends 3 chats the runner holds, a 4th waits in the server. One held chat is
+    // cancelled: the runner confirms, the in-flight table lets it go (no zombie left) and the 4th chat gets in.
+    #[tokio::test]
+    async fn queue_room_held_chat_cancelled_frees_its_place() {
+        let script = r#"
+import json, sys
+def emit(obj):
+    sys.stdout.write(json.dumps(obj) + "\n")
+    sys.stdout.flush()
+emit({"event": "ready", "protocol_version": 2, "max_slots": 2, "continuous_batching": True,
+      "queued_progress": True, "queue_room": 1})
+for raw in sys.stdin:
+    raw = raw.strip()
+    if not raw:
+        continue
+    msg = json.loads(raw)
+    cmd = msg.get("cmd")
+    if cmd == "ping":
+        emit({"event": "pong", "seq": msg.get("seq", 0)})
+    elif cmd == "cancel":
+        emit({"event": "cancelled", "req_id": msg.get("req_id") or msg.get("id")})
+    elif cmd == "enqueue" and msg.get("seed") == 4:
+        emit({"event": "token", "req_id": msg["req_id"], "tok": 7, "text": "d"})
+        emit({"event": "done", "req_id": msg["req_id"], "text": "", "finish_reason": "stop"})
+    elif cmd == "shutdown":
+        break
+"#;
+        let mut cfg = RunnerBridgeConfig::new("python3", vec!["-u".into(), "-c".into(), script.into()]);
+        cfg.heartbeat_interval = Duration::ZERO;
+        let bridge = RunnerBridge::spawn(cfg).expect("spawn runner with queue room");
+        for _ in 0..200 {
+            if bridge.is_ready() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(bridge.protocol_caps().queue_room, 1);
+        let ask = |seed: u64| RunnerGenerateRequest {
+            prompt_ids: vec![1, 2, 3],
+            max_tokens: 4,
+            seed: Some(seed),
+            ..RunnerGenerateRequest::default()
+        };
+        let mut held = Vec::new();
+        for seed in 1..=3u64 {
+            let sent = tokio::time::timeout(Duration::from_secs(2), bridge.submit(ask(seed))).await;
+            held.push(sent.expect("places plus room are sent at once").expect("held chat sent"));
+        }
+        assert_eq!(bridge.snapshot().inflight, 3, "places plus room are sent");
+        let late_bridge = bridge.clone();
+        let late = tokio::spawn(async move {
+            let mut st = late_bridge.submit(ask(4)).await.expect("late chat sent");
+            let mut text = String::new();
+            while let Some(ev) = st.recv().await {
+                text.push_str(ev.text.as_deref().unwrap_or(""));
+            }
+            text
+        });
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(!late.is_finished(), "the 4th chat waits in the server while 3 are sent");
+        held[2].cancel();
+        let text = tokio::time::timeout(Duration::from_secs(5), late)
+            .await
+            .expect("the 4th chat gets in after the cancel")
+            .expect("late task");
+        assert_eq!(text, "d");
+        let snap = bridge.snapshot();
+        assert_eq!((snap.inflight, snap.zombie_slots), (2, 0), "the cancelled chat left the table");
+        drop(held);
+    }
+
+    // The end of a chat as the front reads it (BANZ_CORE_SERVE_LOOP): a runner's own loop sends the last
+    // token as a token frame with its prob, then a done frame with no token; the core loop sends the same frames
+    // (the C++ formatters' v2 lines). Seeds 1 and 2: own loop and core loop at an end token; 3 and 4 at max tokens;
+    // 5: the core loop's old frame (the end token on the done frame, no prob) for the record.
+    const END_FRAMES_RUNNER: &str = r#"
+import json, sys
+def emit(line):
+    sys.stdout.write(line + "\n")
+    sys.stdout.flush()
+def tok(r, t, p):
+    return ('{"event":"token","req_id":%d,"id":%d,"tok":%d,"is_thinking":false,"prob":%.6f,"logprob":-0.693147}'
+            % (r, r, t, p))
+STATS = ('"stats":{"prompt_tokens":3,"cached_tokens":0,"prefix_prefill_skipped":false,"output_tokens":3,'
+         '"draft_k":0,"accepted_drafts":0,"step_ms":1.000,"ttft_ms":2.000,"decode_tok_s":3.000,'
+         '"free_hbm_bytes":1073741824,"free_hbm_gib":1.000}')
+def own_done(r, why):
+    return ('{"event":"done","req_id":%d,"id":%d,"done":true,"finish_reason":"%s","is_thinking":false,%s}'
+            % (r, r, why, STATS))
+def core_done(r, why, t=None):
+    mid = (',"tok":%d' % t) if t is not None else ''
+    return ('{"event":"done","req_id":%d,"id":%d%s,"is_thinking":false,"done":true,"finish_reason":"%s",'
+            '"slot_id":0,"cached_tokens":0,"prefix_prefill_skipped":false,%s}' % (r, r, mid, why, STATS))
+emit(json.dumps({"event": "ready", "protocol_version": 2, "max_slots": 4, "continuous_batching": True}))
+for raw in sys.stdin:
+    raw = raw.strip()
+    if not raw:
+        continue
+    msg = json.loads(raw)
+    cmd = msg.get("cmd")
+    if cmd == "ping":
+        emit(json.dumps({"event": "pong", "seq": msg.get("seq", 0)}))
+        continue
+    if cmd == "shutdown":
+        break
+    if cmd != "enqueue":
+        continue
+    r, seed = msg["req_id"], msg.get("seed", 0)
+    last = 248046 if seed in (1, 2, 5) else 13
+    why = "stop" if seed in (1, 2, 5) else "length"
+    emit(tok(r, 11, 0.5))
+    emit(tok(r, 12, 0.25))
+    if seed == 5:
+        emit(core_done(r, why, last))
+        continue
+    emit(tok(r, last, 0.125))
+    emit(own_done(r, why) if seed in (1, 3) else core_done(r, why))
+"#;
+
+    type EndFrame = (Option<i64>, bool, bool, Option<String>);
+
+    async fn end_frames(bridge: &RunnerBridge, seed: u64) -> Vec<EndFrame> {
+        let mut st = bridge.submit(seeded(seed)).await.expect("chat sent");
+        let mut out = Vec::new();
+        while let Some(ev) = tokio::time::timeout(Duration::from_secs(5), st.recv()).await.expect("frames arrive") {
+            out.push((ev.tok, ev.prob.is_some(), ev.done, ev.finish_reason.clone()));
+            if ev.done {
+                break;
+            }
+        }
+        out
+    }
+
+    #[tokio::test]
+    async fn core_loop_end_frames_read_as_the_own_loop() {
+        let bridge = bridge_of(END_FRAMES_RUNNER, &[], |_| {}).await;
+        assert!(bridge.is_ready(), "fake runner ready");
+        let stop_own = end_frames(&bridge, 1).await;
+        let stop_core = end_frames(&bridge, 2).await;
+        let len_own = end_frames(&bridge, 3).await;
+        let len_core = end_frames(&bridge, 4).await;
+        let old_core = end_frames(&bridge, 5).await;
+        let tail = |t: i64, why: &str| -> Vec<EndFrame> {
+            vec![
+                (Some(11), true, false, None),
+                (Some(12), true, false, None),
+                (Some(t), true, false, None),
+                (None, false, true, Some(why.to_owned())),
+            ]
+        };
+        assert_eq!(stop_own, tail(248046, "stop"), "own loop at an end token");
+        assert_eq!(stop_core, stop_own, "core loop at an end token reads as the own loop");
+        assert_eq!(len_own, tail(13, "length"), "own loop at max tokens");
+        assert_eq!(len_core, len_own, "core loop at max tokens reads as the own loop");
+        assert_eq!(old_core.last(), Some(&(Some(248046), false, true, Some("stop".to_owned()))), "old core frame");
+        assert_ne!(old_core, stop_own, "the old core frame was another stream");
+    }
+
+    // A fake runner with places and all the room: chats of seed 100 or more answer at once; the others it holds,
+    // with a queued heartbeat every 50 ms while `beat` names them.
+    const HOLDING_RUNNER: &str = r#"
+import json, sys, threading, time
+mu = threading.Lock()
+held = set()
+def emit(obj):
+    with mu:
+        sys.stdout.write(json.dumps(obj) + "\n")
+        sys.stdout.flush()
+def beat():
+    while True:
+        time.sleep(0.05)
+        with mu:
+            ids = list(held)
+        for rid in ids:
+            emit({"event": "progress", "req_id": rid, "queued": True})
+emit({"event": "ready", "protocol_version": 2, "max_slots": int(sys.argv[1]), "continuous_batching": True,
+      "queued_progress": True, "queue_room": 1048576})
+threading.Thread(target=beat, daemon=True).start()
+for raw in sys.stdin:
+    raw = raw.strip()
+    if not raw:
+        continue
+    msg = json.loads(raw)
+    cmd = msg.get("cmd")
+    rid = msg.get("req_id") or msg.get("id")
+    if cmd == "ping":
+        emit({"event": "pong", "seq": msg.get("seq", 0)})
+    elif cmd == "cancel":
+        with mu:
+            held.discard(rid)
+        emit({"event": "cancelled", "req_id": rid})
+    elif cmd == "enqueue" and msg.get("seed", 0) >= 100:
+        emit({"event": "token", "req_id": rid, "tok": 7, "text": "u"})
+        emit({"event": "done", "req_id": rid, "text": "", "finish_reason": "stop"})
+    elif cmd == "enqueue" and msg.get("seed", 0) % 2 == 1:
+        with mu:
+            held.add(rid)
+    elif cmd == "shutdown":
+        break
+"#;
+
+    async fn holding_bridge(places: u32, cfg_edit: impl FnOnce(&mut RunnerBridgeConfig)) -> RunnerBridge {
+        bridge_of(HOLDING_RUNNER, &[places.to_string()], cfg_edit).await
+    }
+
+    // A fake runner with 4 places and all the room whose engine moves: chat seed 2 streams one token every
+    // `step_ms` for `steps` steps, then ends; seed 4 it seats and leaves silent; odd seeds below 100 it holds,
+    // beating them queued every `beat_ms`.
+    const MOVING_RUNNER: &str = r#"
+import json, sys, threading, time
+mu = threading.Lock()
+held = set()
+beat_ms, step_ms, steps = (int(a) for a in sys.argv[1:4])
+def emit(obj):
+    with mu:
+        sys.stdout.write(json.dumps(obj) + "\n")
+        sys.stdout.flush()
+def beat():
+    while True:
+        time.sleep(beat_ms / 1000.0)
+        with mu:
+            ids = list(held)
+        for rid in ids:
+            emit({"event": "progress", "req_id": rid, "queued": True})
+def stream(rid):
+    for _ in range(steps):
+        time.sleep(step_ms / 1000.0)
+        emit({"event": "token", "req_id": rid, "tok": 7, "text": "w"})
+    emit({"event": "done", "req_id": rid, "text": "", "finish_reason": "stop"})
+emit({"event": "ready", "protocol_version": 2, "max_slots": 4, "continuous_batching": True,
+      "queued_progress": True, "queue_room": 1048576})
+threading.Thread(target=beat, daemon=True).start()
+for raw in sys.stdin:
+    raw = raw.strip()
+    if not raw:
+        continue
+    msg = json.loads(raw)
+    cmd = msg.get("cmd")
+    rid = msg.get("req_id") or msg.get("id")
+    if cmd == "ping":
+        emit({"event": "pong", "seq": msg.get("seq", 0)})
+    elif cmd == "cancel":
+        with mu:
+            held.discard(rid)
+        emit({"event": "cancelled", "req_id": rid})
+    elif cmd == "enqueue" and msg.get("seed", 0) == 2:
+        threading.Thread(target=stream, args=(rid,), daemon=True).start()
+    elif cmd == "enqueue" and msg.get("seed", 0) % 2 == 1:
+        with mu:
+            held.add(rid)
+    elif cmd == "shutdown":
+        break
+"#;
+
+    async fn moving_bridge(beat_ms: u64, step_ms: u64, steps: u32, cfg_edit: impl FnOnce(&mut RunnerBridgeConfig)) -> RunnerBridge {
+        bridge_of(MOVING_RUNNER, &[beat_ms.to_string(), step_ms.to_string(), steps.to_string()], cfg_edit).await
+    }
+
+    async fn bridge_of(script: &str, extra: &[String], cfg_edit: impl FnOnce(&mut RunnerBridgeConfig)) -> RunnerBridge {
+        let mut args: Vec<String> = vec!["-u".into(), "-c".into(), script.into()];
+        args.extend(extra.iter().cloned());
+        let mut cfg = RunnerBridgeConfig::new("python3", args);
+        cfg.heartbeat_interval = Duration::ZERO;
+        cfg_edit(&mut cfg);
+        let bridge = RunnerBridge::spawn(cfg).expect("spawn holding runner");
+        for _ in 0..200 {
+            if bridge.is_ready() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        bridge
+    }
+
+    fn seeded(seed: u64) -> RunnerGenerateRequest {
+        RunnerGenerateRequest { prompt_ids: vec![1, 2, 3], max_tokens: 4, seed: Some(seed), ..RunnerGenerateRequest::default() }
+    }
+
+    async fn answer(bridge: &RunnerBridge, seed: u64) -> String {
+        let mut st = bridge.submit(seeded(seed)).await.expect("chat sent");
+        let mut text = String::new();
+        while let Some(ev) = st.recv().await {
+            text.push_str(ev.text.as_deref().or(ev.error.as_deref()).unwrap_or(""));
+        }
+        text
+    }
+
+    // The case that matters: 8 places, 20 chats of one beginning the runner holds, then 3 unrelated short chats:
+    // all 20 are sent at once and each late chat is answered at once, in its order of arrival.
+    #[tokio::test]
+    async fn queue_room_twenty_held_late_chats_get_in() {
+        let bridge = holding_bridge(8, |c| c.max_inflight = 32).await;
+        let mut held = Vec::new();
+        for seed in 0..20u64 {
+            let sent = tokio::time::timeout(Duration::from_secs(2), bridge.submit(seeded(2 * seed + 1))).await;
+            held.push(sent.expect("20 chats sent at once").expect("held chat sent"));
+        }
+        for seed in 100..103u64 {
+            let got = tokio::time::timeout(Duration::from_secs(2), answer(&bridge, seed)).await;
+            assert_eq!(got.expect("a late unrelated chat is answered at once"), "u");
+        }
+        assert_eq!(bridge.snapshot().inflight, 20);
+        drop(held);
+    }
+
+    // The server's wait limit still covers a chat that waits in the runner queue: past slot_wait_timeout from its
+    // submit, while the runner still reports it queued, it ends with the server queue's error and the runner gets a
+    // cancel; a chat the runner seated (no queued heartbeat) runs on past the same time.
+    #[tokio::test]
+    async fn queue_room_wait_limit_covers_the_runner_queue() {
+        let bridge = holding_bridge(2, |c| {
+            c.heartbeat_interval = Duration::from_millis(25);
+            c.slot_wait_timeout = Duration::from_millis(400);
+        })
+        .await;
+        let seated = bridge.submit(seeded(2)).await.expect("seated chat sent");
+        let started = std::time::Instant::now();
+        let got = tokio::time::timeout(Duration::from_secs(3), answer(&bridge, 3)).await;
+        assert_eq!(got.expect("the queued chat ends"), "runner slot gate: the engine made no progress for 0.4 s");
+        assert!(started.elapsed() >= Duration::from_millis(400));
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let snap = bridge.snapshot();
+        assert_eq!((snap.inflight, snap.zombie_slots), (1, 0), "the seated chat runs on, the queued one left");
+        drop(seated);
+    }
+
+    const NO_PROGRESS_400MS: &str = "runner slot gate: the engine made no progress for 0.4 s";
+
+    // Owner rule: slower is fine, refusing or cutting short is not. A chat held in the runner queue is not ended
+    // while the engine moves (another chat's tokens), however long it waits; once the engine stops it ends after
+    // the wait limit, with the error that says the engine made no progress.
+    #[tokio::test]
+    async fn held_chat_waits_while_the_engine_moves() {
+        let bridge = moving_bridge(50, 100, 12, |c| {
+            c.heartbeat_interval = Duration::from_millis(25);
+            c.slot_wait_timeout = Duration::from_millis(400);
+        })
+        .await;
+        let worker = bridge.submit(seeded(2)).await.expect("worker sent");
+        let started = std::time::Instant::now();
+        let got = tokio::time::timeout(Duration::from_secs(5), answer(&bridge, 3)).await;
+        assert_eq!(got.expect("the held chat ends once the engine stops"), NO_PROGRESS_400MS);
+        assert!(started.elapsed() >= Duration::from_millis(1500), "it waited out the moving engine: {:?}", started.elapsed());
+        drop(worker);
+    }
+
+    // Steps of 2 s: the runner beats a held chat only between steps, so its heartbeat goes stale past 1.5 s. The
+    // beat does not decide its end, the engine's progress does: with a token every 2 s and a wait limit of 2.5 s the
+    // held chat waits through 3 steps and ends only once the engine stopped.
+    #[tokio::test]
+    async fn two_second_steps_do_not_end_a_held_chat() {
+        let bridge = moving_bridge(2000, 2000, 3, |c| {
+            c.heartbeat_interval = Duration::from_millis(25);
+            c.slot_wait_timeout = Duration::from_millis(2500);
+            c.watchdog_timeout = Duration::from_secs(30);
+        })
+        .await;
+        let worker = bridge.submit(seeded(2)).await.expect("worker sent");
+        let started = std::time::Instant::now();
+        let got = tokio::time::timeout(Duration::from_secs(12), answer(&bridge, 3)).await;
+        assert_eq!(got.expect("the held chat ends once the engine stops"), "runner slot gate: the engine made no progress for 2.5 s");
+        assert!(started.elapsed() >= Duration::from_millis(8000), "it waited through the 2 s steps: {:?}", started.elapsed());
+        drop(worker);
+    }
+
+    // Chats past max_inflight wait in the server queue under the same rule: not ended while the engine moves.
+    #[tokio::test]
+    async fn server_queue_waits_while_the_engine_moves() {
+        let bridge = moving_bridge(50, 100, 12, |c| {
+            c.heartbeat_interval = Duration::from_millis(25);
+            c.slot_wait_timeout = Duration::from_millis(400);
+            c.max_inflight = 2;
+        })
+        .await;
+        let worker = bridge.submit(seeded(2)).await.expect("worker sent");
+        let seated = bridge.submit(seeded(4)).await.expect("seated chat sent");
+        let started = std::time::Instant::now();
+        let third = tokio::time::timeout(Duration::from_secs(5), bridge.submit(seeded(6))).await;
+        match third.expect("the third chat ends once the engine stops") {
+            Err(e) => assert_eq!(e, NO_PROGRESS_400MS),
+            Ok(_) => panic!("the third chat got a place while two were taken"),
+        }
+        assert!(started.elapsed() >= Duration::from_millis(1500), "it waited out the moving engine: {:?}", started.elapsed());
+        drop((worker, seated));
+    }
+
+    #[test]
+    fn queue_room_absent_keeps_todays_limit() {
+        let caps = v2_ready(json!({}));
+        assert_eq!(caps.queue_room, 0);
+        assert_eq!(caps.send_limit(32), 8);
+        let shown = serde_json::to_value(caps).expect("caps serialize");
+        assert!(shown.get("queue_room").is_none(), "no queue_room key at 0: {shown}");
+        let legacy = RunnerProtocolCaps::from_ready_json(&json!({"event": "ready", "queue_room": 5}));
+        assert_eq!(legacy.queue_room, 0);
+        assert_eq!(legacy.send_limit(32), 32);
+    }
+
+    #[test]
+    fn queue_room_adds_to_the_places_up_to_max_inflight() {
+        let caps = v2_ready(json!({"queue_room": 7}));
+        assert_eq!(caps.queue_room, 7);
+        assert_eq!(caps.send_limit(32), 15);
+        assert_eq!(caps.send_limit(10), 10);
+        let all = v2_ready(json!({"queue_room": 1_048_576}));
+        assert_eq!(all.queue_room, 1_048_576);
+        assert_eq!(all.send_limit(32), 32);
+        let wire: WireReadyFrame = serde_json::from_str(
+            r#"{"event":"ready","protocol_version":2,"max_slots":16,"continuous_batching":true,"queue_room":40}"#,
+        )
+        .expect("ready frame parses");
+        assert_eq!(wire.into_caps().queue_room, 40);
+        let metrics = RunnerMetrics::new("runner".to_owned(), 32);
+        metrics.set_protocol_caps(caps);
+        assert_eq!(metrics.protocol_caps().queue_room, 7);
+    }
 
     #[test]
     fn solo_admit_bypasses_only_an_idle_window() {
@@ -5692,11 +6388,73 @@ for raw in sys.stdin:
             })
         );
 
+        // Valid text repeats short patterns too. Shapes and lengths as the Qwen4 tokenizer gives them.
+        let valid: [(&str, &[i64], usize); 5] = [
+            ("drawing: 80 dots in a row", &[1], 80),
+            ("table line of 34 columns, |---|", &[1, 2], 69),
+            ("C array of 64 zeros, 0,0,", &[1, 2], 128),
+            ("40 closing div lines", &[1, 2, 3, 4], 160),
+            ("JSON list of 100 ones, 1,1,", &[1, 2], 199),
+        ];
+        // The window the guard was tuned for (Qwen4's start settings set it).
+        const TUNED_WINDOW: usize = 512;
+        for (what, pattern, tokens) in valid {
+            let mut guard = TokenStreamGuard::new(100, TUNED_WINDOW);
+            for i in 0..tokens {
+                let step = guard.check_token(Some(pattern[i % pattern.len()]), None, None, None);
+                assert!(step.is_ok(), "{what} was stopped at token {i}");
+            }
+        }
+
+        // A chat that is really stuck still stops, once the pattern fills the window.
+        for pattern in [&[7i64][..], &[1, 2], &[1, 2, 3, 4]] {
+            let mut guard = TokenStreamGuard::new(100, TUNED_WINDOW);
+            let stopped = (0..10_000).position(|i| {
+                guard.check_token(Some(pattern[i % pattern.len()]), None, None, None).is_err()
+            });
+            assert_eq!(stopped, Some(TUNED_WINDOW - 1));
+        }
+
         // Window 0 disables repetition loop abort.
         let mut g_off = TokenStreamGuard::new(100, 0);
         for _ in 0..128 {
             assert!(g_off.check_token(Some(7), Some(0.9), None, None).is_ok());
         }
+    }
+
+    #[tokio::test]
+    async fn runner_bridge_adds_up_step_rerun_frames() {
+        // The runner sends what its step rerun counts moved (banz/core/step_rerun.hpp); the bridge adds them up.
+        let script = r#"
+import json, sys
+print(json.dumps({"event": "ready", "model": "mock"}), flush=True)
+print(json.dumps({"event": "step_rerun", "reruns": 2, "refused_twice": 0}), flush=True)
+print(json.dumps({"event": "step_rerun", "reruns": 1, "refused_twice": 1}), flush=True)
+for raw in sys.stdin:
+    msg = json.loads(raw.strip() or "{}")
+    if msg.get("cmd") == "ping":
+        print(json.dumps({"event": "pong", "seq": msg.get("seq", 0)}), flush=True)
+    elif msg.get("cmd") == "shutdown":
+        sys.exit(0)
+"#;
+        let mut cfg = RunnerBridgeConfig::new("python3", vec!["-u".into(), "-c".into(), script.into()]);
+        cfg.heartbeat_interval = Duration::from_millis(0);
+        let bridge = RunnerBridge::spawn(cfg).expect("spawn step rerun mock");
+        assert_eq!(
+            bridge.step_rerun_counts(),
+            (0, 0),
+            "no frame yet: no rerun counted"
+        );
+        bridge.send_ping().expect("send ping");
+        let until = tokio::time::Instant::now() + Duration::from_secs(10);
+        while bridge.step_rerun_counts() != (3, 1) && tokio::time::Instant::now() < until {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert_eq!(
+            bridge.step_rerun_counts(),
+            (3, 1),
+            "two frames add up to 3 reruns, 1 refused twice"
+        );
     }
 
     #[tokio::test]
@@ -5773,18 +6531,24 @@ for raw in sys.stdin:
         assert!(e2.done);
         assert!(bridge.last_free_hbm_bytes().unwrap() > 60 * 1024 * 1024 * 1024);
 
-        // 2) Explicit cancellation + backpressure limit release on slow requests.
+        // 2) Explicit cancellation frees places: a 3rd chat past max_inflight=2 waits for one (never refused) and
+        //    gets in once the slow ones are cancelled.
         let mut slow = bridge.submit(make_req(vec![888])).await.unwrap();
         let mut slow2 = bridge.submit(make_req(vec![888])).await.unwrap();
+        let waiting = bridge.submit(make_req(vec![1]));
+        tokio::pin!(waiting);
         assert!(
-            bridge.submit(make_req(vec![1])).await.is_err(),
-            "3rd active request must hit max_inflight=2 backpressure"
+            tokio::time::timeout(Duration::from_millis(200), waiting.as_mut()).await.is_err(),
+            "a 3rd chat past max_inflight=2 waits for a place"
         );
         let first = slow.recv().await.unwrap();
         assert_eq!(first.text.as_deref(), Some("slow"));
         slow.cancel();
         slow2.cancel();
+        let third = tokio::time::timeout(Duration::from_secs(2), waiting).await;
+        let third = third.expect("the 3rd chat gets a freed place").expect("3rd chat sent");
         assert_eq!(bridge.snapshot().requests_cancelled, 2);
+        drop(third);
 
         // 3) Crash auto-restart with backoff + stderr capture.
         let mut crash_stream = bridge.submit(make_req(vec![999])).await.unwrap();
@@ -7370,7 +8134,7 @@ for raw in sys.stdin:
     #[tokio::test]
     async fn w23_burst_coalesced_admission_batches_concurrent_enqueues() {
         let script = r#"
-import json, os, sys
+import json, os, socket, sys
 sys.stdout.write(json.dumps({
     "event": "ready",
     "protocol_version": 2,
@@ -7383,8 +8147,14 @@ sys.stdout.flush()
 fd = sys.stdin.fileno()
 buf = b""
 max_chunk_enqueues = 0
+# With a gate port (the burst run) the runner reads nothing until the test opens it (one byte on a loopback socket).
+gates = [a[7:] for a in sys.argv[1:] if a.startswith("--gate=")]
+if gates:
+    gate = socket.create_connection(("127.0.0.1", int(gates[0])))
+    gate.recv(1)
+    gate.close()
 while True:
-    chunk = os.read(fd, 65536)
+    chunk = os.read(fd, 1 << 22)
     if not chunk:
         break
     buf += chunk
@@ -7415,10 +8185,13 @@ while True:
         sys.stdout.write(json.dumps({"event": "done", "req_id": rid, "finish_reason": "stop"}) + "\n")
     sys.stdout.flush()
 "#;
-        let mut cfg = RunnerBridgeConfig::new("python3", vec!["-u".into(), "-c".into(), script.into()]);
+        let gate = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind the runner gate");
+        let port = format!("--gate={}", gate.local_addr().expect("gate port").port());
+        let mut cfg =
+            RunnerBridgeConfig::new("python3", vec!["-u".into(), "-c".into(), script.into(), port]);
         cfg.max_inflight = 16;
         cfg.heartbeat_interval = Duration::ZERO;
-        cfg.admit_coalesce_us = 25_000; // 25 ms window for deterministic burst coalescing in CI
+        cfg.admit_coalesce_us = 25_000;
         let bridge = RunnerBridge::spawn(cfg).expect("spawn burst coalesce runner");
         for _ in 0..100 {
             if bridge.is_ready() {
@@ -7428,32 +8201,50 @@ while True:
         }
         assert!(bridge.is_ready());
 
-        // Submit 8 simultaneous requests with normal default prefill_budget_config = Some(0).
+        // 8 requests with normal default prefill_budget_config = Some(0), coalesced with no clock: the runner holds its
+        // gate, an oversized blocker line fills its stdin pipe so the stdin writer blocks inside it, all 8 submits
+        // return (their lines queued behind it) before the gate opens, and the writer drains them in one flush (one
+        // write of under 4 KiB that also ends the blocker's line, so the runner reads all 9 line ends at once). The
+        // 25 ms window is not relied on.
+        let read_all = |mut stream: RunnerStreamHandle| async move {
+            let mut payload = String::new();
+            while let Some(ev) = stream.recv().await {
+                if let Some(t) = ev.text {
+                    payload.push_str(&t);
+                }
+                if ev.done {
+                    break;
+                }
+            }
+            payload
+        };
+        let blocker = bridge
+            .submit(RunnerGenerateRequest {
+                prompt_ids: vec![5u32; 200_000],
+                max_tokens: 2,
+                ..RunnerGenerateRequest::default()
+            })
+            .await
+            .expect("submit the blocker");
+        let blocker = tokio::spawn(read_all(blocker));
         let mut tasks = Vec::new();
         for i in 0..8usize {
-            let b = bridge.clone();
-            tasks.push(tokio::spawn(async move {
-                let mut stream = b
-                    .submit(RunnerGenerateRequest {
-                        prompt_ids: vec![10 + i as u32; 16],
-                        max_tokens: 4,
-                        prefill_budget_config: Some(0),
-                        ..RunnerGenerateRequest::default()
-                    })
-                    .await
-                    .expect("submit burst req");
-                let mut payload = String::new();
-                while let Some(ev) = stream.recv().await {
-                    if let Some(t) = ev.text {
-                        payload.push_str(&t);
-                    }
-                    if ev.done {
-                        break;
-                    }
-                }
-                payload
-            }));
+            let stream = bridge
+                .submit(RunnerGenerateRequest {
+                    prompt_ids: vec![10 + i as u32; 16],
+                    max_tokens: 4,
+                    prefill_budget_config: Some(0),
+                    ..RunnerGenerateRequest::default()
+                })
+                .await
+                .expect("submit burst req");
+            tasks.push(tokio::spawn(read_all(stream)));
         }
+        let (opened, _) = gate.accept().await.expect("the runner waits at its gate");
+        let opened = opened.into_std().expect("gate stream");
+        opened.set_nonblocking(false).expect("blocking gate stream");
+        std::io::Write::write_all(&mut &opened, b"g").expect("open the gate");
+        drop(opened);
 
         let mut observed_max_chunk = 0usize;
         for t in tasks {
@@ -7466,9 +8257,10 @@ while True:
                 "normal default budget must omit wire prefill_budget_tokens to unblock batched prefill"
             );
         }
+        blocker.await.unwrap();
         let (batches, coalesced_enq) = bridge.stdin_coalesced_stats();
         assert!(
-            batches >= 1 && coalesced_enq >= 2 && observed_max_chunk >= 2,
+            batches == 1 && coalesced_enq == 9 && observed_max_chunk == 9,
             "expected burst coalescing across 8 concurrent requests (batches={batches}, enq={coalesced_enq}, max_chunk={observed_max_chunk})"
         );
         bridge.shutdown();
@@ -7627,6 +8419,18 @@ for raw in sys.stdin:
         }
         assert_eq!(out1, "A1-A2-A3");
         assert_eq!(out2, "B1-B2-B3");
+        // The reader thread counts a completed request just after its done reached the stream, so the streams can end
+        // before both are counted. A ping sent now is answered after the done lines and its pong is counted on the
+        // same reader thread after them: wait for that pong (the event), not for time.
+        let pongs_before = bridge.snapshot().pongs_received;
+        bridge.send_ping().unwrap();
+        tokio::time::timeout(Duration::from_secs(30), async {
+            while bridge.snapshot().pongs_received <= pongs_before {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the pong after the done lines never came (hang guard only)");
         let snap = bridge.snapshot();
         assert_eq!(snap.tokens_streamed, 6);
         assert_eq!(snap.requests_completed, 2);
@@ -7680,6 +8484,7 @@ for raw in sys.stdin:
             fence_generation: Some(2),
             prefill_budget_config: Some(0),
             vocab_bitmask: None,
+            guided: Some(json!({"root": 0, "nodes": [{"kind": "fixed", "values": ["\"a\""]}]})),
             levers: json!({"warm_tpc_icache": true, "mode": "fast"}),
             steer: Some(false),
             patch: Some("alpha\"beta".to_owned()),
@@ -7698,7 +8503,7 @@ for raw in sys.stdin:
     #[tokio::test]
     async fn short_tail_warm_prefix_coalescing_and_solo_fast_bypass() {
         let script = r#"
-import json, os, sys
+import json, os, socket, sys
 sys.stdout.write(json.dumps({
     "event": "ready",
     "protocol_version": 2,
@@ -7711,7 +8516,17 @@ sys.stdout.flush()
 
 fd = sys.stdin.fileno()
 buf = b""
+# The solo request is answered at once. Then the runner reads nothing more until the test opens its gate (one byte
+# on a loopback socket): the bridge's stdin writer blocks on the full pipe inside the oversized blocker line, and the
+# six burst lines wait in its queue behind it.
+seen = 0
+gated = False
 while True:
+    if seen >= 1 and not gated:
+        gate = socket.create_connection(("127.0.0.1", int(sys.argv[1])))
+        gate.recv(1)
+        gate.close()
+        gated = True
     chunk = os.read(fd, 65536)
     if not chunk:
         break
@@ -7732,6 +8547,7 @@ while True:
             enq.append(m)
     if shutdown:
         break
+    seen += len(enq)
     for m in enq:
         rid = m["req_id"]
         sys.stdout.write(json.dumps({
@@ -7743,7 +8559,10 @@ while True:
         sys.stdout.write(json.dumps({"event": "done", "req_id": rid, "finish_reason": "stop"}) + "\n")
     sys.stdout.flush()
 "#;
-        let mut cfg = RunnerBridgeConfig::new("python3", vec!["-u".into(), "-c".into(), script.into()]);
+        let gate = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind the runner gate");
+        let port = gate.local_addr().expect("gate port").port().to_string();
+        let mut cfg =
+            RunnerBridgeConfig::new("python3", vec!["-u".into(), "-c".into(), script.into(), port]);
         cfg.max_inflight = 16;
         cfg.heartbeat_interval = Duration::ZERO;
         cfg.admit_coalesce_us = 0; // prove short-tail coalescing works even when generic admit_coalesce_us=0
@@ -7778,51 +8597,65 @@ while True:
             "solo B=1 warm-prefix request must fast-bypass with 0 coalescing"
         );
 
-        // 2) Concurrent warm-prefix + guided-decoding short-tail burst (B=6): coalesced!
+        // 2) Warm-prefix + guided-decoding short-tail burst (B=6), with no clock: an oversized blocker line (not a
+        //    short tail) fills the runner's stdin pipe while the runner holds its gate, so the stdin writer blocks
+        //    inside it; the six burst requests are all in the writer's queue (each submit returned) before the gate
+        //    opens, and the writer drains them in one flush behind the blocker. (Round 12 kept the six in order, but
+        //    still needed each to reach the writer within the 5 ms short-tail window, which a loaded host misses.)
+        let read_all = |mut stream: RunnerStreamHandle| async move {
+            let mut text = String::new();
+            while let Some(ev) = stream.recv().await {
+                if let Some(t) = ev.text {
+                    text.push_str(&t);
+                }
+                if ev.done {
+                    break;
+                }
+            }
+            text
+        };
+        let blocker = bridge
+            .submit(RunnerGenerateRequest {
+                prompt_ids: vec![5u32; 200_000],
+                max_tokens: 2,
+                ..RunnerGenerateRequest::default()
+            })
+            .await
+            .expect("submit the blocker");
+        let blocker = tokio::spawn(read_all(blocker));
         let mut tasks = Vec::new();
         for i in 0..6usize {
-            let b = bridge.clone();
-            tasks.push(tokio::spawn(async move {
-                let bm = if i % 2 == 1 {
-                    Some(VocabBitmaskMetadata::all_allowed(
-                        64,
-                        crate::vocab_bitmask::StructuredOutputConstraint::JsonObject,
-                    ))
-                } else {
-                    None
-                };
-                let mut stream = b
-                    .submit(RunnerGenerateRequest {
-                        prompt_ids: vec![11 + i as u32; 320],
-                        cached_prefix_tokens: 256,
-                        checkpoint_tokens: Some(256),
-                        vocab_bitmask: bm,
-                        max_tokens: 2,
-                        ..RunnerGenerateRequest::default()
-                    })
-                    .await
-                    .expect("submit concurrent warm short-tail");
-                let mut text = String::new();
-                while let Some(ev) = stream.recv().await {
-                    if let Some(t) = ev.text {
-                        text.push_str(&t);
-                    }
-                    if ev.done {
-                        break;
-                    }
-                }
-                text
-            }));
+            let bm = (i % 2 == 1).then(|| {
+                VocabBitmaskMetadata::all_allowed(64, crate::vocab_bitmask::StructuredOutputConstraint::JsonObject)
+            });
+            let stream = bridge
+                .submit(RunnerGenerateRequest {
+                    prompt_ids: vec![11 + i as u32; 320],
+                    cached_prefix_tokens: 256,
+                    checkpoint_tokens: Some(256),
+                    vocab_bitmask: bm,
+                    max_tokens: 2,
+                    ..RunnerGenerateRequest::default()
+                })
+                .await
+                .expect("submit warm short-tail");
+            tasks.push(tokio::spawn(read_all(stream)));
         }
-        for t in tasks {
-            let txt = t.await.unwrap();
+        let (opened, _) = gate.accept().await.expect("the runner waits at its gate");
+        let opened = opened.into_std().expect("gate stream");
+        opened.set_nonblocking(false).expect("blocking gate stream");
+        std::io::Write::write_all(&mut &opened, b"g").expect("open the gate");
+        drop(opened);
+        for task in tasks {
+            let txt = task.await.unwrap();
             let v: Value = serde_json::from_str(&txt).expect("valid json payload");
             assert_eq!(v["cached"].as_u64(), Some(256));
         }
-        let (st_batches, st_enq) = bridge.stdin_short_tail_stats();
-        assert!(
-            st_batches >= 1 && st_enq >= 2,
-            "expected concurrent warm short-tail burst to coalesce (batches={st_batches}, enq={st_enq})"
+        blocker.await.unwrap();
+        assert_eq!(
+            bridge.stdin_short_tail_stats(),
+            (1, 6),
+            "the six queued warm short tails go out in one coalesced flush"
         );
         bridge.shutdown();
     }

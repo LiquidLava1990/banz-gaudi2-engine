@@ -72,6 +72,9 @@ namespace banz_c2_pack {
 // Bits above `ge::kBnzwFlagHasCrc32` (1u << 2) in `ge::BnzwHeader::flags`.
 inline constexpr uint32_t kBnzwFlagC2PerNblk128  = 1u << 3; // Routed MoE experts pre-repacked c2 (splitk=0)
 inline constexpr uint32_t kBnzwFlagC2FusedGateUp = 1u << 4; // Contiguous (gate_proj, up_proj) fused [K, 2*I]
+// The dense projections (banz_dense_fp8_format.hpp writes these packs; a runner without that path only refuses them).
+inline constexpr uint32_t kBnzwFlagDensePerNblk128Fp8 = 1u << 5; // Dense BF16 projections converted to splitk=0 FP8_143
+inline constexpr uint32_t kBnzwFlagDenseFusedProj     = 1u << 6; // Contiguous multi-proj groups reordered + fused scales
 inline constexpr uint32_t kC2PackFormatVersion   = 1u;
 
 enum class C2ModelKind : uint8_t {
@@ -915,91 +918,6 @@ inline bool try_load_c2_prepacked(
     return true;
 }
 
-// Qwen4 instant-boot hook: validates non-fused c2 pack and uploads each layer's precomputed
-// compact c2 scale tensors (`c2_gate_up_scale`, `c2_down_scale`) from mmap'd `.bnzw` payload
-// into `c2_sc_arena` via `upload_h2d(dst_va, host_src, nbytes)` (<0.1 ms total!), skipping
-// all online LUT repack math in Phase B.
-template <typename UploadFn>
-inline bool try_load_c2_prepacked(
-    const ge::BnzwLoader& loader,
-    const uint8_t* payload_base,
-    uint64_t payload_bytes,
-    uint32_t num_layers,
-    uint32_t num_experts,
-    uint32_t hidden,
-    uint32_t moe_inter,
-    const uint64_t* c2_s_gate_up,
-    const uint64_t* c2_s_down,
-    UploadFn&& upload_h2d,
-    bool& c2_rescaled,
-    std::string* err = nullptr) {
-    if (!payload_base || !c2_s_gate_up || !c2_s_down || num_layers == 0u) {
-        detail::set_err(err, "try_load_c2_prepacked(qwen4): invalid arguments");
-        return false;
-    }
-    const bool want_fused = false;
-    C2PackInfo info{};
-    std::string reason;
-    if (!is_c2_prepacked(loader, &info, &want_fused, &reason)) {
-        detail::set_err(err, reason);
-        return false;
-    }
-    if (info.first_moe_layer != 0u ||
-        info.num_moe_layers != num_layers ||
-        info.num_experts != num_experts ||
-        info.hidden != hidden ||
-        info.moe_inter != moe_inter) {
-        detail::set_err(err, "try_load_c2_prepacked(qwen4): MoE geometry mismatch");
-        return false;
-    }
-
-    const uint64_t exp_gu_bytes = uint64_t(num_experts) * ((2u * moe_inter) / 128u) * sizeof(float);
-    const uint64_t exp_dn_bytes = uint64_t(num_experts) * (hidden / 128u) * sizeof(float);
-
-    std::vector<const ge::BnzwTensorEntry*> gu_entries(num_layers, nullptr);
-    std::vector<const ge::BnzwTensorEntry*> dn_entries(num_layers, nullptr);
-    for (uint32_t l = 0u; l < num_layers; ++l) {
-        if (c2_s_gate_up[l] == 0ull || c2_s_down[l] == 0ull) {
-            detail::set_err(err, "try_load_c2_prepacked(qwen4): null HBM destination VA at L" + std::to_string(l));
-            return false;
-        }
-        const auto* gu = loader.find_entry(c2_gate_up_scale_name(l));
-        const auto* dn = loader.find_entry(c2_down_scale_name(l));
-        if (!gu || !dn || gu->nbytes != exp_gu_bytes || dn->nbytes != exp_dn_bytes ||
-            gu->offset > payload_bytes || gu->nbytes > payload_bytes - gu->offset ||
-            dn->offset > payload_bytes || dn->nbytes > payload_bytes - dn->offset) {
-            detail::set_err(err, "try_load_c2_prepacked(qwen4): out-of-bounds c2 scale tensor at L" + std::to_string(l));
-            return false;
-        }
-        gu_entries[l] = gu;
-        dn_entries[l] = dn;
-    }
-
-    for (uint32_t l = 0u; l < num_layers; ++l) {
-        const uint8_t* gu_src = payload_base + gu_entries[l]->offset;
-        const uint8_t* dn_src = payload_base + dn_entries[l]->offset;
-        if (gu_entries[l]->has_crc32 &&
-            ge::bnzw_crc32_update(0u, gu_src, size_t(gu_entries[l]->nbytes)) != gu_entries[l]->crc32) {
-            detail::set_err(err, "try_load_c2_prepacked(qwen4): CRC32 mismatch on c2_gate_up_scale L" +
-                                     std::to_string(l));
-            return false;
-        }
-        if (dn_entries[l]->has_crc32 &&
-            ge::bnzw_crc32_update(0u, dn_src, size_t(dn_entries[l]->nbytes)) != dn_entries[l]->crc32) {
-            detail::set_err(err, "try_load_c2_prepacked(qwen4): CRC32 mismatch on c2_down_scale L" +
-                                     std::to_string(l));
-            return false;
-        }
-        if (!upload_h2d(c2_s_gate_up[l], gu_src, gu_entries[l]->nbytes) ||
-            !upload_h2d(c2_s_down[l],    dn_src, dn_entries[l]->nbytes)) {
-            detail::set_err(err, "try_load_c2_prepacked(qwen4): H2D upload failed at L" + std::to_string(l));
-            return false;
-        }
-    }
-    c2_rescaled = true;
-    return true;
-}
-
 // -----------------------------------------------------------------------------
 // Streaming Offline C2 Repacker (`repack_bnzw_file_to_c2`) + Verifier
 // -----------------------------------------------------------------------------
@@ -1751,7 +1669,7 @@ inline bool repack_bnzw_file_to_c2(const RepackOptions& opt,
                 }
             }
 
-            // Verify source CRC32 on all 6 MoE tensors before repacking (Opus W22 P1-1: never launder
+            // Verify source CRC32 on all 6 MoE tensors before repacking (Review W22 P1-1: never launder
             // corrupted source bytes into freshly signed C2 CRCs!).
             {
                 std::atomic<uint32_t> bad_j{eb};

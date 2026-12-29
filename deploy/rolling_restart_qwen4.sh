@@ -7,7 +7,7 @@ set -euo pipefail
 ROUTER="${BANZ_ROUTER_URL:-http://127.0.0.1:18274}"
 DRAIN_SECS="${BANZ_DRAIN_SECS:-900}"
 BOOT_SECS="${BANZ_BOOT_SECS:-240}"
-LOCK="${BANZ_ROLL_LOCK:-/mnt/fastmodels/banz-f1/deploy/logs/.rolling_restart_qwen4.lock}"
+LOCK="${BANZ_ROLL_LOCK:-/opt/banz-f1/deploy/logs/.rolling_restart_qwen4.lock}"
 COPIES=("$@")
 if [ "${#COPIES[@]}" -eq 0 ]; then COPIES=(m6:18286 m7:18287 m5:18285 m4:18284); fi
 

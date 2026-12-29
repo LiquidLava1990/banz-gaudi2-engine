@@ -2,7 +2,8 @@
 // which attention kernel reads a long prompt, and which path every engine pass took.
 #pragma once
 
-#include "banz/spec_goodput.hpp"
+#include "banz/core/scalar.hpp"
+#include "banz/core/drafts/spec_goodput.hpp"
 
 #include <algorithm>
 #include <array>
@@ -690,12 +691,7 @@ struct Bf16Diff {
     float  max_ref = 0.0f;
 };
 
-inline float bf16_value(uint16_t h) noexcept {
-    const uint32_t u = uint32_t(h) << 16;
-    float f = 0.0f;
-    std::memcpy(&f, &u, sizeof(f));
-    return f;
-}
+inline float bf16_value(uint16_t h) noexcept { return ::banz::core::scalar::bf16_to_f32(h); }
 
 // Relative L2 error of `got` against `ref` plus the largest absolute error and reference value; a size mismatch
 // or a non-finite result reads as 1e30 so a check can never pass by accident.

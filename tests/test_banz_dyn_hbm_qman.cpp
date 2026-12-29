@@ -15,7 +15,7 @@
 //   6) `build_dyn_hbm_qman_stage_template` builds valid HBM QMAN stage (FENCE3 + WREG_BULK + >=256B pad +
 //      N x 64B NOP slots + MSG_LONG + FINISH) with exact slot offsets and <8192 B enforcement
 
-#include "banz/dyn_hbm_qman.hpp"
+#include "banz/core/chain/dyn_hbm_qman.hpp"
 #include "banz/hw_direct_scal.hpp"
 #include "banz/native_mme_desc.hpp"
 #include "banz/scal_packets.hpp"

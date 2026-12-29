@@ -1,0 +1,11 @@
+{
+  "name": "moe_skew_multi",
+  "kind": "moe_wave",
+  "says": "Streaming expert unpack, tall-first packing, hot-expert copies, and dual-MME wave overlap across multi-card MoE layers.",
+  "choices": {
+    "hot_copies_per_layer": [0, 4, 8, 12, 16],
+    "tall_first_pack": [false, true],
+    "even_odd_2mme": [false, true],
+    "stream_unpack": [false, true]
+  }
+}

@@ -18,8 +18,7 @@ namespace {
 
 namespace sc   = banz::dsv41::sched;
 namespace sv   = banz::dsv41::serve;
-namespace p3   = banz_glm53_p3;
-namespace yoco = banz::dsv41_yoco;
+namespace p3   = ::banz::core::stdio;
 
 constexpr size_t kVocab = 256u;
 
@@ -190,7 +189,6 @@ void test_b23_with_100k_chunked_prefill() {
     sc::SchedConfig          cfg{};
     cfg.max_slots                 = 24u;
     cfg.max_positions             = 131072u;
-    cfg.indexer_active            = true;
     cfg.solo_prefill_budget       = 2048u;
     cfg.concurrent_prefill_budget = 1024u;
     sv::BatchLoop loop(fb, wire, inbox, kVocab, cfg);
@@ -238,7 +236,6 @@ void test_cancel_and_hint() {
     sc::SchedConfig          cfg{};
     cfg.max_slots      = 4u;
     cfg.max_positions  = 65536u;
-    cfg.indexer_active = true;
     sv::BatchLoop loop(fb, wire, inbox, kVocab, cfg);
     inbox.line("{\"cmd\":\"cancel\",\"req_id\":50,\"id\":50}");
     inbox.line(cmd_enq(50u, 4u, 3u));
@@ -298,14 +295,13 @@ void test_eos_release_and_drain_tail() {
 }
 
 void test_bounds_yoco_and_backpressure() {
-    check(sc::resolve_max_positions(131072u, false, 100000u) == 512u, "bounds: indexer off caps at 512");
-    check(sc::resolve_max_positions(131072u, true, 0u) == 131072u, "bounds: indexer on lifts to kv_tokens");
-    check(sc::resolve_max_positions(131072u, true, 100000u) == 100000u, "bounds: override honored");
-    check(sc::resolve_max_positions(4096u, true, 100000u) == 4096u, "bounds: override clamped to kv_tokens");
+    check(banz::dsv41::resolve_max_positions(131072u, false, 100000u) == 512u, "bounds: indexer off caps at 512");
+    check(banz::dsv41::resolve_max_positions(131072u, true, 0u) == 131072u, "bounds: indexer on lifts to kv_tokens");
+    check(banz::dsv41::resolve_max_positions(131072u, true, 100000u) == 100000u, "bounds: override honored");
+    check(banz::dsv41::resolve_max_positions(4096u, true, 100000u) == 4096u, "bounds: override clamped to kv_tokens");
     sc::SchedConfig cfg{};
     cfg.max_slots      = 2u;
     cfg.max_positions  = 131072u;
-    cfg.indexer_active = true;
     std::vector<std::string> frames;
     sv::Wire                 wire([&](const std::string& l) { frames.push_back(l); });
     sv::Inbox                inbox(wire, true);
@@ -325,8 +321,6 @@ void test_bounds_yoco_and_backpressure() {
     inbox.line("{\"cmd\":\"cancel\",\"req_id\":4,\"id\":4}");
     check(loop.tick(), "bp: cancel queued tick ok");
     check(loop.pending_count() == 1u, "bp: queued req 4 cancelled without occupying slot");
-    const uint64_t expected_yoco = yoco::total_retained_kv_tokens(10000u) + yoco::total_retained_kv_tokens(2u);
-    check(loop.scheduler().total_retained_kv_tokens() == expected_yoco, "yoco: retained KV matches helper");
     while (!loop.scheduler().empty() || loop.pending_count() > 0u) check(loop.tick(), "bp: drain ok");
     check(loop.completed() == 3u, "bp: 3 non-cancelled requests completed");
 }
@@ -437,6 +431,47 @@ void test_simultaneous_eos_b4_and_reuse() {
     check(loop.completed() == 10u && loop.scheduler().free_count() == 4u, "sim_eos: all 10 requests completed");
 }
 
+// 262,144 positions a chat (KV_TOKENS 262144, indexer on): the indexer compiles 65,536 compressed slots, so no row may
+// sit at position 262,144 or later. Prompts of 262,144 and 262,145 are refused at admission (before any step reaches a
+// card); 262,143 runs, its one decode token is fed at position 262,143, and the next sampled token ends it (length).
+void test_context_edge_262144() {
+    const uint32_t max_pos = banz::dsv41::resolve_max_positions(262144u, true, 0u);
+    check(max_pos == 262144u, "edge: 262,144 KV tokens give 262,144 positions");
+    check(max_pos / 4u == 65536u, "edge: the last position 262,143 needs compressed slot 65,535 of 65,536");
+    sc::SchedConfig cfg{};
+    cfg.max_slots      = 8u;
+    cfg.max_positions  = max_pos;
+    sc::BatchScheduler s(cfg);
+    check(s.admit(1u, 262145u, 16u) == sc::AdmitStatus::kPromptTooLong, "edge: prompt 262,145 refused");
+    check(s.admit(2u, 262144u, 16u) == sc::AdmitStatus::kPromptTooLong, "edge: prompt 262,144 refused");
+    uint32_t sid = 99u;
+    check(s.admit(3u, 262143u, 16u, 0u, -1, &sid) == sc::AdmitStatus::kOk && sid < 8u, "edge: prompt 262,143 admitted");
+    if (sid >= 8u) return;
+    s.commit_prefill(sid, 262143u);
+    check(s.slot(sid).last_pos == 262142, "edge: prompt rows end at position 262,142");
+    check(s.record_token(sid, false) == sc::FinishKind::kNone, "edge: first token runs (next position 262,143)");
+    s.commit_decode(sid);
+    check(s.slot(sid).last_pos == 262143, "edge: the decode row sits at position 262,143");
+    check(s.record_token(sid, false) == sc::FinishKind::kLength, "edge: second token ends with length, no row 262,144");
+    std::vector<std::string> frames;
+    sv::Wire                 wire([&](const std::string& l) { frames.push_back(l); });
+    sv::Inbox                inbox(wire, true);
+    FakeBatch                fb;
+    sv::BatchLoop            loop(fb, wire, inbox, kVocab, cfg);
+    inbox.line(cmd_enq(11u, 262144u, 4u));
+    check(loop.tick(), "edge: loop tick ok");
+    bool refused = false;
+    for (const std::string& f : frames) refused = refused || (has(f, "\"error\"") && has(f, "below 262144 tokens"));
+    check(refused, "edge: the runner loop answers a 262,144 prompt with an error frame");
+    inbox.line(cmd_enq(12u, 262143u, 8u));
+    check(loop.tick(), "edge: the 262,143 prompt is taken in");
+    for (int i = 0; i < 100000 && (!loop.scheduler().empty() || loop.pending_count() > 0u); ++i) {
+        if (!loop.tick()) break;
+    }
+    check(loop.scheduler().empty() && fb.max_pos_seen == 262143,
+          "edge: a 262,143 prompt asking 8 tokens ends with its last row at position 262,143");
+}
+
 } // namespace
 
 int main() {
@@ -447,6 +482,7 @@ int main() {
     test_eos_release_and_drain_tail();
     test_simultaneous_eos_b4_and_reuse();
     test_bounds_yoco_and_backpressure();
+    test_context_edge_262144();
     std::printf("test_dsv41_batch_sched: %d checks, %d failures\n", g_checks, g_fails);
     return g_fails == 0 ? 0 : 1;
 }

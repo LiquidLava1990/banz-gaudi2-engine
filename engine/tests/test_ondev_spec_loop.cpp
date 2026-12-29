@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 // Standalone CPU unit tests for On-Device Speculative Verification & Lock-Free PCIe Ring
-// (`tools/banz_ondev_spec_loop.hpp`, matching `kernels/src/banz_ondev_spec_verify_i32.c`).
+// (`banz/core/spec_accept.hpp`, matching `kernels/src/banz_ondev_spec_verify_i32.c`).
 
-#include "banz_ondev_spec_loop.hpp"
+#include "banz/core/spec_accept.hpp"
 
 #include <algorithm>
 #include <array>

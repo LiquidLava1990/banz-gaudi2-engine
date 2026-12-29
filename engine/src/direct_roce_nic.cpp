@@ -2,6 +2,7 @@
 // Banz F1 Engine: Clean-Room Direct Gaudi 2 Scale-Up RoCEv2 NIC & Collective Transport.
 
 #include "banz/direct_roce_nic.hpp"
+#include "banz/core/exchange_plan.hpp"
 
 #include <algorithm>
 #include <bit>
@@ -34,6 +35,17 @@
 namespace banz {
 
 namespace {
+
+uint32_t resolve_direct_roce_single_link_bytes() noexcept {
+    if (const std::optional<uint32_t> core = banz::core::env_exchange_3link_min_bytes(); core.has_value()) {
+        return *core;
+    }
+    const char* v = std::getenv("BANZ_DSV41_ROCE_SINGLE_LINK_BYTES");
+    if (v == nullptr || v[0] == '\0') return 262144u;
+    char* end = nullptr;
+    const unsigned long long n = std::strtoull(v, &end, 10);
+    return (end != v && *end == '\0' && n <= 0xFFFFFFFFull) ? static_cast<uint32_t>(n) : 262144u;
+}
 
 inline constexpr uint32_t kIbvQptRc              = 2u;
 inline constexpr uint32_t kIbvQpsInit            = 1u;
@@ -2474,8 +2486,8 @@ bool DirectRoceCard::init_synthetic_port_qp_for_test(uint32_t module_id,
     std::memset(sp->rwq.data(), 0, sp->rwq.size() * sizeof(G2NicRqWqe));
     std::memset(sp->cq_mem.data(), 0, sp->cq_mem.size() * sizeof(G2NicCqeRaw));
 
-    DirectRocePortState& ps = ports_[hw_nic];
-    ps = DirectRocePortState{};
+    // A second synthetic QP must keep the original port's FIFO and CQ storage.
+    DirectRocePortState ps{};
     ps.ready            = true;
     ps.hw_nic           = hw_nic;
     ps.ib_port          = hw_nic + 1u;
@@ -2527,6 +2539,7 @@ bool DirectRoceCard::init_synthetic_port_qp_for_test(uint32_t module_id,
     qs.wq_depth   = wq_depth;
     qs.connected  = true;
 
+    ports_[hw_nic] = ps;
     synth_ports_[hw_nic] = std::move(sp);
     nic2port_[hw_nic] = static_cast<int32_t>(hw_nic + 1u);
     port2nic_[hw_nic + 1u] = static_cast<int32_t>(hw_nic);
@@ -5160,13 +5173,7 @@ bool RoceOrShmCollective::det_chunk_direct_mesh_elems(
         return false;
     }
     const uint32_t chunk_bytes = span.byte_count;
-    static const uint32_t single_link_bytes = []() noexcept -> uint32_t {
-        const char* v = std::getenv("BANZ_DSV41_ROCE_SINGLE_LINK_BYTES");
-        if (v == nullptr || v[0] == '\0') return 262144u;
-        char* end = nullptr;
-        const unsigned long long n = std::strtoull(v, &end, 10);
-        return (end != v && *end == '\0' && n <= 0xFFFFFFFFull) ? static_cast<uint32_t>(n) : 262144u;
-    }();
+    static const uint32_t single_link_bytes = resolve_direct_roce_single_link_bytes();
     const uint32_t eff_links = (single_link_bytes > 0u && chunk_bytes < single_link_bytes)
         ? std::min(active_links_per_peer_, 1u)
         : active_links_per_peer_;
@@ -5371,13 +5378,7 @@ bool RoceOrShmCollective::det_chunk_scatter_gather_elems(uint32_t rank,
     }
 
     // Phase 1: 1-hop direct Reduce-Scatter plain RDMA WRITE of disjoint `shards[peer]`.
-    static const uint32_t single_link_bytes = []() noexcept -> uint32_t {
-        const char* v = std::getenv("BANZ_DSV41_ROCE_SINGLE_LINK_BYTES");
-        if (v == nullptr || v[0] == '\0') return 262144u;
-        char* end = nullptr;
-        const unsigned long long n = std::strtoull(v, &end, 10);
-        return (end != v && *end == '\0' && n <= 0xFFFFFFFFull) ? static_cast<uint32_t>(n) : 262144u;
-    }();
+    static const uint32_t single_link_bytes = resolve_direct_roce_single_link_bytes();
     const auto eff_links_for = [&](uint32_t b) noexcept -> uint32_t {
         return (single_link_bytes > 0u && b < single_link_bytes) ? std::min(L, 1u) : L;
     };
@@ -6416,13 +6417,7 @@ bool RoceOrShmCollective::kick_allreduce_device_det_rank_impl(
     const bool chunk0_rs_ag = (det_algo == DeterministicArAlgorithm::FullMeshScatterGather &&
                                chunk0 >= static_cast<size_t>(world_size_) * kG2DetShardAlignElems);
 
-    static const uint32_t single_link_bytes = []() noexcept -> uint32_t {
-        const char* v = std::getenv("BANZ_DSV41_ROCE_SINGLE_LINK_BYTES");
-        if (v == nullptr || v[0] == '\0') return 262144u;
-        char* end = nullptr;
-        const unsigned long long n = std::strtoull(v, &end, 10);
-        return (end != v && *end == '\0' && n <= 0xFFFFFFFFull) ? static_cast<uint32_t>(n) : 262144u;
-    }();
+    static const uint32_t single_link_bytes = resolve_direct_roce_single_link_bytes();
     const uint32_t L = active_links_per_peer_;
     const auto eff_links_for = [&](uint32_t b) noexcept -> uint32_t {
         return (single_link_bytes > 0u && b < single_link_bytes) ? std::min(L, 1u) : L;
@@ -6662,13 +6657,7 @@ bool RoceOrShmCollective::finish_allreduce_device_det_rank_impl(
             return false;
         }
 
-        static const uint32_t single_link_bytes = []() noexcept -> uint32_t {
-            const char* v = std::getenv("BANZ_DSV41_ROCE_SINGLE_LINK_BYTES");
-            if (v == nullptr || v[0] == '\0') return 262144u;
-            char* end = nullptr;
-            const unsigned long long n = std::strtoull(v, &end, 10);
-            return (end != v && *end == '\0' && n <= 0xFFFFFFFFull) ? static_cast<uint32_t>(n) : 262144u;
-        }();
+        static const uint32_t single_link_bytes = resolve_direct_roce_single_link_bytes();
         const uint32_t L = active_links_per_peer_;
         const auto eff_links_for = [&](uint32_t b) noexcept -> uint32_t {
             return (single_link_bytes > 0u && b < single_link_bytes) ? std::min(L, 1u) : L;
@@ -7255,6 +7244,29 @@ bool RoceOrShmCollective::alltoall_roce_rank(uint32_t rank,
         det_poisoned_.store(true, std::memory_order_release);
     }
     return ok;
+}
+
+// Exclusive probe QPs. Stage both WQEs, but leave the doorbell to TPC0.
+// No host rings may interleave. A failed batch is terminal for this mesh.
+bool stage_sram_write(RoceOrShmCollective& mesh, uint32_t rank, uint32_t peer, uint32_t link,
+                      uint64_t src, uint64_t dst, uint32_t bytes, uint32_t local, uint32_t remote,
+                      uint32_t& pi, std::string* err) {
+    auto* card = mesh.roce_card(rank);
+    const int idx = mesh.peer_ksob_qp_idx(rank, peer, link);
+    const auto* qp = mesh.peer_ksob_qp_state(rank, peer, link);
+    const auto* port = card ? card->port_state(mesh.peer_hw_nic(rank, peer, link)) : nullptr;
+    if (!card || !port || !qp || !qp->rwq_cpu || !port->fifo_ci_cpu || !bytes ||
+        !local || !remote || ((local | remote) & ~0x07ffffffu)) {
+        if (err) *err = "invalid dedicated SOB endpoint";
+        return false;
+    }
+    if (!card->post_rdma_write(idx, src, dst, bytes, 0u, G2NicCmplMode::kSob,
+                               local, remote, 0u, true, err)) return false;
+    pi = qp->pi;
+    // Match ring_doorbell_batch accounting. The probe preflights the entire wave.
+    auto& state = *const_cast<DirectRocePortState*>(port);
+    state.fifo_pi = (state.fifo_pi + 1u) & (state.fifo_size / 8u - 1u);
+    return true;
 }
 
 } // namespace banz

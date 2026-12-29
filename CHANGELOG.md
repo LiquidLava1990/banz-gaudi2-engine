@@ -2,6 +2,32 @@
 
 All notable changes to `banz-f1-engine` are documented in this file.
 
+## [v1.4.0] - Common Core Architecture, Muse-Glimmer-1.5-30B DP4 (`G4`), DeepSeek-V4.1-Flash TP4 (`ds51`), Vision & Clean Code v12 Hardening
+
+### Added
+- **Unified Common Core (`engine/include/banz/core/`, `engine/src/core/`):**
+  - Model-agnostic execution, attention, decoder, draft, expert, chain, and serve primitives with static CI governance (`tools/check_model_names.py`: `0` violations across `312` core files; `tools/lever_register.py check`: `985/985` switches registered, `330` lever keys).
+- **Muse-Glimmer-1.5-30B DP4 Production Profile (`G4`, `262K` ctx, Vision `5/5 PASS`):**
+  - Added portable `deploy/muse_glimmer/mg9_dp4.env`, `deploy/muse_glimmer/scal-mg-1024-224.json`, `deploy/muse_glimmer/scal-host1024.json`, `deploy/muse_glimmer/router_settings.json`, and updated `models/card_ready/muse_glimmer.spec.json` with the 5-layer `block_drafter` spec.
+  - Verified live silicon (`0` errors, `0` failovers, `30.2-33.1 GiB/card` free HBM, `0/8` ECC): single-card `G4` lifted `4K 1c` `+6.6%` (`99.9 tok/s`), `4K 4c` `+9.3%` (`273.0 tok/s`, mid TTFT `-42.9%` to `2.54s`), `14K 1c` `+4.7%` (`77.4 tok/s`), and `40K 1c` `+22.8%` (`49.1 tok/s`). Live DP4 router achieved `853.3 tok/s` (`4K 16c`), `715.3 tok/s` (`4K 8c`), `525.0 tok/s` (`14K 8c`), and `20/47` graded on `real-work-llm-bench`.
+- **DeepSeek-V4.1-Flash-1214 TP4 Production Profile (`ds51`, `262K` ctx, `64 GiB` host KV offload, Vision `4/4 PASS`):**
+  - Added portable `deploy/dsv41/ds51_tp4.env` and `deploy/dsv41/holders_r14.txt` (SHA256 verified hot-expert second copies for the 14 busiest experts/layer).
+  - Verified live silicon (`7.26 GiB/card` free HBM, `reruns=0`, `8/8` exact parity, `0/8` ECC): `4K` `1c 147.5` (`189.9` slow, `0.62s`), `4c 202.3`, `8c 368.9 tok/s`; `14K` `1c 111.5`, `4c 185.6 tok/s`; `40K` `1c 70.0`, `2c 118.1 tok/s`; `11/21` graded on `real-work-llm-bench`.
+- **Experimental `DSpine2-b8` Core Hooks (Off by Default):**
+  - Gated under `BANZ_CORE_DSPINE2=1` (default `0`). Executed `242` live TP4 drafts with `0` ECC; kept off in production pending MME + direct-RoCE lowering.
+
+### Fixed
+- **CPU CI & Functional Simulator Completeness:**
+  - `addons/dsv41/src/dsv41_driver.cpp`: Refuse a second `RankDriver::compile()` call when already compiled (`test_dsv41_driver`).
+  - `engine/tests/functional_port.hpp` & `engine/src/core/player/kernel_spans.cpp`: Added software simulation and span descriptor for `core_fused_post_norm_row_quant_f8` (`core_decoder_fused_quants`, `test_core_decoder_chain_fused_1card/2card`).
+  - `tests/test_suffix_index_models.py`: Recognized shared `read_spec_switches()` delegation in `engine/include/banz/core/serve/runtime_serve.hpp`.
+  - Regenerated `engine/src/kernel_arg_layouts.inc` (`test_kernel_binders`).
+  - Updated `.github/workflows/ci.yml` with governance gates, portable temp paths, and current CPU CTest coverage.
+- **Public Release Hygiene & Clean Code v12:**
+  - Removed internal scratch notes from the repository root, relocated `MOE_ONCARD_ROUTE_ABI.md` to `docs/MOE_ONCARD_ROUTE_ABI.md`, scrubbed private host paths/IPs/internal references, and verified Clean Code v12 (`0` blockers, `0` required findings).
+
+---
+
 ## [v1.3.0] - DeepSeek-V4.1-Flash EP4 Champion, Qwen4 W4C+W4D Fused Spec (`524K`), FP4 MLA KV + Host Offload & Self-Healing DP4 Router
 
 ### Added

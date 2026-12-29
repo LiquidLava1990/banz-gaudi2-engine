@@ -3,8 +3,12 @@
 // Clean-room Apache-2.0 C++20 implementation.
 
 #include "banz/layer_graph.hpp"
+#include "banz/core/attention/layer_position_plan.hpp"
+#include "banz/core/attention/rope_order.hpp"
+#include "banz/core/step_fusions.hpp"
+#include "banz/core/drafts/dspine2_sidecar.hpp"
 
-#include "banz/dsv41_moe_layout.hpp"
+#include "banz/core/experts/rank_shard.hpp"
 #include "banz/dsv41_mtp_graph.hpp"
 
 #include <algorithm>
@@ -15,12 +19,15 @@
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
+#include <functional>
 #include <iomanip>
+#include <limits>
 #include <set>
 #include <sstream>
 #include <stdexcept>
 #include <unordered_map>
 #include <unordered_set>
+#include <utility>
 
 namespace ge {
 
@@ -358,10 +365,10 @@ void collect_unread_keys(const JsonVal& node, const std::string& prefix, std::ve
     }
 }
 
-// `levers` is read by the engine lever merge (speed_levers.cpp); unread keys under `hf_reference` only describe
+// `levers` is read by the engine lever merge (speed_levers.cpp); `thinking_efforts` by the server (/v1/models); unread keys under `hf_reference` only describe
 // provenance (the parser reads its behavioral keys: model_type, quantization, multimodal_vision).
 bool owned_elsewhere(const std::string& path) {
-    return path == "levers" || path.rfind("hf_reference.", 0) == 0;
+    return path == "levers" || path == "thinking_efforts" || path.rfind("hf_reference.", 0) == 0;
 }
 
 std::vector<std::string> unread_spec_keys(const JsonVal& root) {
@@ -392,6 +399,20 @@ std::vector<int32_t> read_i32_array(const JsonVal* parent, const std::string& ke
     for (const auto& el : arr->as_arr()) {
         out.push_back(static_cast<int32_t>(el.as_i64()));
     }
+    return out;
+}
+
+// A list of numbers; a value that is not a number (or a key that is not a list) reads as NaN, so the compile refuses
+// it by its key instead of reading it as 0.
+std::vector<double> read_f64_list(const JsonVal* parent, const std::string& key) {
+    std::vector<double> out;
+    if (!parent) return out;
+    const JsonVal* arr = parent->get(key);
+    if (!arr) return out;
+    const double nan = std::numeric_limits<double>::quiet_NaN();
+    if (!arr->is_array()) return {nan};
+    out.reserve(arr->as_arr().size());
+    for (const auto& el : arr->as_arr()) out.push_back(el.as_f64(nan));
     return out;
 }
 
@@ -439,11 +460,14 @@ double weight_bytes_per_param(const std::string& dtype) noexcept {
 }
 
 double kv_bytes_per_elem(const std::string& kv_dtype) noexcept {
+    if (kv_dtype == kPagedKvDtype) return 0.53125;  // 4 bit codes and a scale byte a 32 values
     if (starts_with(kv_dtype, "int4_symmetric_group32")) return 0.625; // 0.5B nibble + 4B FP32 scale / 32
     if (starts_with(kv_dtype, "int4_symmetric_group256")) return 0.515625;
     if (starts_with(kv_dtype, "fp8")) return 1.0;
     return 2.0;
 }
+
+} // namespace
 
 MmeDType select_mme_dtype(const std::string& quant_hint) noexcept {
     const std::string low = to_lower_ascii(quant_hint);
@@ -465,6 +489,8 @@ MmeDType select_mme_dtype(const std::string& quant_hint) noexcept {
     }
     return MmeDType::BF16;
 }
+
+namespace {
 
 double estimate_mme_gemm_us(uint32_t m,
                             uint32_t k,
@@ -725,22 +751,25 @@ uint16_t float_to_bf16_rne_local(float f) noexcept {
 // Canonical 29-Kernel Registry Implementation (+ optional W4 kernels)
 // ============================================================================
 
+template <size_t N>
+static bool kernel_listed(const std::array<const char*, N>& names, const std::string& name) noexcept {
+    return std::any_of(names.begin(), names.end(), [&name](const char* k) { return name == k; });
+}
+
 bool is_canonical_tpc_kernel(const std::string& name) noexcept {
-    for (const char* k : kCanonicalTpcKernels) {
-        if (name == k) return true;
-    }
-    return false;
+    return kernel_listed(kCanonicalTpcKernels, name);
 }
 
 bool is_optional_tpc_kernel(const std::string& name) noexcept {
-    for (const char* k : kOptionalTpcKernels) {
-        if (name == k) return true;
-    }
-    return false;
+    return kernel_listed(kOptionalTpcKernels, name);
+}
+
+bool is_image_only_tpc_kernel(const std::string& name) noexcept {
+    return kernel_listed(kImageOnlyTpcKernels, name);
 }
 
 bool is_attention_decode_kernel(const std::string& name) noexcept {
-    return name == kAttnDecodeKernel || name == kAttnDecodeSinkKernel;
+    return name == kAttnDecodeKernel || name == kAttnDecodeSinkKernel || name == kAttnDecodeGatedKernel;
 }
 
 bool is_known_tpc_kernel(const std::string& name) noexcept {
@@ -888,7 +917,7 @@ bool TpcKernelRegistry::register_image(const TpcKernelImage& img,
                                        DirectScalCard* card) {
     auto it = slots_.find(img.name);
     if (it == slots_.end()) {
-        if (is_optional_tpc_kernel(img.name) || img.name == kAttnDecodeSinkBf16MtpKernel) {
+        if (is_optional_tpc_kernel(img.name) || is_image_only_tpc_kernel(img.name)) {
             TpcKernelSlot opt_slot{};
             opt_slot.name = img.name;
             it = slots_.emplace(img.name, std::move(opt_slot)).first;
@@ -1055,7 +1084,12 @@ bool parse_architecture(const JsonVal& root, ModelGraphSpec& out_spec, std::stri
     if (const auto* v = arch->get("max_position_embeddings")) out_spec.max_position_embeddings = v->as_u32();
     if (const auto* v = arch->get("tie_word_embeddings"))     out_spec.tie_word_embeddings     = v->as_bool();
     if (const auto* v = arch->get("pad_token_id"))            out_spec.pad_token_id            = static_cast<int32_t>(v->as_i64());
-    out_spec.eos_token_ids = read_i32_array(arch, "eos_token_ids");
+    out_spec.eos_token_ids   = read_i32_array(arch, "eos_token_ids");
+    out_spec.think_open_ids  = read_i32_array(arch, "think_open_ids");
+    out_spec.think_close_ids = read_i32_array(arch, "think_close_ids");
+    if (const auto* v = arch->get("final_logit_softcap"))     out_spec.final_logit_softcap     = v->as_f64(0.0);
+    if (const auto* v = arch->get("final_logit_multiplier"))  out_spec.logit_multiplier        = v->as_f64(0.0);
+    if (const auto* v = arch->get("step_lowering"))           out_spec.step_lowering           = v->as_str();
 
     if (out_spec.hidden_size < 128u || out_spec.num_hidden_layers == 0u || out_spec.vocab_size < 256u) {
         set_err(err_msg, "layer_graph: invalid architecture dimensions");
@@ -1079,6 +1113,17 @@ void parse_norm(const JsonVal& n, NormSpec& out) {
     if (const auto* v = n.get("placement"))    out.placement    = v->as_str("pre");
     if (const auto* v = n.get("qk_norm"))      out.qk_norm      = v->as_bool(false);
     if (const auto* v = n.get("qk_norm_type")) out.qk_norm_type = v->as_str("none");
+    if (const auto* v = n.get("qk_norm_eps"))  out.qk_norm_eps  = v->as_f64(-1.0);
+    if (const auto* v = n.get("post_eps"))     out.post_eps     = v->as_f64(-1.0);
+    out.weight_offset = out.final_weight_offset = out.type == "GemmaRMSNorm" ? 1.0 : 0.0;
+    if (const auto* v = n.get("weight_offset"))       out.weight_offset       = v->as_f64(-1.0);
+    if (const auto* v = n.get("final_weight_offset")) out.final_weight_offset = v->as_f64(-1.0);
+    if (const JsonVal* e = n.get("embedding_norm")) {
+        out.embedding_norm = "(no kind)";  // refused unless the object names one
+        if (!e->is_object()) return;
+        if (const auto* v = e->get("kind")) out.embedding_norm     = v->as_str();
+        if (const auto* v = e->get("eps"))  out.embedding_norm_eps = v->as_f64(-1.0);
+    }
 }
 
 // A non-object value (the class or its yarn) is kept as invalid so the compile refuses it by its key.
@@ -1105,7 +1150,10 @@ void parse_rope(const JsonVal& r, RopeSpec& out) {
     if (const auto* v = r.get("theta"))                 out.theta                 = v->as_f64(10000.0);
     if (const auto* v = r.get("rotary_dim"))            out.rotary_dim            = v->as_u32(0u);
     if (const auto* v = r.get("partial_rotary_factor")) out.partial_rotary_factor = v->as_f64(1.0);
-    if (const auto* v = r.get("interleaved"))           out.interleaved           = v->as_bool(false);
+    if (const auto* v = r.get("interleaved")) {
+        out.interleaved = v->as_bool(false);
+        out.order_known = v->is_bool();
+    }
     if (const auto* v = r.get("sparse_layers"))         parse_rope_layer(*v, out.sparse_layers);
     if (const auto* v = r.get("output_inverse"))        out.output_inverse        = v->as_bool(false);
 }
@@ -1167,6 +1215,7 @@ void parse_attention(const JsonVal& a, AttentionSpec& out) {
     if (out.attention_output_gate && out.output_gate_type.empty()) {
         out.output_gate_type = "sigmoid";
     }
+    if (const auto* v = a.get("query_scale"))           out.query_scale           = v->as_f64(0.0);
     if (const auto* v = a.get("sliding_window_size"))   out.sliding_window_size   = v->as_u32(0u);
     if (const auto* v = a.get("o_groups"))              out.o_groups              = v->as_u32(1u);
     if (const auto* v = a.get("o_lora_rank"))           out.o_lora_rank           = v->as_u32(0u);
@@ -1176,6 +1225,7 @@ void parse_attention(const JsonVal& a, AttentionSpec& out) {
     if (const auto* v = a.get("kv_act_quant"))          parse_act_quant(*v, out.kv_act_quant);
 
     if (const JsonVal* r = a.get("rope"); r && r->is_object()) parse_rope(*r, out.rope);
+    out.layer_rope_theta = read_f64_list(&a, "layer_rope_theta");
     if (const JsonVal* si = a.get("sparse_indexer"); si && si->is_object()) parse_sparse_indexer(*si, out.sparse_indexer);
     if (const JsonVal* bdm = a.get("block_diffusion_mask"); bdm && bdm->is_object()) {
         parse_block_diffusion_mask(*bdm, out.block_diffusion_mask);
@@ -1305,6 +1355,7 @@ void parse_context_regimes(const JsonVal& cr, ContextRegimesSpec& out) {
 
 void parse_kv_cache(const JsonVal& kv, KvCacheSpec& out) {
     if (const auto* v = kv.get("dtype"))                    out.dtype                    = v->as_str("int4_symmetric_group32");
+    if (const auto* v = kv.get("scale_dtype"))              out.scale_dtype              = v->as_str("bf16");
     if (const auto* v = kv.get("block_tokens"))             out.block_tokens             = v->as_u32(kCanonicalKvBlockTokens);
     if (const auto* v = kv.get("tp8_lane_or_ownership"))    out.tp8_lane_or_ownership    = v->as_bool(false);
     if (const auto* v = kv.get("host_ram_preempt_by_swap")) out.host_ram_preempt_by_swap = v->as_bool(true);
@@ -1318,9 +1369,32 @@ void parse_prefix_cache(const JsonVal& pc, PrefixCacheSpec& out) {
     if (const auto* v = pc.get("one_row_per_session_supersede")) out.one_row_per_session_supersede = v->as_bool(true);
 }
 
+void parse_block_drafter(const JsonVal& d, BlockDrafterSpec& out) {
+    const auto u32 = [&d](const char* key, uint32_t& to) {
+        if (const auto* v = d.get(key)) to = v->as_u32(0u);
+    };
+    u32("num_layers", out.num_layers);
+    u32("num_attention_heads", out.num_attention_heads);
+    u32("num_key_value_heads", out.num_key_value_heads);
+    u32("head_dim", out.head_dim);
+    u32("dense_intermediate_size", out.dense_intermediate_size);
+    u32("sliding_window_size", out.sliding_window_size);
+    u32("block_size", out.block_size);
+    u32("conv_taps", out.conv_taps);
+    u32("conv_group", out.conv_group);
+    u32("selector_rank", out.selector_rank);
+    u32("selector_top_k", out.selector_top_k);
+    if (const auto* v = d.get("norm_eps"))      out.norm_eps      = v->as_f64(0.0);
+    if (const auto* v = d.get("rope_theta"))    out.rope_theta    = v->as_f64(0.0);
+    if (const auto* v = d.get("mask_token_id")) out.mask_token_id = static_cast<int32_t>(v->as_i64(-1));
+    out.target_layer_ids = read_u32_array(&d, "target_layer_ids");
+}
+
 void parse_speculation(const JsonVal& sp, SpeculationSpec& out) {
+    if (const JsonVal* d = sp.get("block_drafter"); d && d->is_object()) parse_block_drafter(*d, out.block_drafter);
     if (const auto* v = sp.get("native_mtp_layers")) out.native_mtp_layers = v->as_u32(0u);
     if (const auto* v = sp.get("draft_vocab_size"))  out.draft_vocab_size  = v->as_u32(0u);
+    if (const auto* v = sp.get("draft_walk_width"))  out.draft_walk_width  = v->as_u32(0u);
     out.supported_drafters = read_str_array(&sp, "supported_drafters");
     const JsonVal* ak = sp.get("adaptive_k_targets");
     if (!ak || !ak->is_object()) return;
@@ -1398,6 +1472,21 @@ bool ModelGraphSpec::parse_json(const std::string& json_text,
 
     out_spec.unhandled_keys = unread_spec_keys(root);
     return true;
+}
+
+bool rope_order(const ModelGraphSpec& spec, banz::core::RopeOrderPlan& plan, std::string& err) {
+    const AttentionSpec&       a = spec.attention;
+    const std::vector<double>& t = a.layer_rope_theta;
+    banz::core::RopeOrderInput in;
+    in.rotates     = a.rope.enabled && (t.empty() || std::any_of(t.begin(), t.end(), [](double v) { return v > 0.0; }));
+    in.known       = a.rope.order_known;
+    in.neighbours  = a.rope.interleaved;
+    in.head_dim    = a.head_dim;
+    in.turned      = a.rope.rotary_dim;
+    in.own_part    = a.latent_kv || a.kv_lora_rank > 0u;
+    in.head_weight = spec.norm.qk_norm && !spec.norm.weightless_qk();
+    in.lays_out    = spec.row_decoder();
+    return banz::core::make_rope_order(in, plan, err);
 }
 
 bool ModelGraphSpec::load_file(const std::string& json_path,
@@ -1841,6 +1930,193 @@ RopeTableKey rope_table_key(const RopeSpec& rope, bool sparse_layer) {
     return k;
 }
 
+constexpr const char* kLayerRopeThetaKey = "dimensions.attention.layer_rope_theta";
+
+// The position plan input of `spec` (core/attention/layer_position_plan.hpp).
+banz::core::LayerPositionInput position_input(const ModelGraphSpec& spec) {
+    banz::core::LayerPositionInput in;
+    in.num_layers    = spec.num_hidden_layers;
+    in.default_theta = spec.attention.rope.theta;
+    in.layer_theta   = spec.attention.layer_rope_theta;
+    in.window_layers = spec.layer_schedule.sliding_attention_layers;
+    in.window        = spec.attention.sliding_window_size;
+    return in;
+}
+
+// One layer's rotation, theta and window. Without dimensions.attention.layer_rope_theta: rope.enabled, the class
+// theta (rope_table_key) and the window on sliding layers, exactly as before. With it: the plan's layer (theta 0 =
+// no rotation); a list the plan refuses keeps the old rule here and validate_layer_positions refuses the compile.
+struct LayerPos {
+    bool     rotate    = false;
+    bool     from_list = false;
+    double   theta     = 0.0;
+    uint32_t window    = 0u;
+};
+
+LayerPos layer_position_of(const ModelGraphSpec& spec, uint32_t layer, bool sparse_layer) {
+    LayerPos p;
+    p.rotate = spec.attention.rope.enabled;
+    p.theta  = rope_table_key(spec.attention.rope, sparse_layer).theta;
+    p.window = spec.is_sliding_layer(layer) ? spec.attention.sliding_window_size : 0u;
+    if (spec.attention.layer_rope_theta.empty()) return p;
+    banz::core::LayerPositionPlan plan;
+    std::string                   err;
+    if (!banz::core::make_layer_position_plan(position_input(spec), plan, err) || layer >= plan.layers.size()) return p;
+    const banz::core::LayerPosition& l = plan.layers[layer];
+    p.from_list = true;
+    p.rotate    = p.rotate && l.rotate;
+    p.theta     = l.rotate ? plan.thetas[l.table] : 0.0;
+    p.window    = l.window;
+    return p;
+}
+
+// The layer's rope table: its class table, with the layer's own theta when the spec lists one a layer.
+RopeTableKey layer_rope_key(const ModelGraphSpec& spec, uint32_t layer, bool sparse_layer) {
+    RopeTableKey   k = rope_table_key(spec.attention.rope, sparse_layer);
+    const LayerPos p = layer_position_of(spec, layer, sparse_layer);
+    if (p.from_list && p.rotate) k.theta = p.theta;
+    return k;
+}
+
+// dimensions.attention.layer_rope_theta, refused by key: what the position plan refuses (length, a value, the window
+// layers), a rotating list with rope off, and a layer without rotation (0) on MLA or indexer specs, whose latent row
+// and indexer rope ops rotate always.
+void validate_layer_positions(const ModelGraphSpec& spec, std::vector<std::string>& errors) {
+    const std::vector<double>& list = spec.attention.layer_rope_theta;
+    if (list.empty()) return;
+    const std::string             key = kLayerRopeThetaKey;
+    banz::core::LayerPositionPlan plan;
+    std::string                   err;
+    if (!banz::core::make_layer_position_plan(position_input(spec), plan, err)) errors.push_back(key + ": " + err);
+    const bool any_on  = std::any_of(list.begin(), list.end(), [](double v) { return v > 0.0; });
+    const bool any_off = std::any_of(list.begin(), list.end(), [](double v) { return v == 0.0; });
+    if (any_on && !spec.attention.rope.enabled) errors.push_back(key + " rotates layers but rope.enabled is false");
+    const AttentionSpec& a = spec.attention;
+    if (any_off && (a.latent_kv || a.kv_lora_rank > 0u || a.sparse_indexer.enabled)) {
+        errors.push_back(key + ": a layer without rotation (0) is built for plain attention only, not with latent_kv, "
+                               "kv_lora_rank or sparse_indexer");
+    }
+}
+
+// Attention with its own q, k and v rows a head: no latent row, no indexer, no sink. The weightless q and k norm and
+// the query factor are built for it only.
+bool is_plain_attention(const AttentionSpec& a) {
+    return a.kv_lora_rank == 0u && a.q_lora_rank == 0u && !a.latent_kv && !a.sparse_indexer.enabled && !a.attn_sink;
+}
+
+bool is_one_of(double v, double a, double b) { return v == a || v == b; }
+
+// dimensions.norm: a form, eps or weight offset the graph does not build is refused by its key.
+void validate_norm_forms(const ModelGraphSpec& spec, std::vector<std::string>& errors) {
+    const NormSpec& n      = spec.norm;
+    const auto      refuse = [&](const char* key, const std::string& why) {
+        errors.push_back(std::string("dimensions.norm.") + key + " " + why);
+    };
+    const std::string& t = n.qk_norm_type;
+    if (n.qk_norm && t != "none" && t != "per_head" && t != "per_dim" && t != "per_head_no_weight") {
+        refuse("qk_norm_type", t + " is not built (per_head, per_dim or per_head_no_weight)");
+    }
+    if (n.weightless_qk() && !is_plain_attention(spec.attention)) {
+        refuse("qk_norm_type", t + " is built for plain attention only, not with a latent, an indexer or a sink");
+    }
+    if (n.qk_norm_eps != 0.0 && !(n.qk_norm_eps > 0.0 && n.qk_norm)) refuse("qk_norm_eps", "must be above 0, with qk_norm");
+    if (n.post_eps != 0.0 && !(n.post_eps > 0.0 && n.placement == "pre_and_post")) {
+        refuse("post_eps", "must be above 0, with placement pre_and_post");
+    }
+    const bool both = n.type == "GemmaRMSNorm";  // the type's own offset is 1
+    if (!is_one_of(n.weight_offset, 1.0, both ? 1.0 : 0.0)) refuse("weight_offset", "must be 0 or 1 (GemmaRMSNorm: 1)");
+    if (!is_one_of(n.final_weight_offset, 1.0, both ? 1.0 : 0.0)) {
+        refuse("final_weight_offset", "must be 0 or 1 (GemmaRMSNorm: 1)");
+    }
+    if (n.embedding_norm == "none") return;
+    if (n.embedding_norm != "rms_no_weight") refuse("embedding_norm", "kind " + n.embedding_norm + " is not rms_no_weight");
+    if (n.embedding_norm_eps < 0.0) refuse("embedding_norm", "eps must be above 0");
+    if (spec.residual.kind == "mHC") refuse("embedding_norm", "is not built with mHC residual streams");
+}
+
+// The factors on queries and logits and the output gate: a value the engine would drop is refused by its key.
+void validate_factor_forms(const ModelGraphSpec& spec, std::vector<std::string>& errors) {
+    const AttentionSpec& a = spec.attention;
+    if (!(a.query_scale > 0.0) || !std::isfinite(a.query_scale)) {
+        errors.push_back("dimensions.attention.query_scale must be a finite value above 0");
+    } else if (a.query_scale != 1.0 && !is_plain_attention(a)) {
+        errors.push_back("dimensions.attention.query_scale is built for plain attention only, not with a latent, an "
+                         "indexer or a sink");
+    }
+    if (a.attention_output_gate && !iequals_ascii(a.output_gate_type, "sigmoid")) {
+        errors.push_back("dimensions.attention.output_gate_type " + a.output_gate_type + " is not built (sigmoid)");
+    }
+    if (!(spec.logit_multiplier > 0.0) || !std::isfinite(spec.logit_multiplier)) {
+        errors.push_back("architecture.final_logit_multiplier must be a finite value above 0");
+    }
+}
+
+// Which values of a head turn together (core/attention/rope_order.hpp): what the rope kernels cannot turn is refused.
+void validate_rope_order(const ModelGraphSpec& spec, std::vector<std::string>& errors) {
+    banz::core::RopeOrderPlan plan;
+    std::string               err;
+    if (!rope_order(spec, plan, err)) errors.push_back(err);
+}
+
+// The first value of the block drafter no core part takes: the key and why, both empty when all are taken.
+std::pair<const char*, const char*> block_drafter_fault(const BlockDrafterSpec& d, const ModelGraphSpec& spec) {
+    constexpr uint32_t kBoxHeads = 4u, kScaleRows = 128u;  // ring attention: query heads a box; FP8 rows a scale
+    const auto&        at        = d.target_layer_ids;
+    const bool rising = std::adjacent_find(at.begin(), at.end(), std::greater_equal<uint32_t>()) == at.end();
+    if (spec.hidden_size == 0u || spec.hidden_size % 512u != 0u) {
+        return {"target_layer_ids", "the target's hidden_size must be a multiple of 512: a quarter of it is whole blocks of 128"};
+    }
+    if (d.head_dim != 128u) return {"head_dim", "the ring attention takes heads of 128 values"};
+    if (d.num_key_value_heads == 0u || d.num_attention_heads == 0u ||
+        d.num_attention_heads % (d.num_key_value_heads * kBoxHeads) != 0u) {
+        return {"num_key_value_heads", "the ring attention takes whole groups of 4 query heads a key/value head"};
+    }
+    if (d.dense_intermediate_size == 0u || d.dense_intermediate_size % kScaleRows != 0u) {
+        return {"dense_intermediate_size", "must be whole blocks of 128, the rows one FP8 scale covers"};
+    }
+    if (!(d.norm_eps > 0.0)) return {"norm_eps", "must be above 0"};
+    if (!(d.rope_theta > 0.0)) return {"rope_theta", "must be above 0"};
+    if (d.sliding_window_size == 0u) return {"sliding_window_size", "a drafter without a window is not built"};
+    if (d.block_size < 2u || d.block_size > 16u) return {"block_size", "the draft rows of a chat are 2 to 16"};
+    if (d.mask_token_id < 0 || uint32_t(d.mask_token_id) >= spec.vocab_size) {
+        return {"mask_token_id", "is not a token of the vocabulary"};
+    }
+    if (at.empty() || !rising || at.back() >= spec.num_hidden_layers) {
+        return {"target_layer_ids", "must name layers of the target in rising order"};
+    }
+    if (d.conv_taps != 2u) return {"conv_taps", "the convolution kernel reads 2 rows"};
+    if (d.conv_group != 16u) return {"conv_group", "the convolution kernel takes groups of 16 channels"};
+    if (d.selector_rank == 0u || d.selector_rank % 128u != 0u) return {"selector_rank", "must be a multiple of 128"};
+    if (d.selector_top_k != 16u) return {"selector_top_k", "the pick kernel keeps the best 16 of a row"};
+    return {"", ""};
+}
+
+// architecture.step_lowering: an unknown value, or a model the row decoder lowering cannot run, is refused.
+void validate_row_decoder(const ModelGraphSpec& spec, std::vector<std::string>& errors) {
+    const AttentionSpec& a = spec.attention;
+    if (!spec.step_lowering.empty() && !spec.row_decoder()) {
+        errors.push_back("architecture.step_lowering: '" + spec.step_lowering + "' is not row_decoder");
+    }
+    if (!spec.row_decoder()) return;
+    const bool plain = is_plain_attention(a) && a.o_lora_rank == 0u && !a.attention_bias && !a.rope.output_inverse;
+    if (!plain || spec.recurrent.enabled || spec.ffn.moe.enabled || spec.engram.enabled || spec.residual.kind != "Std") {
+        errors.push_back("architecture.step_lowering row_decoder: built for grouped attention without bias and a dense "
+                         "FFN, no latent or sparse attention, experts, recurrent layers, engram or hyper connections");
+    }
+    if (spec.ffn.activation != "swiglu" && spec.ffn.activation != "silu") {
+        errors.push_back("architecture.step_lowering row_decoder: ffn.activation '" + spec.ffn.activation +
+                         "' is not swiglu or silu");
+    }
+    if (a.num_key_value_heads == 0u || a.num_attention_heads % a.num_key_value_heads != 0u || a.head_dim != 128u) {
+        errors.push_back("architecture.step_lowering row_decoder: needs heads of 128 values and query heads that divide "
+                         "over the key/value heads");
+    }
+    if (spec.kv_cache.dtype != kPagedKvDtype) {
+        errors.push_back("architecture.step_lowering row_decoder: kv_cache.dtype is '" + spec.kv_cache.dtype +
+                         "', keys and values are stored as " + kPagedKvDtype + " only");
+    }
+}
+
 // Width-gated MoE dimensions on this rank.
 struct MoeDims {
     uint32_t width_gate      = 0u;
@@ -1914,7 +2190,8 @@ struct KernelCensus {
 
     void add_kernel(const std::string& k) {
         referenced.insert(k);
-        if (is_canonical_tpc_kernel(k)) return;
+        if (is_canonical_tpc_kernel(k) || kernel_listed(kRowDecoderTpcKernels, k)) return;
+        if (kernel_listed(kFusedLaunchTpcKernels, k)) return;
         if (is_optional_tpc_kernel(k)) {
             pending_optional.insert(k);
         } else {
@@ -1973,6 +2250,13 @@ private:
 
 } // namespace
 
+std::string block_drafter_refusal(const ModelGraphSpec& spec) {
+    const BlockDrafterSpec& d = spec.decode_loop.speculation.block_drafter;
+    if (!d.enabled()) return "";
+    const auto [key, why] = block_drafter_fault(d, spec);
+    return *key == '\0' ? "" : std::string("decode_loop.speculation.block_drafter.") + key + ": " + why;
+}
+
 // Compile state shared by the stage functions of `LayerGraph::compile`; one object per compile. Member names are
 // the stage variables of the compile, so each stage reads like the single function it was split from.
 class LayerGraph::Compiler {
@@ -2006,6 +2290,7 @@ private:
     LayerOpNode      residual_down_op(uint32_t L, std::string role, uint32_t k_local, bool use_rmw);
     bool             rmw_residual_ok() const;
     bool             has_post_norms() const;
+    LayerOpNode      embedding_norm_op();
     OpNormPayload    rms_payload(uint32_t norm_rows, uint32_t hidden_size) const;
     LayerOpNode      residual_norm_op(uint32_t L, std::string name, bool fused_res);
     LayerOpNode      post_norm_op(uint32_t L, std::string name);
@@ -2039,6 +2324,15 @@ private:
     LayerOpNode recurrent_update_op(uint32_t L, const RecurrentDims& d, SramSpan scratch);
     uint32_t  add_attention_mixer(LayerPlan& plan);
     uint32_t  add_attention_output(LayerPlan& plan, const AttentionDims& d, SramSpan scratch);
+    uint32_t  add_row_attention(LayerPlan& plan);
+    void      add_row_gemm(std::vector<LayerOpNode>& ops, int32_t L, const char* role, uint32_t k, uint32_t n,
+                           uint32_t gemm_rows, SramSpan scratch, bool fp32_out = false);
+    void      add_row_quant(std::vector<LayerOpNode>& ops, int32_t L, const char* name, uint32_t width, uint32_t mode,
+                            SramSpan scratch);
+    void      add_ring_attention(LayerPlan& plan, const AttentionDims& d, SramSpan scratch);
+    uint32_t  add_row_ffn(LayerPlan& plan);
+    void      add_row_heads(LayerPlan& plan, const char* tag, uint32_t heads, SramSpan scratch);
+    LayerOpNode head_norm_op(int32_t L, const std::string& name, uint32_t heads, SramSpan scratch);
     void      add_mla_latent_ops(LayerPlan& plan, const AttentionDims& d, SramSpan scratch);
     void      add_latent_kv_ops(LayerPlan& plan, SramSpan scratch);
     void      add_window_kv_ops(LayerPlan& plan, SramSpan scratch);
@@ -2071,6 +2365,8 @@ private:
     void      verify_int4_unpack_plan(const MoeDims& d, uint64_t moe_scratch_va, uint32_t L);
     MoeCost   moe_cost(const MoeDims& d, uint32_t top_k, MmeDType moe_mme_dt) const;
     void      add_moe_shared_experts(LayerPlan& plan, SramSpan scratch);
+    LayerPlan   compile_moe_front_layer(size_t slot_idx);
+    LayerOpNode moe_front_node(int32_t L, const char* name, const char* kernel);
     uint32_t  add_dsv41_moe(LayerPlan& plan);
     bool      dsv41_tp_sharded_moe() const;
     LayerOpNode dsv41_moe_node(int32_t L, const char* name, const char* kernel, const MoeDims& d);
@@ -2080,10 +2376,12 @@ private:
     void      build_epilogue();
     LayerOpNode final_norm_op(uint32_t epi_rows, uint64_t epi_sram_act_bytes);
     LayerOpNode lm_head_op(uint32_t epi_rows);
+    void        add_row_head(std::vector<LayerOpNode>& ops, uint32_t epi_rows);
     LayerOpNode sample_op(uint32_t epi_rows, uint64_t epi_sram_act_bytes);
     OpSampleOrUnmaskPayload sample_payload() const;
 
     // 7) static verification, 8) HBM budget, 9) dry-run trace and roofline
+    void     fuse_launches();
     void     verify_kernels();
     void     verify_sram_peak();
     void     verify_engram_schedule();
@@ -2119,6 +2417,7 @@ private:
     std::unordered_map<uint32_t, int32_t>              engram_scheduled_source;
     // Spec-wide op choices
     const bool     dsv41; // DeepSeek V4.1 1214 (hf model_type deepseek_v41_text): the model.py lowering
+    const bool     row_decoder; // ModelGraphSpec::step_lowering row_decoder
     const DsparkGraph dspark; // CompileOptions::dspark_graph (Backbone: every stage below exactly as before)
     int8_t         dsv41_kernel_mode = -1; // BANZ_DSV41_KERNEL_MODE, read once: 0 unpack_sram, 1 rgemv
     const MmeDType dense_mme_dt;
@@ -2149,6 +2448,7 @@ LayerGraph::Compiler::Compiler(const ModelGraphSpec& model_spec, const CompileOp
       sram_tile_rows(std::min<uint32_t>(rows, 64u)),
       sram_act_bytes(static_cast<uint64_t>(sram_tile_rows) * H * sizeof(uint16_t)),
       dsv41(model_spec.hf_model_type == "deepseek_v41_text"),
+      row_decoder(model_spec.row_decoder()),
       dspark(options.dspark_graph),
       // D1: every 1214 GEMM is BF16 (exact BF16 weights, BF16 inputs on the FP8 grid), so no FP8 GEMM shapes.
       dense_mme_dt(dsv41 ? MmeDType::BF16 : select_mme_dtype(model_spec.hf_quantization)),
@@ -2191,6 +2491,16 @@ void LayerGraph::Compiler::validate_topology(const ModelGraphSpec& spec, const C
     apply_spec_coverage(spec, opts, rep);
     validate_grouped_output(spec.attention, tp, rep.errors);
     validate_sparse_rope(spec, rep.errors);
+    validate_layer_positions(spec, rep.errors);
+    // The graph of a layer job holds the experts' front only: nothing in it turns a head.
+    if (!opts.plan_only && opts.layer_job == LayerJob::kWhole) validate_rope_order(spec, rep.errors);
+    validate_norm_forms(spec, rep.errors);
+    validate_factor_forms(spec, rep.errors);
+    validate_row_decoder(spec, rep.errors);
+    if (const std::string why = block_drafter_refusal(spec); !why.empty()) rep.errors.push_back(why);
+    // BANZ_CORE_DSPINE2=1 (banz/core/drafts/dspine2_sidecar.hpp): a block draft sidecar needs its folder and manifest.
+    namespace sidecar = ::banz::core::drafts::sidecar;
+    if (const std::string why = sidecar::config_refusal(sidecar::DSpine2Config::from_env(), tp); !why.empty()) rep.errors.push_back(why);
     validate_kv_sources(spec, rep.errors);
     validate_index_sources(spec, rep.errors);
     validate_latent_kv(spec.attention, rep.errors);
@@ -2246,6 +2556,7 @@ bool LayerGraph::Compiler::run(CompileVerificationReport* out_report) {
     build_prologue();
     compile_layers();
     build_epilogue();
+    fuse_launches();
     verify_kernels();
     verify_sram_peak();
     verify_engram_schedule();
@@ -2388,7 +2699,7 @@ OpNormPayload LayerGraph::Compiler::rms_payload(uint32_t norm_rows, uint32_t hid
     np.rows           = norm_rows;
     np.hidden_size    = hidden_size;
     np.eps            = static_cast<float>(spec.norm.eps);
-    np.gemma_plus_one = gemma_norm;
+    np.gemma_plus_one = gemma_norm || spec.norm.weight_offset == 1.0;
     return np;
 }
 
@@ -2406,7 +2717,18 @@ LayerOpNode LayerGraph::Compiler::residual_norm_op(uint32_t L, std::string name,
 LayerOpNode LayerGraph::Compiler::post_norm_op(uint32_t L, std::string name) {
     OpNormPayload np = rms_payload(rows, H);
     np.is_post_norm  = true;
+    if (spec.norm.post_eps > 0.0) np.eps = static_cast<float>(spec.norm.post_eps);
     return tpc_op(static_cast<int32_t>(L), LayerOpKind::OpNorm, std::move(name), SramSpan{sram_cur_va, sram_act_bytes},
+                  TpcCost{act_hidden_bytes * 2ull, static_cast<double>(rows) * H * 4.0, 0.7}, std::move(np));
+}
+
+// The RMS norm of the token rows, in place, without a weight.
+LayerOpNode LayerGraph::Compiler::embedding_norm_op() {
+    OpNormPayload np  = rms_payload(rows, H);
+    np.gemma_plus_one = false;
+    np.no_weight      = true;
+    if (spec.norm.embedding_norm_eps > 0.0) np.eps = static_cast<float>(spec.norm.embedding_norm_eps);
+    return tpc_op(-1, LayerOpKind::OpNorm, "embedding_norm", SramSpan{sram_res_va, sram_act_bytes},
                   TpcCost{act_hidden_bytes * 2ull, static_cast<double>(rows) * H * 4.0, 0.7}, std::move(np));
 }
 
@@ -2560,6 +2882,7 @@ void LayerGraph::Compiler::build_prologue() {
                                              SramSpan{sram_res_va, sram_act_bytes},
                                              TpcCost{act_hidden_bytes * 2ull, static_cast<double>(rows) * H, 0.5},
                                              std::move(ep)));
+    if (spec.norm.embedding_norm != "none") out_graph.prologue_ops_.push_back(embedding_norm_op());
 
     if (auto it = engram_prefetches_at.find(-1); it != engram_prefetches_at.end()) {
         for (uint32_t tgt : it->second) {
@@ -2589,6 +2912,7 @@ void LayerGraph::Compiler::compile_layers() {
 
 LayerPlan LayerGraph::Compiler::compile_layer(size_t slot_idx) {
     if (dspark == DsparkGraph::MtpCommit) return compile_commit_layer(slot_idx);
+    if (opts.layer_job != LayerJob::kWhole) return compile_moe_front_layer(slot_idx);
     LayerPlan plan = new_layer_plan(out_graph.selected_layer_ids_[slot_idx], slot_idx);
     add_lead_prefetches(plan, slot_idx);
     // The 1214 runs its engram before the block (model.py Block.forward), in place of (g).
@@ -2700,6 +3024,7 @@ void LayerGraph::Compiler::add_collective(LayerPlan& plan, const std::string& ta
 
 // (d) Token Mixer (Recurrent KDA/GDN OR Attention MLA/DSA/GQA/Sliding/BlockDiffusion); returns the out-proj K.
 uint32_t LayerGraph::Compiler::add_token_mixer(LayerPlan& plan) {
+    if (row_decoder && plan.is_attention) return add_row_attention(plan);
     if (plan.is_recurrent) return add_recurrent_mixer(plan);
     if (plan.is_attention) return add_attention_mixer(plan);
     return div_ceil_u32(H, tp);
@@ -2811,6 +3136,122 @@ uint32_t LayerGraph::Compiler::add_attention_mixer(LayerPlan& plan) {
         plan.ops.push_back(rope_op(plan, "attn_o_rope_inverse", d.nq_local, d.v_hd, true, scratch));
     }
     return add_attention_output(plan, d, scratch);
+}
+
+// The norm of `heads` head rows a token, each over its own head_dim values.
+LayerOpNode LayerGraph::Compiler::head_norm_op(int32_t L, const std::string& name, uint32_t heads, SramSpan scratch) {
+    OpNormPayload np      = rms_payload(rows, spec.attention.head_dim);
+    np.gemma_plus_one     = false;
+    np.is_qk_norm         = true;
+    if (spec.norm.qk_norm_eps > 0.0) np.eps = static_cast<float>(spec.norm.qk_norm_eps);
+    np.no_weight          = spec.norm.weightless_qk();
+    np.rows_per_token     = heads;
+    const uint64_t values = static_cast<uint64_t>(rows) * heads * np.hidden_size;
+    return tpc_op(L, LayerOpKind::OpNorm, name, scratch, TpcCost{values * 4ull, static_cast<double>(values) * 4.0, 0.5},
+                  std::move(np));
+}
+
+// Head rows of one projection ("attn_q", "attn_k") made ready for the attention: their norm, then their rope on a
+// layer that rotates.
+void LayerGraph::Compiler::add_row_heads(LayerPlan& plan, const char* tag, uint32_t heads, SramSpan scratch) {
+    const auto     L  = static_cast<int32_t>(plan.logical_layer_id);
+    const uint32_t hd = spec.attention.head_dim;
+    if (spec.norm.qk_norm) plan.ops.push_back(head_norm_op(L, std::string(tag) + "_norm", heads, scratch));
+    if (!layer_position_of(spec, plan.logical_layer_id, plan.is_sparse).rotate) return;
+    LayerOpNode rope = rope_op(plan, "attn_rope", heads, hd, false, scratch);
+    auto&       rp   = std::get<OpRopePayload>(rope.payload);
+    rp.rope_dim      = spec.attention.rope.rotary_dim > 0u ? spec.attention.rope.rotary_dim : hd;
+    rp.table.rotary_dim = rp.rope_dim;
+    rope.name           = std::string(tag) + "_rope";
+    plan.ops.push_back(std::move(rope));
+}
+
+// One dense GEMM of the row decoder, weights as they are stored. BF16 weights: the GEMM alone. FP8 weights carry one
+// scale a kWeightScaleRows outputs, so the GEMM takes FP8 rows (add_row_quant), gives FP32 and "<role>_scale" puts the
+// weight's and the row's scale back in.
+void LayerGraph::Compiler::add_row_gemm(std::vector<LayerOpNode>& ops, int32_t L, const char* role, uint32_t k,
+                                        uint32_t n, uint32_t gemm_rows, SramSpan scratch, bool fp32_out) {
+    const bool  fp8 = dense_mme_dt == MmeDType::FP8_143;
+    MmeShapeKey s{gemm_rows, k, n, dense_mme_dt, 0u, 1u};
+    if (fp8 || fp32_out) s.out_dtype = MmeDType::FP32;
+    ops.push_back(gemm_op(L, scratch, gemm_payload(role, s), edma_active && L >= 0));
+    if (!fp8) return;
+    LayerOpNode scale = act_quant_op(L, role, n, 1u, kWeightScaleRows, scratch, kBlockScaleKernel);
+    scale.name += "_scale";
+    std::get<OpActQuantPayload>(scale.payload).fp32_out = fp32_out;
+    ops.push_back(std::move(scale));
+}
+
+// Rows of `width` values as the input of FP8 GEMMs: FP8 with one scale a row, for kRowQuantSwiglu after SwiGLU. GEMMs
+// with BF16 weights take the BF16 rows, so nothing is added for them.
+void LayerGraph::Compiler::add_row_quant(std::vector<LayerOpNode>& ops, int32_t L, const char* name, uint32_t width,
+                                         uint32_t mode, SramSpan scratch) {
+    if (dense_mme_dt != MmeDType::FP8_143) return;
+    LayerOpNode quant = act_quant_op(L, name, width, 1u, width, scratch, kRowQuantKernel);
+    std::get<OpActQuantPayload>(quant.payload).mode = mode;
+    ops.push_back(std::move(quant));
+}
+
+// Attention over the 4 bit pages of the chats' rings: a pass over the keys, split over the cores, then the pass that
+// joins the splits, and the output gate.
+void LayerGraph::Compiler::add_ring_attention(LayerPlan& plan, const AttentionDims& d, SramSpan scratch) {
+    LayerOpNode keys = attention_op(plan, d, scratch);
+    auto&       kp   = std::get<OpAttentionPayload>(keys.payload);
+    kp.has_rope      = false;  // the query rope is attn_q_rope
+    kp.use_int4_kv   = false;  // the kernel reads the pages itself
+    kp.kernels       = {kRingAttnKernel};
+    LayerOpNode join = keys;
+    join.name        = "attn_merge";
+    auto& jp         = std::get<OpAttentionPayload>(join.payload);
+    jp.merge         = true;
+    if (jp.has_output_gate) jp.kernels.push_back("sigmoid_mul_bf16");
+    plan.ops.push_back(std::move(keys));
+    plan.ops.push_back(std::move(join));
+}
+
+// Attention of the row decoder: one GEMM a stored projection, the query and key head rows normed and rotated, each
+// row's keys and values written into its chat's ring, then the attention over the rings and the output projection.
+uint32_t LayerGraph::Compiler::add_row_attention(LayerPlan& plan) {
+    const auto          L     = static_cast<int32_t>(plan.logical_layer_id);
+    const AttentionDims d     = attention_dims(spec.attention, tp);
+    const uint64_t      bytes = static_cast<uint64_t>(sram_tile_rows) * std::min(d.qkv_out_n, H * 2u) * sizeof(uint16_t);
+    const SramSpan      scratch{alloc_sram(bytes), bytes};
+    const uint32_t      q_width = d.nq_local * d.hd, kv_width = d.nk_local * d.hd;
+    const auto          project = [&](const char* role, uint32_t width) {
+        add_row_gemm(plan.ops, L, role, H, width, rows, scratch);
+    };
+    add_row_quant(plan.ops, L, "attn_in_quant", H, kRowQuantPlain, scratch);
+    project("attn_q_proj", q_width);
+    project("attn_k_proj", kv_width);
+    project("attn_v_proj", kv_width);
+    if (spec.attention.attention_output_gate) project("attn_gate_proj", q_width);
+    add_row_heads(plan, "attn_q", d.nq_local, scratch);
+    add_row_heads(plan, "attn_k", d.nk_local, scratch);
+    for (const char* name : {"attn_k_write", "attn_v_write"}) {
+        LayerOpNode write = kv_write_op(L, name, 1u, 1u, scratch, d.hd);  // a row a head into its page
+        std::get<OpKvWritePayload>(write.payload).kernel_name = kRingWriteKernel;
+        plan.ops.push_back(std::move(write));
+    }
+    add_ring_attention(plan, d, scratch);
+    add_row_quant(plan.ops, L, "attn_o_quant", q_width, kRowQuantPlain, scratch);
+    add_row_gemm(plan.ops, L, "attn_o_proj", q_width, H, rows, scratch);
+    return q_width;
+}
+
+// The FFN of the row decoder: gate and up in one GEMM, SwiGLU, down.
+uint32_t LayerGraph::Compiler::add_row_ffn(LayerPlan& plan) {
+    const auto     L     = static_cast<int32_t>(plan.logical_layer_id);
+    const uint32_t inter = std::max(128u, div_ceil_u32(spec.ffn.dense_intermediate_size, tp));
+    const uint64_t bytes = static_cast<uint64_t>(sram_tile_rows) * std::min(inter, H * 2u) * sizeof(uint16_t);
+    const SramSpan scratch{alloc_sram(bytes), bytes};
+    add_row_quant(plan.ops, L, "ffn_in_quant", H, kRowQuantPlain, scratch);
+    const size_t up = plan.ops.size();
+    add_row_gemm(plan.ops, L, "ffn_dense_gate_up", H, inter * 2u, rows, scratch);
+    const bool fp8 = dense_mme_dt == MmeDType::FP8_143;
+    if (!fp8) std::get<OpMmeGemmPayload>(plan.ops[up].payload).post_act_kernel = "swiglu_bf16";
+    add_row_quant(plan.ops, L, "ffn_act_quant", inter, kRowQuantSwiglu, scratch);  // SwiGLU inside
+    add_row_gemm(plan.ops, L, "ffn_dense_down", inter, H, rows, scratch);
+    return inter;
 }
 
 // O projection into the residual: one MME GEMM, or the grouped low-rank path: the FP8 block fake quant of o as its own
@@ -2965,7 +3406,7 @@ void LayerGraph::Compiler::add_indexer_select(LayerPlan& plan, const OpIndexerPa
     ip.topk             = candidates ? base.cand : base.topk;
     ip.entry0           = candidates ? 0u : base.entry0;
     plan.ops.push_back(indexer_op(L, candidates ? "idx_cand_select" : "idx_select", kDsv41IdxSelectKernel, ip, scratch));
-    plan.ops.push_back(indexer_op(L, candidates ? "idx_cand_emit" : "idx_emit", kDsv41IdxEmitKernel, ip, scratch));
+    plan.ops.push_back(indexer_op(L, candidates ? "idx_cand_emit" : "idx_emit", kKeyListEmitKernel, ip, scratch));
 }
 
 // model.py Indexer.forward :549-581 on an index source, decode rows: q = wq_b(qr) on the q latent's FP8 grid copy,
@@ -3072,7 +3513,7 @@ LayerOpNode LayerGraph::Compiler::rope_op(const LayerPlan& plan, const char* nam
     rp.head_dim    = head_dim;
     rp.rope_dim    = spec.attention.qk_rope_head_dim;
     rp.inverse     = inverse;
-    rp.table       = rope_table_key(spec.attention.rope, plan.is_sparse);
+    rp.table       = layer_rope_key(spec, plan.logical_layer_id, plan.is_sparse);
     const uint64_t values = static_cast<uint64_t>(rows) * heads * head_dim;
     const double   flops  = static_cast<double>(rows) * heads * rp.rope_dim * 3.0;
     return tpc_op(static_cast<int32_t>(plan.logical_layer_id), LayerOpKind::OpRope, name, scratch,
@@ -3096,6 +3537,12 @@ LayerOpNode LayerGraph::Compiler::act_quant_op(int32_t L, const char* name, uint
 LayerOpNode LayerGraph::Compiler::qk_norm_op(uint32_t L, const AttentionDims& d, SramSpan scratch) {
     OpNormPayload np = rms_payload(rows, d.hd);
     np.is_qk_norm    = true;
+    if (spec.norm.qk_norm_eps > 0.0) np.eps = static_cast<float>(spec.norm.qk_norm_eps);
+    if (spec.norm.weightless_qk()) { // every q head row of the step's tokens, then the k head rows
+        np.gemma_plus_one = false;
+        np.no_weight      = true;
+        np.rows_per_token = d.nq_local + d.nk_local;
+    }
     return tpc_op(static_cast<int32_t>(L), LayerOpKind::OpNorm, "attn_qk_norm", scratch,
                   TpcCost{static_cast<uint64_t>(rows) * (d.nq_local + d.nk_local) * d.hd * 4ull,
                           static_cast<double>(rows) * (d.nq_local + d.nk_local) * d.hd * 4.0, 0.5},
@@ -3104,16 +3551,17 @@ LayerOpNode LayerGraph::Compiler::qk_norm_op(uint32_t L, const AttentionDims& d,
 
 OpAttentionPayload LayerGraph::Compiler::attention_payload(const LayerPlan& plan, const AttentionDims& d) const {
     const SparseIndexerSpec& si = spec.attention.sparse_indexer;
+    const LayerPos pos = layer_position_of(spec, plan.logical_layer_id, plan.is_sparse);
     OpAttentionPayload ap{};
     ap.is_mla               = d.is_mla;
-    ap.has_rope             = spec.attention.rope.enabled;
+    ap.has_rope             = pos.rotate;  // rope.enabled unless the layer's own theta is 0
     ap.has_sparse_indexer   = plan.is_sparse && si.enabled;
     ap.use_int4_kv          = use_int4_kv;
     ap.tp8_lane_or_enforced = (tp == 8u) && spec.kv_cache.tp8_lane_or_ownership;
     ap.num_q_heads_local    = d.nq_local;
     ap.num_kv_heads_local   = d.nk_local;
     ap.head_dim             = d.hd;
-    ap.sliding_window       = plan.is_sliding ? spec.attention.sliding_window_size : 0u;
+    ap.sliding_window       = pos.window;  // the window on sliding layers, 0 on the others
     ap.block_diffusion_size = is_block_diff ? spec.decode_loop.block_diffusion.block_size : 0u;
     ap.mask_mode            = attention_mask_mode(is_block_diff, plan.is_sliding, ap.has_sparse_indexer);
     if (ap.has_sparse_indexer) {
@@ -3136,10 +3584,11 @@ OpAttentionPayload LayerGraph::Compiler::attention_payload(const LayerPlan& plan
         ap.has_output_gate  = true;
         ap.output_gate_type = "sigmoid";
     }
+    ap.query_scale   = static_cast<float>(spec.attention.query_scale);
     ap.has_attn_sink = spec.attention.attn_sink;
     ap.latent_kv     = spec.attention.latent_kv;
     ap.kv_row_elems  = kv_elems_per_token(d, spec.attention);
-    ap.rope_table    = rope_table_key(spec.attention.rope, plan.is_sparse);
+    ap.rope_table    = layer_rope_key(spec, plan.logical_layer_id, plan.is_sparse);
     ap.kernels       = attention_kernels(ap);
     return ap;
 }
@@ -3184,6 +3633,7 @@ void LayerGraph::Compiler::add_engram_fuse(LayerPlan& plan) {
 // (i) FFN: Width-Gated MoE OR Dense FFN; returns the down-proj K for the FFN collective.
 uint32_t LayerGraph::Compiler::add_ffn(LayerPlan& plan) {
     if (plan.is_moe && spec.ffn.moe.enabled) return dsv41 ? add_dsv41_moe(plan) : add_moe_ffn(plan);
+    if (row_decoder) return add_row_ffn(plan);
     return add_dense_ffn(plan);
 }
 
@@ -3201,7 +3651,8 @@ uint32_t LayerGraph::Compiler::add_dense_ffn(LayerPlan& plan) {
     if (dense_mme_dt == MmeDType::FP8_143) upp.aux_dequant_kernel = "fp8_dequant_bf16";
     plan.ops.push_back(gemm_op(static_cast<int32_t>(L), scratch, std::move(upp), edma_active));
 
-    plan.ops.push_back(residual_down_op(L, "ffn_dense_down", inter_local, rmw_residual_ok() && !has_post_norms()));
+    plan.ops.push_back(residual_down_op(L, "ffn_dense_down", inter_local,
+                                        rmw_residual_ok() && !has_post_norms()));
     return inter_local;
 }
 
@@ -3334,6 +3785,44 @@ void LayerGraph::Compiler::add_moe_shared_experts(LayerPlan& plan, SramSpan scra
     plan.ops.push_back(residual_down_op(L, "moe_shared_down", sh_i, opts.tune.enable_mme_rmw_residual));
 }
 
+// The front of an expert layer alone (LayerJob::kMoeFront, kMoeFrontJoined), one node a launch in launch order: the
+// matrix launches that only need the input first, then the input quant beside them, then what reads their results.
+LayerPlan LayerGraph::Compiler::compile_moe_front_layer(size_t slot_idx) {
+    LayerPlan      plan    = new_layer_plan(out_graph.selected_layer_ids_[slot_idx], slot_idx);
+    const auto     L       = static_cast<int32_t>(plan.logical_layer_id);
+    const uint32_t experts = spec.ffn.moe.n_routed_experts;
+    const uint32_t shared  = moe_shared_width(spec.ffn.moe);
+    const auto     gemm    = [&](const char* role, uint32_t k, uint32_t n) {
+        plan.ops.push_back(gemm_op(L, SramSpan{}, gemm_payload(role, MmeShapeKey{rows, k, n, MmeDType::BF16, 0u, 1u}), false));
+    };
+    if (opts.layer_job == LayerJob::kMoeFrontJoined) {
+        gemm("router_shared_up", H, experts + 2u * shared);
+    } else {
+        gemm("router_scores", H, experts);
+        gemm("shared_gate_up", H, 2u * shared);
+    }
+    plan.ops.push_back(moe_front_node(L, "input_quant", kMoeFrontQuantKernel));
+    plan.ops.push_back(moe_front_node(L, "router_pick", kMoeFrontPickKernel));
+    plan.ops.push_back(moe_front_node(L, "shared_act", kMoeFrontActKernel));
+    gemm("shared_down", shared, H);
+    for (const auto& op : plan.ops) plan.est_layer_us += op.est_us;
+    return plan;
+}
+
+// One vector launch of the front. Its payload carries what the binder rules read: the expert count, the top k and the
+// shared experts' width.
+LayerOpNode LayerGraph::Compiler::moe_front_node(int32_t L, const char* name, const char* kernel) {
+    OpMoeDispatchPayload mp{};
+    mp.router_kernel    = kernel;
+    mp.n_routed_experts = spec.ffn.moe.n_routed_experts;
+    mp.n_local_experts  = spec.ffn.moe.n_routed_experts;
+    mp.top_k            = spec.ffn.moe.num_experts_per_tok;
+    mp.moe_inter_local  = moe_shared_width(spec.ffn.moe);
+    mp.rows             = rows;
+    return tpc_op(L, LayerOpKind::OpMoeDispatch, name, SramSpan{},
+                  TpcCost{act_hidden_bytes, static_cast<double>(rows) * H, 0.5}, std::move(mp));
+}
+
 // DeepSeek V4.1 MoE (model.py MoE.forward) on dense local experts, every GEMM BF16 (D1): FP32 router logits, B11's
 // router, this rank's dense route weights and slot rows (expert e on rank e % world), the routed SwiGLU over every
 // (token, local expert) row, the batched down projection and the FP32 combine; then the shared expert, whole on every
@@ -3378,9 +3867,9 @@ uint32_t LayerGraph::Compiler::add_dsv41_moe(LayerPlan& plan) {
     return whole;
 }
 
-// The layers' routed experts are TP-sharded (banz/dsv41_moe_layout.hpp): every rank holds a slice of every expert.
+// The layers' routed experts are TP-sharded (banz/core/experts/pack_layout.hpp): every rank holds a slice of every expert.
 bool LayerGraph::Compiler::dsv41_tp_sharded_moe() const {
-    return tp > 1u && spec.sharding.ep_mode == banz::dsv41::kTpShardedExperts;
+    return tp > 1u && spec.sharding.ep_mode == banz::core::experts::kTpShardedExperts;
 }
 
 // One TPC launch of the 1214 MoE (router, slots, SwiGLU, combine). Its MoE payload carries what the binder rules
@@ -3468,19 +3957,39 @@ void LayerGraph::Compiler::build_epilogue() {
         static_cast<uint64_t>(std::min(epi_rows, sram_tile_rows)) * H * sizeof(uint16_t);
 
     out_graph.epilogue_ops_.push_back(final_norm_op(epi_rows, epi_sram_act_bytes));
-    out_graph.epilogue_ops_.push_back(lm_head_op(epi_rows));
+    if (row_decoder) {
+        add_row_head(out_graph.epilogue_ops_, epi_rows);
+    } else {
+        out_graph.epilogue_ops_.push_back(lm_head_op(epi_rows));
+    }
     // The 1214 head keeps FP32 logits for a host greedy pick first; its device argmax and sampler come later.
-    if (!dsv41) out_graph.epilogue_ops_.push_back(sample_op(epi_rows, epi_sram_act_bytes));
+    if (!dsv41 && !row_decoder) out_graph.epilogue_ops_.push_back(sample_op(epi_rows, epi_sram_act_bytes));
     arena.rewind(epi_mark);
 }
 
 LayerOpNode LayerGraph::Compiler::final_norm_op(uint32_t epi_rows, uint64_t epi_sram_act_bytes) {
     const uint64_t epi_act_hidden_bytes = static_cast<uint64_t>(epi_rows) * H * sizeof(uint16_t);
-    OpNormPayload np = rms_payload(epi_rows, H);
+    OpNormPayload np  = rms_payload(epi_rows, H);
+    np.gemma_plus_one = gemma_norm || spec.norm.final_weight_offset == 1.0;
+    if ((has_post_norms() || row_decoder) && !is_mhc) { // the last layer's FFN output is still to be added to the stream
+        np.kernel_name        = "residual_add_rms_norm_bf16";
+        np.fused_residual_add = true;
+    }
     if (dsv41) np.kernel_name = "banz_dsv4_hc_norm_q32_bf16"; // model.py head: hc_pre of the last streams, then norm
     const char* name = dspark == DsparkGraph::MtpDraft ? "mtp_final_norm" : "final_norm";
     return tpc_op(-2, LayerOpKind::OpNorm, name, SramSpan{sram_cur_va, epi_sram_act_bytes},
                   TpcCost{epi_act_hidden_bytes * 2ull, static_cast<double>(epi_rows) * H * 4.0, 0.8}, std::move(np));
+}
+
+// The head of the row decoder: FP32 logits of this rank's part of the vocabulary. A stored FP8 head has one scale a
+// kWeightScaleRows words, so a rank then holds whole blocks of words.
+void LayerGraph::Compiler::add_row_head(std::vector<LayerOpNode>& ops, uint32_t epi_rows) {
+    const bool     fp8   = dense_mme_dt == MmeDType::FP8_143;
+    const uint32_t part  = div_ceil_u32(spec.vocab_size, tp);
+    const uint32_t words = fp8 ? div_ceil_u32(part, kWeightScaleRows) * kWeightScaleRows : part;
+    const SramSpan scratch{sram_cur_va, sram_act_bytes};
+    add_row_quant(ops, -2, "lm_head_quant", H, kRowQuantPlain, scratch);
+    add_row_gemm(ops, -2, "lm_head", H, words, epi_rows, scratch, true);
 }
 
 // LM Head MME GEMM (+ 32K SRAM shortlist buffer).
@@ -3493,7 +4002,7 @@ LayerOpNode LayerGraph::Compiler::lm_head_op(uint32_t epi_rows) {
     const SramSpan shortlist{alloc_sram(shortlist_sz), shortlist_sz};
 
     OpMmeGemmPayload mp = gemm_payload("lm_head", MmeShapeKey{epi_rows, H, vocab_local, MmeDType::BF16, 0u, 1u});
-    if (dsv41) mp.shape.out_dtype = MmeDType::FP32; // model.py ParallelHead: FP32 logits
+    if (dsv41) mp.shape.out_dtype = MmeDType::FP32; // FP32 logits (model.py ParallelHead)
     mp.use_sram_shortlist = use_shortlist;
     mp.shortlist_vocab    = shortlist_v;
     LayerOpNode lm = gemm_op(-2, shortlist, std::move(mp), false);
@@ -3530,12 +4039,35 @@ OpSampleOrUnmaskPayload LayerGraph::Compiler::sample_payload() const {
     return sp;
 }
 
+// Fewer vector launches for a layer with norms before and after each block (banz/core/step_fusions.hpp); off: untouched.
+void LayerGraph::Compiler::fuse_launches() {
+    banz::core::StepFusions want;
+    std::string             err;
+    if (!banz::core::step_fusions_from(opts.fuse_launches, want, &err)) rep.errors.push_back(err);
+    if (!has_post_norms()) want.norms = want.heads = want.gate = false;
+    if (!want.any() || is_mhc || out_graph.layers_.empty()) return;
+    const size_t at     = out_graph.layers_.size() > 1u ? 1u : 0u; // the first layer has no norm before it
+    const auto   before = banz::core::layer_launches(out_graph.layers_[at].ops);
+    const auto   n      = banz::core::fuse_step_launches(want, out_graph.layers_, out_graph.epilogue_ops_);
+    const auto   after  = banz::core::layer_launches(out_graph.layers_[at].ops);
+    std::fprintf(stderr, "[core] launch fusions on: %u norms, %u heads, %u gates, %u cut quants over %zu layers; vector launches of layer "
+                 "%u: %u before, %u after (KV conversions apart: %u)\n", n.norms, n.heads, n.gates, n.quants,
+                 out_graph.layers_.size(), out_graph.layers_[at].logical_layer_id, before.vector, after.vector,
+                 after.kv_convert);
+    if (n.plains > 0u) std::fprintf(stderr, "[core] launch fusions: %u plain quants\n", n.plains);
+}
+
 // 7) Static Verification: Kernel Registry, SRAM < 48 MiB, HBM <= 94 GiB, Engram & Diffusion.
 void LayerGraph::Compiler::verify_kernels() {
     KernelCensus census;
     census.add(out_graph.prologue_ops_);
     for (const auto& lp : out_graph.layers_) census.add(lp.ops);
     census.add(out_graph.epilogue_ops_);
+    if (opts.layer_job != LayerJob::kWhole) {
+        // Kernels only a planned job names: outside the canonical upload list, loaded by the engine whose chain takes
+        // the job, which refuses by name one that is not (PlannedJob::emit).
+        for (const char* k : {kMoeFrontPickKernel, kMoeFrontQuantKernel}) census.missing.erase(k);
+    }
 
     rep.referenced_kernels.assign(census.referenced.begin(), census.referenced.end());
     rep.missing_kernels.assign(census.missing.begin(), census.missing.end());
@@ -3621,7 +4153,21 @@ void LayerGraph::Compiler::compute_hbm_budget() {
     }
 }
 
+bool kv_mapped_fits(const HbmBudgetBreakdown& hbm, uint64_t mapped_kv_bytes, std::string* err) {
+    const uint64_t rest  = hbm.total_hbm_bytes - std::min(hbm.total_hbm_bytes, hbm.kv_cache_bytes);
+    const bool     fits  = mapped_kv_bytes <= hbm.budget_limit_bytes &&
+                           rest <= hbm.budget_limit_bytes - mapped_kv_bytes;
+    if (!fits && err != nullptr) {
+        constexpr uint64_t kMiB = 1024ull * 1024ull;
+        *err = "chat memory mapped " + std::to_string(mapped_kv_bytes / kMiB) + " MiB, the HBM estimate counted " +
+               std::to_string(hbm.kv_cache_bytes / kMiB) + " MiB; with it the estimate exceeds its budget (" +
+               std::to_string(hbm.budget_limit_bytes / kMiB) + " MiB)";
+    }
+    return fits;
+}
+
 uint64_t LayerGraph::Compiler::kv_cache_budget_bytes(uint32_t active_attn_layers) const {
+    if (opts.kv_card_bytes > 0u) return align_up_u64(opts.kv_card_bytes, kAlign256);
     const double kv_bpp = kv_bytes_per_elem(spec.kv_cache.dtype);
     const double kv_elems_per_tok_per_layer = kv_elems_per_token(attention_dims(spec.attention, tp), spec.attention);
     const uint32_t blocks_per_seq = div_ceil_u32(opts.context_len, spec.kv_cache.block_tokens);
@@ -3930,6 +4476,11 @@ bool LayerGraph::bind_weights(const BnzwWeightMap& weights,
                     break;
                 }
                 case LayerOpKind::OpNorm: {
+                    if (const auto& np = std::get<OpNormPayload>(op.payload); np.post_norm_layer >= 0) {
+                        const char* post = op.name == "pre_ffn_norm" ? "post_attention_layernorm.weight"
+                                                                     : "post_feedforward_layernorm.weight";
+                        bind_any(op, "post_weight", {pfx + "layers." + std::to_string(np.post_norm_layer) + "." + post});
+                    }
                     if (op.name == "pre_mixer_norm") {
                         if (is_qwen4) {
                             // Qwen4 has NO standalone input_layernorm (norm lives in attn_hyper_connection.hc_norm)
@@ -3940,6 +4491,9 @@ bool LayerGraph::bind_weights(const BnzwWeightMap& weights,
                     } else if (op.name == "pre_ffn_norm") {
                         if (is_qwen4) {
                             bind_any(op, "weight", {lp + "mlp_hyper_connection.hc_norm.weight", lp + "post_attention_layernorm.weight"});
+                        } else if (spec_.norm.placement == "pre_and_post") {
+                            // post_attention_layernorm is post_attn_norm's here, never this one's.
+                            bind_any(op, "weight", {lp + "pre_feedforward_layernorm.weight"});
                         } else {
                             bind_any(op, "weight", {lp + "post_attention_layernorm.weight", lp + "pre_feedforward_layernorm.weight"});
                         }
@@ -3952,7 +4506,7 @@ bool LayerGraph::bind_weights(const BnzwWeightMap& weights,
                             bind_any(op, "q_a_norm", {lp + "self_attn.q_a_layernorm.weight"});
                         }
                         bind_any(op, "kv_a_norm", {lp + "self_attn.kv_a_layernorm.weight"});
-                    } else if (op.name == "attn_qk_norm") {
+                    } else if (op.name == "attn_qk_norm" && !spec_.norm.weightless_qk()) {
                         bind_any(op, "q_norm", {lp + "self_attn.q_norm.weight"});
                         bind_any(op, "k_norm", {lp + "self_attn.k_norm.weight"});
                     } else if (op.name == "final_norm") {
@@ -4010,6 +4564,12 @@ bool LayerGraph::bind_weights(const BnzwWeightMap& weights,
                             bind_any(op, "w_q", {lp + "self_attn.q_proj.weight"});
                             bind_any(op, "w_k", {lp + "self_attn.k_proj.weight"});
                             bind_any(op, "w_v", {lp + "self_attn.v_proj.weight"});
+                            // A gate tensor of its own, unless q_proj holds the gate too (more rows than q).
+                            const auto*   q      = weights.find(lp + "self_attn.q_proj.weight");
+                            const int64_t q_rows = spec_.attention.num_attention_heads * spec_.attention.head_dim / ws;
+                            if (spec_.attention.attention_output_gate) {
+                                bind_any(op, "w_gate", {lp + "self_attn.gate_proj.weight"}, !q || q->dim(0) == q_rows);
+                            }
                         }
                     } else if (mp.role == "attn_o_proj") {
                         bind_any(op, "weight", {lp + "self_attn.o_proj.weight"});

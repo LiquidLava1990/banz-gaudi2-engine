@@ -4,7 +4,8 @@
 // real pack, and a real pack round trip.
 // Use: test_weight_upload <tree root> [real pack folder] [packs root]
 #include "banz/layer_graph.hpp"
-#include "banz/weight_upload.hpp"
+#include "banz/load/weight_upload.hpp"
+#include "pack_writer.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -32,110 +33,7 @@ void check(bool ok, const std::string& what) {
     std::printf("[FAIL] %s\n", what.c_str());
 }
 
-struct PackTensor {
-    std::string          name, dtype;
-    std::vector<int64_t> shape, global;
-    std::vector<uint8_t> data;
-    std::string          mode    = "rep";
-    int                  axis    = -1;
-    int                  index   = -1; // shard_index; -1 leaves it out of the TOC
-    bool                 bad_crc = false;
-};
-
-struct PackInfo {
-    uint32_t toc_crc    = 0u;
-    uint64_t data_bytes = 0u;
-    uint64_t file_bytes = 0u;
-    uint32_t count      = 0u;
-};
-
-uint64_t align_up(uint64_t v, uint64_t a) {
-    return (v + a - 1u) / a * a;
-}
-
-std::string dims(const std::vector<int64_t>& d) {
-    std::string s = "[";
-    for (size_t i = 0; i < d.size(); ++i) s += (i ? "," : "") + std::to_string(d[i]);
-    return s + "]";
-}
-
-std::string hex32(uint32_t v) {
-    char buf[16];
-    std::snprintf(buf, sizeof(buf), "0x%08x", v);
-    return buf;
-}
-
-std::string toc_entry(const PackTensor& t, uint64_t off) {
-    const uint32_t crc = ge::bnzw_crc32_update(0u, t.data.data(), t.data.size()) ^ (t.bad_crc ? 1u : 0u);
-    return "{\"name\":\"" + t.name + "\",\"dtype\":\"" + t.dtype + "\",\"shape\":" + dims(t.shape) +
-           ",\"global_shape\":" + dims(t.global.empty() ? t.shape : t.global) + ",\"offset\":" + std::to_string(off) +
-           ",\"nbytes\":" + std::to_string(t.data.size()) + ",\"shard_mode\":\"" + t.mode +
-           "\",\"shard_axis\":" + std::to_string(t.axis) +
-           (t.index >= 0 ? ",\"shard_index\":" + std::to_string(t.index) : std::string()) +
-           ",\"crc32\":\"" + hex32(crc) + "\"}";
-}
-
-std::string toc_json(const std::vector<PackTensor>& ts, const std::vector<uint64_t>& offs, uint32_t rank,
-                     uint32_t world, bool ep) {
-    std::string j = "{\"format\":\"bnzw\",\"version\":2,\"model_id\":\"b8-test\",\"rank\":" + std::to_string(rank) +
-                    ",\"world_size\":" + std::to_string(world) + ",\"ep\":" + (ep ? "true" : "false") +
-                    ",\"align_bytes\":256,\"tensors\":[";
-    for (size_t i = 0; i < ts.size(); ++i) j += (i ? "," : "") + toc_entry(ts[i], offs[i]);
-    return j + "]}";
-}
-
-ge::BnzwHeader pack_header(uint32_t rank, uint32_t world, size_t count, size_t toc_len, uint64_t end) {
-    ge::BnzwHeader h{};
-    std::memcpy(h.magic, ge::kBnzwMagic, 8);
-    h.version      = 2u;
-    h.rank         = rank;
-    h.world_size   = world;
-    h.align_bytes  = 256u;
-    h.tensor_count = static_cast<uint32_t>(count);
-    h.toc_offset   = 72u;
-    h.toc_len      = toc_len;
-    h.data_offset  = align_up(72u + toc_len, 256u);
-    h.data_bytes   = align_up(end, 256u);
-    return h;
-}
-
-// v2 pack: 64 B header, 8 B extension (TOC CRC32), JSON TOC, 256 B aligned tensor data.
-PackInfo write_pack(const std::string& path, const std::vector<PackTensor>& ts, uint32_t rank = 0u,
-                    uint32_t world = 1u, bool ep = false) {
-    std::vector<uint64_t> offs;
-    uint64_t              end = 0u;
-    for (const auto& t : ts) {
-        offs.push_back(align_up(end, 256u));
-        end = offs.back() + t.data.size();
-    }
-    const std::string         toc = toc_json(ts, offs, rank, world, ep);
-    const ge::BnzwHeader      h   = pack_header(rank, world, ts.size(), toc.size(), end);
-    const ge::BnzwHeaderV2Ext ext{ge::bnzw_crc32_update(0u, reinterpret_cast<const uint8_t*>(toc.data()), toc.size()), 0u};
-    std::vector<uint8_t> file(h.data_offset + h.data_bytes, 0u);
-    std::memcpy(file.data(), &h, sizeof(h));
-    std::memcpy(file.data() + 64, &ext, sizeof(ext));
-    std::memcpy(file.data() + 72, toc.data(), toc.size());
-    for (size_t i = 0; i < ts.size(); ++i) std::memcpy(file.data() + h.data_offset + offs[i], ts[i].data.data(), ts[i].data.size());
-    std::ofstream(path, std::ios::binary).write(reinterpret_cast<const char*>(file.data()), static_cast<std::streamsize>(file.size()));
-    return {ext.toc_crc32, h.data_bytes, file.size(), h.tensor_count};
-}
-
-std::vector<uint8_t> random_bytes(size_t n, uint32_t seed) {
-    std::mt19937         rng(seed);
-    std::vector<uint8_t> v(n);
-    for (auto& b : v) b = static_cast<uint8_t>(rng());
-    return v;
-}
-
-PackTensor tensor(const std::string& name, const std::string& dt, std::vector<int64_t> shape, size_t bytes,
-                  uint32_t seed) {
-    PackTensor t;
-    t.name  = name;
-    t.dtype = dt;
-    t.shape = std::move(shape);
-    t.data  = random_bytes(bytes, seed);
-    return t;
-}
+using namespace banz::testing;
 
 std::vector<PackTensor> small_model() {
     return {tensor("model.embed_tokens.weight", "BF16", {300, 2}, 1200u, 1u),
@@ -775,6 +673,114 @@ void test_ep_pack_manifest(const std::string& tree, const std::string& dir) {
           "the manifest's expert count is applied: a stacked slice one expert too long is refused: " + bad.err);
 }
 
+// ---- guest records behind evenly spaced record sets (RecordRoom) ----
+
+constexpr uint32_t kRoomExperts = 16u;  // of a layer, the whole model
+
+std::string room_prefix(uint32_t layer) { return "layers." + std::to_string(layer) + ".ffn.experts."; }
+
+// One record: scale then weight of two matrices, sizes that leave alignment gaps inside it.
+std::vector<PackTensor> room_record(uint32_t layer, uint32_t e, uint32_t world, uint32_t grown = 0u) {
+    std::vector<PackTensor> out;
+    const int64_t           sizes[] = {40, 700, 40, 900};
+    const char*             parts[] = {".w1.scale", ".w1.weight", ".w2.scale", ".w2.weight"};
+    for (uint32_t k = 0u; k < 4u; ++k) {
+        PackTensor t = tensor(room_prefix(layer) + std::to_string(e) + parts[k], "I8", {sizes[k] + grown}, uint64_t(sizes[k]) + grown,
+                              1000u * layer + 10u * e + k);
+        t.global = t.shape, t.mode = "ep", t.axis = 0, t.index = int(e % world);
+        out.push_back(std::move(t));
+    }
+    return out;
+}
+
+// A pack folder of `world` ranks, 2 layers: a norm, the rank's records, a gate a layer. `odd`: that expert is larger.
+std::vector<std::vector<PackTensor>> write_room_pack(const std::string& dir, uint32_t world, uint32_t odd = ~0u) {
+    fs::create_directories(dir);
+    std::vector<std::vector<PackTensor>> ranks(world);
+    std::string                          rows;
+    for (uint32_t r = 0u; r < world; ++r) {
+        auto& ts = ranks[r];
+        for (uint32_t l = 0u; l < 2u; ++l) {
+            const std::string at = "layers." + std::to_string(l);
+            ts.push_back(tensor(at + ".norm.weight", "BF16", {33}, 66u, 7u + l));
+            for (uint32_t e = r; e < kRoomExperts; e += world) {
+                for (auto& t : room_record(l, e, world, e == odd ? 300u : 0u)) ts.push_back(std::move(t));
+            }
+            ts.push_back(tensor(at + ".gate.bias", "F32", {16}, 64u, 90u + l));
+        }
+        const std::string file = "rank" + std::to_string(r) + ".bnzw";
+        rows += (r != 0u ? ", " : "") + rank_json(r, file, write_pack(dir + "/" + file, ts, r, world, world > 1u));
+    }
+    std::ofstream(dir + "/manifest.json") << "{\"format\": \"bnzw\", \"world_size\": " << world << ", \"ep\": "
+                                          << (world > 1u ? "true" : "false") << ", \"model_id\": \"rooms\", \"ranks\": [" << rows << "]}\n";
+    return ranks;
+}
+
+bw::PlanRequest room_request(const std::string& dir, uint32_t world, uint32_t rank) {
+    bw::PlanRequest req           = request(dir, world, rank);
+    req.sharding.ep_mode          = "ep_local_experts";
+    req.sharding.n_routed_experts = kRoomExperts;
+    return req;
+}
+
+// Every own tensor and every guest is byte exact on the card, guest k is record n_own + k of its set's stride.
+void check_rooms(const std::string& dir, uint32_t world, uint32_t rank) {
+    const std::string at    = "rooms TP" + std::to_string(world) + " rank " + std::to_string(rank) + ": ";
+    const auto        ranks = write_room_pack(dir, world);
+    bw::PlanRequest   req   = room_request(dir, world, rank);
+    const auto        plain = plan_of(req);
+    const uint32_t    next = (rank + 1u) % world, last = (rank + world - 1u) % world;
+    req.rooms = {{room_prefix(0u), {next + world, last}}, {room_prefix(1u), {last + world}}};
+    const auto       plan = plan_of(req);
+    bw::SimulatedHbm hbm(0x1000000000ull, 1ull << 30, 4096u, 3u);
+    bw::UploadReport rep;
+    std::string      err;
+    check(upload(plan, hbm, rep, err), at + "upload: " + err);
+    bool own = true, guests = true, places = true;
+    for (const auto& t : ranks[rank]) own = own && device_equals(hbm, rep.weights, t);
+    const auto va = [&](uint32_t l, uint32_t e, const char* part) {
+        const auto* v = rep.weights.find(room_prefix(l) + std::to_string(e) + part);
+        return v == nullptr ? 0ull : v->addr;
+    };
+    for (const auto& room : req.rooms) {
+        const uint32_t l = room.prefix == room_prefix(0u) ? 0u : 1u, n = kRoomExperts / world;
+        for (uint32_t k = 0u; k < room.guests.size(); ++k) {
+            for (const auto& t : room_record(l, room.guests[k], world)) guests = guests && device_equals(hbm, rep.weights, t);
+            for (const char* part : {".w1.scale", ".w1.weight", ".w2.scale", ".w2.weight"}) {
+                const uint64_t first = va(l, rank, part), stride = va(l, rank + world, part) - first;
+                places = places && va(l, room.guests[k], part) == first + (n + k) * stride;
+            }
+        }
+    }
+    check(own, at + "every tensor of the rank's own file byte exact");
+    check(guests, at + "every guest byte exact as its owner's file has it");
+    check(places, at + "guest k is record n_own + k at the own stride");
+    check(rep.crc_verified == plan.tensors.size() && plan.tensors.size() == plain.tensors.size() + 12u, at + "the guests' CRCs are checked too");
+    const uint64_t stride = va(0u, rank + world, ".w1.scale") - va(0u, rank, ".w1.scale");
+    check(plan.weights_bytes == plain.weights_bytes + 3u * stride, at + "the region grows by the guests' records and nothing else");
+}
+
+void test_record_rooms(const std::string& dir) {
+    for (const uint32_t world : {2u, 4u, 8u}) {
+        for (uint32_t rank = 0u; rank < world; ++rank) check_rooms(dir + "/rooms" + std::to_string(world), world, rank);
+    }
+    bw::PlanRequest one = room_request(dir + "/rooms4", 4u, 1u);
+    const auto      was = plan_of(one);
+    one.rooms           = {{room_prefix(0u), {}}};
+    const auto now      = plan_of(one);
+    check(now.weights_bytes == was.weights_bytes && now.spans.size() == was.spans.size(), "a room without guests changes nothing");
+    one.rooms = {{room_prefix(0u), {5u}}};
+    check(plan_refused(one, "is the rank's own"), "a guest the rank owns is refused");
+    one.rooms = {{room_prefix(0u), {18u}}};
+    check(plan_refused(one, "guest layers.0.ffn.experts.18."), "a guest no file holds is refused by name");
+    one.rooms = {{"layers.7.ffn.experts.", {2u}}};
+    check(plan_refused(one, "no record of layers.7."), "a set the rank does not hold is refused");
+    write_room_pack(dir + "/rooms_odd", 4u, 5u);
+    bw::PlanRequest odd = room_request(dir + "/rooms_odd", 4u, 1u);
+    odd.rooms           = {{room_prefix(0u), {2u}}};
+    check(plan_refused(odd, "not evenly spaced"), "records of two sizes leave no room behind them");
+}
+
 std::vector<uint8_t> file_bytes(const std::string& path, uint64_t off, uint64_t n) {
     std::vector<uint8_t> v(static_cast<size_t>(n));
     std::ifstream        f(path, std::ios::binary);
@@ -836,6 +842,7 @@ int main(int argc, char** argv) {
     test_sharding_refusals(dir);
     test_ep_expert_mapping(dir);
     test_ep_pack_manifest(tree, dir);
+    test_record_rooms(dir);
     test_manifest(dir);
     test_crc_and_read_back(dir);
     test_dma_timeout_holds_region(dir);
@@ -846,10 +853,10 @@ int main(int argc, char** argv) {
     test_fit_check_saturates(dir);
     test_plan_views_checked(dir);
     test_op_weight_vas();
-    test_plan_real_packs(tree, argc > 3 ? argv[3] : "/mnt/fastmodels/banz-packs");
-    const std::string real = argc > 2 ? argv[2] : "/mnt/fastmodels/banz-packs/glm53_flash_tp4_mtp_l45";
+    test_plan_real_packs(tree, argc > 3 ? argv[3] : "/data/banz-packs");
+    const std::string real = argc > 2 ? argv[2] : "/data/banz-packs/glm53_flash_tp4_mtp_l45";
     test_real_pack(tree, real);
-    test_real_sidecar(tree, real, "/mnt/fastmodels/banz-packs/qwen4_tp1_g2fp8_nfast_c2/vision");
+    test_real_sidecar(tree, real, "/data/banz-packs/qwen4_tp1_g2fp8_nfast_c2/vision");
     std::printf("test_weight_upload: %d checks, %d failures\n", g_checks, g_failures);
     return g_failures == 0 ? 0 : 1;
 }

@@ -17,8 +17,14 @@ import copy
 import json
 import os
 import re
+import sys
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
+
+# The DeepSeek V4.1 pack modules live in the add-on; they are imported by name, only for a spec that needs them.
+_DSV41_PACK_DIR = str(Path(__file__).resolve().parents[1] / "addons" / "dsv41" / "pack")
+if _DSV41_PACK_DIR not in sys.path:
+    sys.path.append(_DSV41_PACK_DIR)
 
 GIB = 1024**3
 HBM_FIT_GIB = 82.0  # the V1 forge fit line per Gaudi 2 rank: 96 GiB card with KV and workspace beside the weights
@@ -30,7 +36,7 @@ MULTIMODAL_PREFIXES = ("vision.", "visual.", "vision_tower.", "vision_model.", "
 # /mnt/data2 cannot hold the TP4 pack (294 GiB) and the engram table (189 GiB) above its 10% floor once the
 # abliteration bake lands there (12-16 14:10 ET: 953 GiB free of 3,667); /mnt/data1 had 2,406 GiB free.
 PACKS_ROOT = "/mnt/data1/banz-packs"
-V1_PACKS_ROOT = "/mnt/fastmodels/banz-packs"  # where the V1 wrapper (banz_forge._unified_runner_cmd_args) reads packs
+V1_PACKS_ROOT = "/data/banz-packs"  # where the V1 wrapper (banz_forge._unified_runner_cmd_args) reads packs
 SIDECAR_DIR = "vision"  # <pack>/vision: the encoder sidecar B8's weight_upload streams (sidecar_dirs)
 TRADING_MODULE = 6
 OWNER_GATES = (("OWNER_FREED_CARD6", "yes"), ("BANZ_ALLOW_MODULE_6", "1"))

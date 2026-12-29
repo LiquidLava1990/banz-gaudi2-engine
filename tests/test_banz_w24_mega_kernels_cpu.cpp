@@ -11,7 +11,7 @@
 // Pure CPU-only C++20 verification (ZERO Gaudi device touches!).
 // Compile & run on Gaudi:
 //   g++ -O2 -std=c++20 -Wall -Wextra -Werror test_banz_w24_mega_kernels_cpu.cpp -o test_banz_w24_mega_kernels_cpu
-//   ./test_banz_w24_mega_kernels_cpu --tpc-dir "/mnt/data2/Deletable Test/gemini/w24_build/tpc_elfs"
+//   ./test_banz_w24_mega_kernels_cpu --tpc-dir "/opt/banz-work"
 
 #include <algorithm>
 #include <array>
@@ -1247,7 +1247,7 @@ void test_kernel3_moe_router_fast() {
 } // namespace
 
 int main(int argc, char** argv) {
-  std::string tpc_dir = "/mnt/data2/Deletable Test/gemini/w24_build/tpc_elfs";
+  std::string tpc_dir = "/opt/banz-work";
   for (int i = 1; i + 1 < argc; ++i) {
     if (std::strcmp(argv[i], "--tpc-dir") == 0) tpc_dir = argv[i + 1];
   }

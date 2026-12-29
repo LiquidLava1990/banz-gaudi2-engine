@@ -64,7 +64,7 @@ async fn captured(path: &str, body: &Value) -> ConversationRequest {
 }
 
 fn ids_of(req: &ConversationRequest, enc: &TokenizerEncoder) -> Vec<u32> {
-    dsv41_serve::render(req)
+    dsv41_serve::render(req, None)
         .expect("1214 render")
         .encode(enc)
         .expect("1214 encode")
@@ -103,7 +103,7 @@ async fn mismatches(enc: &TokenizerEncoder) -> (usize, Vec<String>) {
                 // HF turns a user-typed `<think>` into the control token; the server keeps user text
                 // literal (no prompt injection), so only the rendered text must match here.
                 let text_key = if shape == "openai" { "text" } else { "anthropic_text" };
-                let got = dsv41_serve::render(&req).expect("1214 render").rendered_text();
+                let got = dsv41_serve::render(&req, None).expect("1214 render").rendered_text();
                 if got != case[text_key].as_str().unwrap() {
                     bad.push(format!("{name} {shape}: rendered text differs"));
                 }

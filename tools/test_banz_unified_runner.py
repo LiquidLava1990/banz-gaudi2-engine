@@ -5,8 +5,8 @@
 Validates the spec-driven unified runner across:
   - Built-in `--selftest` and `--list-levers`
   - 2 live production models + real BNZW v2 packs + offline MME caches:
-      1. GLM-5.3-Flash (`models/glm53_flash.json` + `/mnt/fastmodels/banz-packs/glm53_flash_tp4`)
-      2. Qwen4-35B-A3B (`models/qwen4_35b_a3b.json` + `/mnt/fastmodels/banz-packs/qwen4_tp1_g2fp8_nfast`)
+      1. GLM-5.3-Flash (`models/glm53_flash.json` + `/data/banz-packs/glm53_flash_tp4`)
+      2. Qwen4-35B-A3B (`models/qwen4_35b_a3b.json` + `/data/banz-packs/qwen4_tp1_g2fp8_nfast`)
   - All 6 Q4-2026 frontier synth presets (10 distinct models):
       3. ERNIE-5.5-Flash
       4. Ling-3.2-Flash
@@ -33,23 +33,19 @@ from typing import Any, Dict, List, Optional, Tuple
 import pytest
 
 from shipped_models import SHIPPED_MODEL_SPECS
+import unified_runner_bin
 
 TOOLS_DIR = Path(__file__).resolve().parent
 REPO_ROOT = TOOLS_DIR.parent
 MODELS_DIR = REPO_ROOT / "models"
 PRESETS_DIR = TOOLS_DIR / "synth_presets"
 
-DEFAULT_RUNNER_BIN = Path(
-    os.environ.get(
-        "BANZ_UNIFIED_RUNNER_BIN",
-        "/mnt/data2/Deletable Test/gemini/w12_c/banz_unified_runner",
-    )
-)
+DEFAULT_RUNNER_BIN = unified_runner_bin.find(REPO_ROOT)  # the build folder CMake made it in
 DEFAULT_TPC_DIR = Path(
     os.environ.get("BANZ_TPC_DIR", str(REPO_ROOT / "build" / "tpc_elfs"))
 )
-GLM53_PACK_DIR = Path("/mnt/fastmodels/banz-packs/glm53_flash_tp4")
-QWEN4_PACK_DIR = Path("/mnt/fastmodels/banz-packs/qwen4_tp1_g2fp8_nfast")
+GLM53_PACK_DIR = Path("/data/banz-packs/glm53_flash_tp4")
+QWEN4_PACK_DIR = Path("/data/banz-packs/qwen4_tp1_g2fp8_nfast")
 GLM53_MME_CACHE = REPO_ROOT / "build" / "mme_caches" / "glm53_mme_tp4_p8.bzf1"
 QWEN4_MME_CACHE = REPO_ROOT / "build" / "mme_caches" / "qwen4_mme_tp1_p6.bzf1"
 

@@ -1,0 +1,298 @@
+{
+ "note": "Hand judgements, applied over the generated entries by tools/lever_register.py seed (they win and mark the entry judged=hand). status.<model>.with names the switches set together with the candidate value. Judged 12-23 from the web of record and the run scripts named in reason.",
+ "switches": {
+  "BANZ_ATTN_GATHER": {
+   "kind": "speed", "values": ["off", "exact", "block"], "default": "off", "layouts": ["TP1"], "text": "same",
+   "needs": {"kernels": ["banz_attn_gather_int4_bf16"], "spec": [], "firmware": "", "switches": {}},
+   "web": ["GW_CORE_ATTN_KERNEL_QWEN4_CARD", "GW_CORE_QWEN4_FAST_LONG_GATE"],
+   "status": {
+    "qwen4": {"state": "candidate", "value": "exact", "reason": "exact: +6.6 to +13.4 percent in all 8 cells, texts equal (core/ATTENTION_RESULT.md); 36 of 36 at 1 and 8 chats with tile4 copy off; in q6a. block writes other texts, long gate open. Split count by KV heads needed above one card, so TP1 only", "web": ["GW_CORE_QWEN4_FAST_LONG_GATE"]},
+    "dsv41": {"state": "off", "value": "", "reason": "the gather rules refuse DeepSeek's KV (FP4 pages, 512 dims, window ring, sink term): needs a load step first (core/ATTENTION_RESULT.md engine side)", "web": []},
+    "glm53": {"state": "not judged", "value": "", "reason": "", "web": []}}},
+  "BANZ_TPC_CODE_LOAD": {
+   "kind": "speed", "values": ["0", "32", "64", "32wait", "64wait", "32nowait", "64nowait"], "default": "0", "text": "same",
+   "needs": {"kernels": [], "spec": [], "firmware": "", "switches": {"BANZ_TPC_CODE_LOAD_SKIP": "the model's hang list, set with it (status.with)"}},
+   "status": {
+    "qwen4": {"state": "candidate", "value": "32wait", "with": {"BANZ_TPC_CODE_LOAD_SKIP": "banz_moe_dedup_pack_f8_bf16"}, "reason": "hung 3 of 3 boots without skipping the pack kernel (GW_W32_HANG_RATE_AND_SPLIT); 8 chats once lost a completion signal (GW_QWEN4_CODE_LOAD_CARD), so the hang soak gates it; in q6a", "web": ["GW_W32_HANG_RATE_AND_SPLIT", "GW_CORE_QWEN4_FAST_LONG_GATE"]},
+    "dsv41": {"state": "candidate", "value": "32wait", "with": {"BANZ_TPC_CODE_LOAD_SKIP": "banz_dsv4_dd_kv_keylist,banz_dsv4_dec_dq_pcie_send_bf16,banz_dsv4_dec_route_rmw_i32"}, "reason": "round 14 arm allc (run_dsfast_short.py) with DeepSeek's three skipped kernels", "web": ["GW_W32_HANG_RATE_AND_SPLIT"]},
+    "glm53": {"state": "not judged", "value": "", "reason": "", "web": []}}},
+  "BANZ_TPC_CODE_LOAD_SKIP": {
+   "kind": "speed", "values": [], "default": "", "text": "same",
+   "needs": {"kernels": [], "spec": [], "firmware": "", "switches": {"BANZ_TPC_CODE_LOAD": "32wait"}},
+   "status": {
+    "qwen4": {"state": "candidate", "value": "banz_moe_dedup_pack_f8_bf16", "reason": "companion of BANZ_TPC_CODE_LOAD, never tried alone", "web": ["GW_W32_HANG_RATE_AND_SPLIT"]},
+    "dsv41": {"state": "live", "value": "banz_dsv4_dd_kv_keylist,banz_dsv4_dec_dq_pcie_send_bf16,banz_dsv4_dec_route_rmw_i32", "reason": "live in ds4a-20261223; companion of BANZ_TPC_CODE_LOAD, never tried alone", "web": []},
+    "glm53": {"state": "not judged", "value": "", "reason": "", "web": []}}},
+  "BANZ_QWEN4_P3_GDN_TILE4_COW": {
+   "kind": "speed", "values": ["0", "1"], "default": "0", "text": "changes",
+   "status": {"qwen4": {"state": "live", "value": "0", "reason": "1 (tile4 copy on write) reads one GDN state layout as the other when compact slot decode runs: 27 of 36 at 8 long chats, 0 gives 36 of 36 at 0.98 to 1.02 of the speed; live since q5b", "web": ["GW_QWEN4_EIGHT_CHATS_CAUSE", "GW_QWEN4_Q5B_LIVE"]}}},
+  "BANZ_CHAIN_POOL_BUDGET": {
+   "kind": "operational", "text": "same",
+   "status": {"dsv41": {"state": "candidate", "value": "0", "reason": "round 14 arms keep the chain pool budget at 0 until the detached chain crash fix is staged; a crash guard, not a speed switch", "web": ["GW_CORE_CHAIN_POOL_DETACHED_CRASH"]}}},
+  "BANZ_DSV41_PROF_STEP": {
+   "kind": "debug", "text": "same",
+   "status": {"dsv41": {"state": "live", "value": "1", "reason": "live in ds4a-20261223; round 14 arms print step profiles for the judge; measurement only", "web": []}}},
+  "BANZ_HANG_REPORT": {
+   "kind": "operational", "text": "same",
+   "status": {"qwen4": {"state": "live", "value": "1", "reason": "set by release q5b-20261223; hang report only", "web": []},
+              "dsv41": {"state": "live", "value": "1", "reason": "live in ds4a-20261223; round 14 arms; hang report only", "web": []}}},
+  "BANZ_DSV41_CM_HOT_DECODE": {
+   "kind": "speed", "values": ["0", "16"], "default": "0", "layouts": ["TP4", "EP4"], "text": "unknown",
+   "status": {"dsv41": {"state": "candidate", "value": "16", "with": {"BANZ_DSV41_COMPACT_MOE_HOT_MIN_PCT": "0", "BANZ_DSV41_HOT_EXPERT_FP8_MIB": "auto"}, "reason": "round 14 DeepSeek fast part (ds3e bundle): FP8 hot set from decode steps, part hot of run_dsfast_short.py", "web": ["GW_DSV41_HOT_DECODE", "GW_DSV41_HOT_DS3C"], "expected_pct": 5.0}}},
+  "BANZ_DSV41_COMPACT_MOE_HOT_MIN_PCT": {
+   "kind": "speed", "default": "12", "layouts": ["TP4", "EP4"], "text": "unknown",
+   "needs": {"kernels": [], "spec": [], "firmware": "", "switches": {"BANZ_DSV41_CM_HOT_DECODE": "16"}},
+   "status": {"dsv41": {"state": "live", "value": "0", "reason": "live in ds4a-20261223; companion of BANZ_DSV41_CM_HOT_DECODE=16 (set with it), never tried alone; live ds3b2 has 12", "web": []}}},
+  "BANZ_DSV41_PREWARM_BUCKETS": {
+   "kind": "serving", "layouts": ["TP4", "EP4"], "text": "same",
+   "status": {"dsv41": {"state": "live", "value": "6,8,24,48,64,96,128,2048", "reason": "live in ds4a-20261223; round 14 list adds 128 to live's 6,8,24,48,64,96,2048; the runner capped prewarm at 128 rows and dropped 2,048 without a word until the fix of round 14b", "web": ["GW_DSV41_PREWARM_2048_DROPPED"]}}},
+  "BANZ_DSV41_CM_HOT_INTERLEAVE": {
+   "kind": "speed", "values": ["0", "1"], "default": "0", "layouts": ["TP4", "EP4"], "text": "unknown",
+   "needs": {"kernels": [], "spec": [], "firmware": "", "switches": {"BANZ_DSV41_CM_HOT_DECODE": "16"}},
+   "status": {"dsv41": {"state": "candidate", "value": "1", "reason": "round 14 DeepSeek fast part: hot launches inside the cold chain, needs the hot set", "web": ["GW_DSV41_HOT_DS3C"]}}},
+  "BANZ_DSV41_CM_MID_AHEAD": {
+   "kind": "speed", "values": ["0", "2"], "default": "0", "layouts": ["TP4", "EP4"], "text": "unknown",
+   "needs": {"kernels": ["banz_dsv41_cm_mid_inline_bf16"], "spec": [], "firmware": "", "switches": {}},
+   "status": {"dsv41": {"state": "live", "value": "2", "reason": "live in ds4a-20261223; round 14 DeepSeek fast part: inline mid body", "web": []}}},
+  "BANZ_DSV41_CM_TURN_OVERLAP": {
+   "kind": "speed", "values": ["0", "3"], "default": "0", "layouts": ["TP4", "EP4"], "text": "unknown",
+   "status": {"dsv41": {"state": "candidate", "value": "3", "reason": "round 14 DeepSeek fast part: early Down pair and stage preload", "web": ["GW_DSV41_CM_TURN_OVERLAP"]}}},
+  "BANZ_DSV41_EP4_JOIN6": {
+   "kind": "speed", "values": ["0", "1"], "default": "0", "layouts": ["EP4"], "text": "unknown",
+   "needs": {"kernels": ["banz_dsv4_ep4_join6_f8"], "spec": [], "firmware": "", "switches": {}},
+   "status": {"dsv41": {"state": "live", "value": "1", "reason": "live in ds4a-20261223; round 14 DeepSeek fast part: joined 6 row program (unpack, SwiGLU, shared mid)", "web": ["GW_DSV41_EP4_JOIN6"]}}},
+  "BANZ_DSV41_EP4_JOIN6_LU": {
+   "kind": "speed", "values": ["0", "1"], "default": "0", "layouts": ["EP4"], "text": "changes",
+   "needs": {"firmware": "", "kernels": ["banz_dsv4_ep4_join6_lu_f8", "banz_dsv4_ep4_sram_pack_qman_kperm"], "spec": [], "switches": {"BANZ_DSV41_EP4_JOIN6": "1"}},
+   "status": {"dsv41": {"reason": "built in lane unpackcut 12-25, no card run yet: LU unpack in the 6 row loop, K-permuted rows from its SwiGLU and pack", "state": "candidate", "value": "1", "web": ["GW_UNPACKCUT_LU6_1225"]}}},
+  "BANZ_DSV41_SINK_LEAN": {
+   "kind": "speed", "values": ["0", "1"], "default": "0", "layouts": ["TP4", "EP4"], "text": "unknown",
+   "needs": {"kernels": ["mla_dsa_attn_decode_sink_lean_bf16"], "spec": [], "firmware": "", "switches": {}},
+   "status": {"dsv41": {"state": "live", "value": "1", "reason": "live in ds4a-20261223; round 14 DeepSeek fast part: lean sink at 1, 3 and 5 chats", "web": ["GW_DS1U_SINK_LEAN_WALK"]}}},
+  "BANZ_DSV41_HOT_CHAT_FIRST": {
+   "kind": "speed", "values": ["0", "1"], "default": "0", "layouts": ["TP4", "EP4"], "text": "same",
+   "status": {"dsv41": {"state": "live", "value": "1", "reason": "live in ds4a-20261223: chat memory first, then the auto FP8 hot set from what is left (engine/include/banz/core/experts/hot_budget.hpp:16)", "web": ["GW_DSV41_HOT_CHAT_FIRST", "GW_DSV41_RELEASE14_SETTINGS"]}}},
+  "BANZ_DSV41_CM_UNPACK_CCV": {
+   "kind": "speed", "values": ["0", "1"], "default": "0", "layouts": ["TP4", "EP4"], "text": "same",
+   "needs": {"kernels": ["banz_dsv4_mxfp4_unpack_sram_f8_slut_ccv"], "spec": [], "firmware": "", "switches": {}},
+   "status": {"dsv41": {"state": "live", "value": "1", "reason": "live in ds4a-20261223; round 14 DeepSeek fast part: slut unpack with SLUT_CC_VEC, same output bytes (addons/dsv41/runner/banz_dsv41_fp8_mme.hpp:80); in core since 14b", "web": ["GW_DSV41_CCV_LANDS_14B"]}}},
+  "BANZ_DSV41_DRAFT_TOPK_THREADS": {
+   "kind": "speed", "values": ["1", "4"], "default": "1", "layouts": ["TP4", "EP4"], "text": "same",
+   "status": {"dsv41": {"state": "live", "value": "4", "reason": "live in ds4a-20261223; round 14 DeepSeek host part: drafter top-k on 4 threads", "web": ["GW_DSV41_DRAFTER_8U"]}}},
+  "BANZ_DSV41_ROCE_KSOB_SPLIT_FFN_EARLY": {
+   "kind": "speed", "values": ["0", "1"], "default": "0", "layouts": ["TP4", "EP4"], "text": "unknown",
+   "status": {"dsv41": {"state": "live", "value": "1", "reason": "live in ds4a-20261223; round 14 DeepSeek host part: early second hop", "web": ["GW_DSV41_ALLREDUCE_SPLIT"]}}},
+  "BANZ_DSV41_BOOT_KERNELS": {
+   "kind": "speed", "values": ["0", "1", "2"], "default": "0", "layouts": ["TP4", "EP4"], "text": "same",
+   "status": {"dsv41": {"state": "live", "value": "1", "reason": "live in ds4a-20261223; round 14 DeepSeek host part: kernels loaded at boot, not on first use; 2 (candidate, lane firstpiece) also loads the card attention and drafter walk kernels at boot", "web": ["GW_DSV41_LATE_KERNEL_LOADS"]}}},
+  "BANZ_DSV41_MTP_FULL_SLOTS": {
+   "kind": "serving", "values": ["8", "16"], "default": "8", "layouts": ["TP4", "EP4"], "text": "unknown",
+   "status": {"dsv41": {"state": "live", "value": "16", "reason": "live in ds4a-20261223; round 14: draft slots for 16 chats (owner counts 1 to 16 on four cards)", "web": ["GW_OWNER_ALL_CHAT_COUNTS"]}}},
+  "BANZ_DSV41_SUFFIX_PER_CHAT": {
+   "kind": "speed", "values": ["0", "1"], "default": "0", "layouts": ["TP4", "EP4"], "text": "changes",
+   "status": {"dsv41": {"state": "live", "value": "1", "reason": "live in ds4a-20261223; round 14: suffix drafts per chat; drafts decide which text a sampled chat writes", "web": ["GW_DSV41_SHARED_SUFFIX_TRIE", "GW_DSV41_LIVE_TEXT_VARIES"]}}},
+  "BANZ_CHAIN_RECORD_DIR": {
+   "kind": "debug", "values": [], "default": "", "layouts": ["TP1", "TP2", "TP4", "TP8", "EP4", "EP8"], "text": "same",
+   "status": {"dsv41": {"state": "off", "value": "", "reason": "wait checker recorder, a folder turns it on; host tested, never on a card (card run taken out 12-23 11:04 AM: matrix ranges would all count as unknown); not a speed switch", "web": ["GW_CORE_WAIT_RECORDER"]},
+              "qwen4": {"state": "off", "value": "", "reason": "wait checker recorder; diagnostic only", "web": []},
+              "glm53": {"state": "off", "value": "", "reason": "wait checker recorder; diagnostic only", "web": []}}},
+  "BANZ_CHAIN_RECORD_EVERY": {
+   "kind": "debug", "values": [], "default": "1", "layouts": ["TP1", "TP2", "TP4", "TP8", "EP4", "EP8"], "text": "same",
+   "needs": {"kernels": [], "spec": [], "firmware": "", "switches": {"BANZ_CHAIN_RECORD_DIR": "a folder"}},
+   "status": {"dsv41": {"state": "off", "value": "", "reason": "recorder sampling (one chain in N after the skip); nothing without BANZ_CHAIN_RECORD_DIR", "web": []},
+              "qwen4": {"state": "off", "value": "", "reason": "recorder sampling; diagnostic only", "web": []},
+              "glm53": {"state": "off", "value": "", "reason": "recorder sampling; diagnostic only", "web": []}}},
+  "BANZ_CHAIN_RECORD_MAX": {
+   "kind": "debug", "values": [], "default": "4000", "layouts": ["TP1", "TP2", "TP4", "TP8", "EP4", "EP8"], "text": "same",
+   "needs": {"kernels": [], "spec": [], "firmware": "", "switches": {"BANZ_CHAIN_RECORD_DIR": "a folder"}},
+   "status": {"dsv41": {"state": "off", "value": "", "reason": "recorder cap (chains written a thread); nothing without BANZ_CHAIN_RECORD_DIR", "web": []},
+              "qwen4": {"state": "off", "value": "", "reason": "recorder cap; diagnostic only", "web": []},
+              "glm53": {"state": "off", "value": "", "reason": "recorder cap; diagnostic only", "web": []}}},
+  "BANZ_CHAIN_RECORD_SKIP": {
+   "kind": "debug", "values": [], "default": "0", "layouts": ["TP1", "TP2", "TP4", "TP8", "EP4", "EP8"], "text": "same",
+   "needs": {"kernels": [], "spec": [], "firmware": "", "switches": {"BANZ_CHAIN_RECORD_DIR": "a folder"}},
+   "status": {"dsv41": {"state": "off", "value": "", "reason": "recorder skips the first N chains (boot, warm up); nothing without BANZ_CHAIN_RECORD_DIR", "web": []},
+              "qwen4": {"state": "off", "value": "", "reason": "recorder skip; diagnostic only", "web": []},
+              "glm53": {"state": "off", "value": "", "reason": "recorder skip; diagnostic only", "web": []}}},
+  "BANZ_CORE_EXCHANGE_FP32": {
+   "kind": "speed", "values": ["0", "1"], "default": "0", "layouts": ["TP2", "TP4", "TP8", "EP4", "EP8"], "text": "same",
+   "needs": {"kernels": ["banz_fp32_sumw_ordered"], "spec": [], "firmware": "", "switches": {}},
+   "status": {"dsv41": {"state": "off", "value": "", "reason": "FP32 on the wire in the core exchange chain (rank order sum, byte equal to sum4 at 4 cards in the simulator, 8582 host checks); no live caller yet (the drafter's FP32 reduce in one chain is its first user), never on a card", "web": ["GW_CORE_FP32_SUMW_ANY_WORLD", "GW_DSV41_DS1DRAFT_PARTS"]},
+              "qwen4": {"state": "off", "value": "", "reason": "no caller; Qwen4 runs one card live", "web": []},
+              "glm53": {"state": "off", "value": "", "reason": "no caller", "web": []}}},
+  "BANZ_CORE_PACK_VIEW": {
+   "kind": "serving", "values": ["0", "1"], "default": "0", "layouts": ["TP8", "EP8"], "text": "same",
+   "status": {"dsv41": {"state": "off", "value": "", "reason": "a 4 card pack read by 8 cards with no new files; host only (676 and 1,137 checks, dry start equal off and on), no 8 card session yet; a layout switch for the TP8 step, not something to tune", "web": ["GW_CORE_PACK_VIEW_TP4_AT_TP8"]},
+              "qwen4": {"state": "off", "value": "", "reason": "no 8 card Qwen4 layout", "web": []},
+              "glm53": {"state": "off", "value": "", "reason": "no 8 card GLM layout", "web": []}}},
+  "BANZ_DSV41_IDX_CAND_CHECK_DIR": {
+   "kind": "debug", "values": [], "default": "", "layouts": ["TP4", "EP4"], "text": "same",
+   "needs": {"kernels": [], "spec": [], "firmware": "", "switches": {"BANZ_DSV41_IDX_CAND_DENSE_CHECK": "1"}},
+   "status": {"dsv41": {"state": "off", "value": "", "reason": "folder for the differing index picks of the dense candidate check (picks_r<rank>.tsv, 2,000,000 lines a rank at most); diagnostic only", "web": ["GW_DSV41_CAND_DENSE_ROUNDING"]}}},
+  "BANZ_DSV41_IDX_CAND_DENSE_CHECK": {
+   "kind": "debug", "values": ["0", "1"], "default": "0", "layouts": ["TP4", "EP4"], "text": "same",
+   "needs": {"kernels": [], "spec": [], "firmware": "", "switches": {"BANZ_DSV41_IDX_CAND_DENSE": "1"}},
+   "status": {"dsv41": {"state": "off", "value": "", "reason": "byte check of the dense candidate scores against the TPC fallback, one [CAND_CHECK] line a layer; the step keeps today's bytes but reads 2 x S x R x 2 B more a layer, so never in a speed arm", "web": ["GW_DSV41_IDX_CAND_DENSE", "GW_DSV41_CAND_DENSE_ROUNDING"]}}},
+  "BANZ_DSV41_IDX_REAL_ROWS": {
+   "kind": "speed", "values": ["0", "1"], "default": "0", "layouts": ["TP4", "EP4"], "text": "same",
+   "status": {"dsv41": {"state": "candidate", "value": "1", "reason": "TPC index ops of prompt buckets of 256 rows and up run on the real rows rounded to a grid step; simulator 28 of 28 EQUAL with control, same tensors and addresses; ESTIMATE 0 to 30 ms on a long prompt's last piece; never on a card (session turn1 queued)", "web": ["GW_DSV41_IDX_REAL_ROWS_V2"]}}},
+  "BANZ_DSV41_PREFIX_STOPS": {
+   "kind": "serving", "values": ["0", "1"], "default": "0", "layouts": ["TP4", "EP4"], "text": "same",
+   "status": {"dsv41": {"state": "off", "value": "", "reason": "chats with the same beginning read it once (stops every 4,096 rows, donor rows copied card to card, window from host); review allowed a card run, none measured; changes who waits for whom, so the long gate at 1 to 8 chats decides, not the tuner", "web": ["GW_DSV41_PREFIX_STOPS_BUILD", "GW_DSV41_PREFIX_STOPS_ROOM", "GW_REVIEWS_ROUND15_1335"]}}},
+  "BANZ_DSV41_PREWARM_MARKS": {
+   "kind": "path", "values": [], "default": "$XDG_STATE_HOME or $HOME/.local/state marker file", "layouts": ["TP4", "EP4"], "text": "same",
+   "status": {"dsv41": {"state": "off", "value": "", "reason": "where the prewarm markers live (bucket above 128 rows marked before warming, skipped after two unfinished tries); a path, not a lever", "web": ["GW_DSV41_PREWARM_REDO"]}}},
+  "BANZ_HOST_HUGE_HINT": {
+   "kind": "speed", "values": ["always", "free", "never"], "default": "always", "layouts": ["TP1", "TP2", "TP4", "TP8", "EP4", "EP8"], "text": "same",
+   "status": {"dsv41": {"state": "candidate", "value": "free", "reason": "host MEASURED: the whole buffer hint costs 8 to 21 ms a MiB at first touch against 0.6 to 0.8 plain and got almost no huge pages, no host write gain; free hints only 2 MiB pieces free at once; card proof ht1 pending (start time, first token, texts)", "web": ["GW_HOST_TABLES_THP_MEASURED", "GW_HOST_HINT_START_COST"]},
+              "qwen4": {"state": "off", "value": "", "reason": "not read by the Qwen4 runner yet (step 4 moves its THP hint here)", "web": []},
+              "glm53": {"state": "off", "value": "", "reason": "not read by the GLM runner", "web": []}}},
+  "BANZ_HOST_PAGES_RESERVE_MIB": {
+   "kind": "speed", "values": ["0", "1536"], "default": "0", "layouts": ["TP1", "TP2", "TP4", "TP8", "EP4", "EP8"], "text": "same",
+   "status": {"dsv41": {"state": "candidate", "value": "1536", "reason": "whole 2 MiB blocks collected while the weights load; starts whose launch tables lie on them run a prompt piece in 182.4 to 183.5 ms, the others 185.9 to 190.3 (M, slowstart 12-26); card proof pending", "web": ["GW_HOST_TABLES_THP_MEASURED"]},
+              "qwen4": {"state": "off", "value": "", "reason": "no caller of the reserve", "web": []},
+              "glm53": {"state": "off", "value": "", "reason": "no caller of the reserve", "web": []}}},
+  "BANZ_HOST_TABLES_WARM": {
+   "kind": "speed", "values": ["0", "1"], "default": "0", "layouts": ["TP1", "TP2", "TP4", "TP8", "EP4", "EP8"], "text": "same",
+   "status": {"dsv41": {"state": "candidate", "value": "1", "reason": "every bucket's launch tables set up before ready (725 to 1,160 MiB a rank at 163,840 to 262,144 KV tokens); pt1 MEASURED 63 to 659 ms of table setup on a cold 512 bucket inside a serving launch; card proof ht1 pending", "web": ["GW_HOST_TABLES_THP_MEASURED", "GW_DSV41_PT1_FIRST_TOKEN_PARTS"]},
+              "qwen4": {"state": "off", "value": "", "reason": "read by the DeepSeek session only", "web": []},
+              "glm53": {"state": "off", "value": "", "reason": "read by the DeepSeek session only", "web": []}}},
+  "BANZ_KEEP_CORE": {
+   "kind": "operational", "values": ["0", "1"], "default": "0", "layouts": ["TP1", "TP2", "TP4", "TP8", "EP4", "EP8"], "text": "same",
+   "needs": {"kernels": [], "spec": [], "firmware": "", "switches": {"BANZ_LAST_WORDS": "1"}},
+   "status": {"dsv41": {"state": "off", "value": "", "reason": "with BANZ_LAST_WORDS=1 keeps the core file limit (else 0: no 24 GB core on the system disk); leave off", "web": ["GW_CORE_LAST_WORDS"]},
+              "qwen4": {"state": "off", "value": "", "reason": "as for DeepSeek", "web": []},
+              "glm53": {"state": "off", "value": "", "reason": "as for DeepSeek", "web": []}}},
+  "BANZ_LAST_WORDS": {
+   "kind": "operational", "values": ["0", "1"], "default": "0", "layouts": ["TP1", "TP2", "TP4", "TP8", "EP4", "EP8"], "text": "same",
+   "status": {"dsv41": {"state": "off", "value": "", "reason": "crash report on a fatal signal (signal, launch, op, stack), then core limit 0; host 258 of 258, review base yes, no card run; no speed effect, worth setting in the next release", "web": ["GW_CORE_LAST_WORDS"]},
+              "qwen4": {"state": "off", "value": "", "reason": "as for DeepSeek", "web": []},
+              "glm53": {"state": "off", "value": "", "reason": "as for DeepSeek", "web": []}}},
+  "BANZ_MOE_WINDOWS": {
+   "kind": "speed", "values": ["off", "on", "<up>x<down>[x<banks>]"], "default": "off", "layouts": ["TP1", "TP2", "TP4"], "text": "unknown",
+   "needs": {"kernels": [], "spec": [], "firmware": "", "switches": {"BANZ_MOE_DEDUP_DEQ": "1"}},
+   "status": {"qwen4": {"state": "off", "value": "", "reason": "prompt expert part in on-chip banks: card MEASURED 126 to 104 ms a 4,096 row piece, but the whole 39K prompt slower (6,190 against 5,757 ms) and 8 chats of 39K 28,560 against 26,637; texts not compared; rebased next to BANZ_PROMPT_SCRATCH host only", "web": ["GW_QWEN4_PROMPT_EXPERT_WINDOWS", "GW_QWEN4_WINDOWS_IN_SCRATCH"]},
+              "dsv41": {"state": "off", "value": "", "reason": "read by the Qwen4 runner only", "web": []},
+              "glm53": {"state": "off", "value": "", "reason": "read by the Qwen4 runner only", "web": []}}},
+  "BANZ_QWEN4_DRAFT_PAY": {
+   "kind": "speed", "values": ["", "<n>[@<from>]:<kept>,...[;try=<n>]"], "default": "", "layouts": ["TP1"], "text": "changes",
+   "needs": {"kernels": [], "spec": [], "firmware": "", "switches": {"BANZ_QWEN4_BDF2_LONG": "3any", "BANZ_QWEN4_DF2_REARM": "1"}},
+   "status": {"qwen4": {"state": "off", "value": "", "with": {"BANZ_QWEN4_BDF2_LONG": "3any"}, "reason": "batched drafter checks for 3 to 8 long chats only while they pay: card MEASURED mean 1.141 at 3 chats (math 1.46), 0.97 to 1.01 at 4 to 6; setting 3:2.1,3@24576:2.2;try=3; changes texts at near ties, so the long gate decides, not the tuner", "web": ["GW_QWEN4_DRAFT_PAY_SPEED_C5", "GW_QWEN4_DRAFT_PAY_NEED_BY_CONTEXT", "GW_QWEN4_DRAFT_PAY_LONG_RULE"]}}},
+  "BANZ_ROPE_TAIL_SKIP_PREFIX": {
+   "kind": "speed", "values": ["0", "1"], "default": "0", "layouts": ["TP4", "EP4"], "text": "same",
+   "needs": {"kernels": ["rope_tail_bf16_v2"], "spec": [], "firmware": "", "switches": {"BANZ_TPC_VARIANTS": "rope_tail_bf16:rope_tail_bf16_v2"}},
+   "status": {"dsv41": {"state": "candidate", "value": "1", "with": {"BANZ_TPC_VARIANTS": "rope_tail_bf16:rope_tail_bf16_v2"}, "reason": "in-place rope_tail stops storing the unrotated 448 of 512 columns back; simulator 54 of 54 EQUAL with control; read on a card in session attn1 arm at_all (with four other variants, no own speed number); ESTIMATE 2.5 to 4 ms a prompt piece; alone or without the variant it changes nothing", "web": ["GW_DSV41_ROPE_TAIL_PREFIX_COPY", "GW_DSV41_ROPE_V2_SIM_CTEST", "GW_TPC_VARIANTS_READ_PROOF"]},
+              "qwen4": {"state": "off", "value": "", "reason": "the mark needs rope_tail_bf16_v2 through BANZ_TPC_VARIANTS; no Qwen4 arm", "web": []},
+              "glm53": {"state": "off", "value": "", "reason": "no GLM arm", "web": []}}},
+  "BANZ_TPC_VARIANTS": {
+   "kind": "speed", "values": ["", "<kernel>:<variant>[,...]"], "default": "", "layouts": ["TP1", "TP2", "TP4", "TP8", "EP4", "EP8"], "text": "same",
+   "status": {"dsv41": {"state": "candidate", "value": "banz_mme_prefill_flash_sink_bf16:banz_mme_prefill_flash_sink_v16_bf16", "reason": "loads another build of a kernel in its place; only builds the simulator proved byte equal belong here. merge v16: 132 of 132 boxes equal at real launch shapes, read on a card (session attn1 arm at_merge, opened 4, old merge 0); ESTIMATE 6 to 19 ms a 32K prompt piece. Other proven values: rope_tail_bf16:rope_tail_bf16_v2 (with BANZ_ROPE_TAIL_SKIP_PREFIX), banz_dsv4_ep4_join6_f8:banz_dsv4_ep4_join6_ccv_f8 (read unproven); several chains in flight, no card run: banz_dsv4_router_f32:banz_route_rows4_f32, banz_dsv4_shared_mid_f8:banz_shared_act_pair_f8, banz_dsv4_moe_combine_f32:banz_moe_combine_rx4_f32 (364 simulator cases equal; ESTIMATE 0.2 s of a 40K first word, low end half)", "web": ["GW_DSV41_MERGE_V16_NOT_IN_CORE", "GW_TPC_VARIANTS_READ_PROOF", "GW_DSV41_ROWK_V2_CORE_SWITCH", "GW_DSV41_DS1DRAFT_D1"]},
+              "qwen4": {"state": "off", "value": "", "reason": "no Qwen4 variant proven", "web": []},
+              "glm53": {"state": "off", "value": "", "reason": "no GLM variant proven", "web": []}}},
+  "BANZ_DSV41_IDX_PATHS": {
+   "kind": "debug", "values": ["0", "1"], "default": "0", "layouts": ["TP4", "EP4"], "text": "same",
+   "status": {"dsv41": {"state": "off", "value": "", "reason": "host only path counter: which path scored the key index on each launch of the first candidate layer (matrix prefix, matrix dense, slow TPC with its reason), rank 0 lines per chat class and totals at each request end; nothing on the card changes, no answer changes; diagnostics, not for the tuner", "web": ["GW_DSV41_IDX_PATHS_COUNTER_AND_RUNS", "GW_DSV41_IDX_PATHS_REVIEW_FIX"]}}},
+  "BANZ_DSV41_IDX_RUNS": {
+   "kind": "speed", "values": ["0", "1"], "default": "0", "layouts": ["TP4", "EP4"], "text": "unknown",
+   "status": {"dsv41": {"state": "off", "value": "", "reason": "pure host parts (split_runs, moved, plan, order_safe) to score a step of several chats run by run, so runs of one slot may take the matrix indexer instead of the slow TPC score; nothing calls them yet, so setting it changes nothing today; not for the tuner until hooked and shown on a card", "web": ["GW_DSV41_IDX_PATHS_COUNTER_AND_RUNS"]}}},
+  "BANZ_CORE_FIRST_TILES": {
+   "kind": "speed", "values": ["0", "1"], "default": "0", "layouts": ["TP2", "TP4", "TP8", "EP4", "EP8"], "text": "same",
+   "status": {"dsv41": {"reason": "a layer that makes its own key list plans its shard in one round and sends its tiles as 3 to 4 growing chains, the first of about 8 tiles, so the card starts while the host compiles the rest; same tiles, same order. In the ds49 release settings at 1, but the wave 10 build did not have it (TTFT_W10_AUDIT.md)", "state": "off", "value": "", "web": ["GW_FIRSTTILES_1226"]}}},
+  "BANZ_CORE_TABLE_ROW_FILL": {
+   "kind": "speed", "values": ["0", "1"], "default": "0", "layouts": ["TP1", "TP2", "TP4", "TP8", "EP4", "EP8"], "text": "same",
+   "status": {"dsv41": {"reason": "launch tables where a long run of rows goes to one chat: the host sends the run's first 64 rows of each table and the card copies them on, instead of every row over the host link; same table words. In the ds49 release settings at 1, but the wave 10 build did not have it (TTFT_W10_AUDIT.md)", "state": "off", "value": "", "web": []}}},
+  "BANZ_CORE_MOE_ONCARD_ROUTE": {
+   "kind": "speed", "values": ["0", "1"], "default": "0", "layouts": ["TP4", "EP4"], "text": "same", "needs": {"firmware": "", "kernels": ["core_moe_route_bucket_oncard"], "spec": [], "switches": {"BANZ_DSV41_COMPACT_MOE_ASYNC": "1", "BANZ_DSV41_COMPACT_MOE_TIGHT_M": "1"}},
+   "status": {"dsv41": {"reason": "the many row expert loop's row tables made on the card behind the router; the host reads the counts (1,024 bytes a layer at 96 experts) in place of the picks and writes nothing back. Host tests only: the kernel is not built yet and there is no card run. At 48 rows the recorded [PROF_CM] logs give 0.98 ms a step for d2h, route and h2d together, of which at most about 0.5 ms can go, less the kernel's own time (break even about 13 us a layer). An earlier fully on card route lost 49 percent (feature ondev_route). Also turns on hot set retention, which needs its own A/B", "state": "off", "value": "", "web": []}}},
+  "BANZ_CORE_MXFP4_UNPACK_FAST_F8": {
+   "kind": "speed", "values": ["0", "1"], "default": "0", "layouts": ["TP4", "EP4"], "text": "same", "needs": {"firmware": "", "kernels": ["core_mxfp4_unpack_fast_f8"], "spec": [], "switches": {"BANZ_DSV41_A2_SRAM_UNPACK": "1", "BANZ_DSV41_CM_SLUT_LU": "0"}},
+   "status": {"dsv41": {"reason": "kernel alone 1224 to 1454 GB/s, 1.57 to 1.67 times the linear kernel, 0 differing bits on card 5; in the expert loop host tests only. The live settings store swizzled weights (BANZ_DSV41_A2_SRAM_UNPACK=0, BANZ_DSV41_CM_SLUT_LU=1), so there it falls back with a warning; it also gives up the pair launches, so a step needs its own A/B", "state": "off", "value": "", "web": []}}},
+  "BANZ_CORE_KV_UNPACK_FP4_FAST": {
+   "kind": "speed", "values": ["0", "1"], "default": "0", "layouts": ["TP1", "TP2", "TP4", "TP8", "EP4"], "text": "same", "needs": {"firmware": "", "kernels": ["core_kv_unpack_fp4_fast"], "spec": [], "switches": {"BANZ_DSV41_KV_QUANT": "1"}},
+   "status": {"dsv41": {"reason": "kernel alone 561.84 GB/s, 1.001 times the plain FP4 gather, so no gain is expected yet; in the step host tests only. The live settings keep BF16 pages (BANZ_DSV41_KV_QUANT=0), so there it falls back with a warning", "state": "off", "value": "", "web": []}}},
+  "BANZ_CORE_SLACK_PROBE_RANK": {
+   "kind": "debug", "values": ["0", "1", "2", "3"], "default": "0", "layouts": ["TP4", "EP4"], "text": "same",
+   "status": {"dsv41": {"state": "off", "value": "", "reason": "the rank whose step loop the core slack probe sleeps in (default 0, at most 63); read only when BANZ_CORE_SLACK_PROBE_US is on; host only, nothing on the card changes, no answer changes; diagnostics, not for the tuner", "web": ["GW_CORE_STEP_CHAIN_CORE_MODULE"]}}},
+  "BANZ_CORE_SLACK_PROBE_SEGS": {
+   "kind": "debug", "values": ["0,1,4,7,10,13"], "default": "", "layouts": ["TP4", "EP4"], "text": "same",
+   "status": {"dsv41": {"state": "off", "value": "", "reason": "comma list of the segments the core slack probe rotates over (at most 32, each at most 1023; default 0 to 15) plus one control step a round without a sleep; read only when BANZ_CORE_SLACK_PROBE_US is on; host only, nothing on the card changes, no answer changes; diagnostics, not for the tuner", "web": ["GW_CORE_STEP_CHAIN_CORE_MODULE"]}}},
+  "BANZ_CORE_SLACK_PROBE_US": {
+   "kind": "debug", "values": ["0", "2000"], "default": "0", "layouts": ["TP4", "EP4"], "text": "same",
+   "status": {"dsv41": {"state": "off", "value": "", "reason": "core host slack probe: sleeps this many microseconds (at most 20,000) before one segment's host hooks of the single chain step, so a step that grows by the whole sleep had its host on the path there; unset or 0 never sleeps, counts or prints; host only, no answer changes; diagnostics, not for the tuner", "web": ["GW_CORE_STEP_CHAIN_CORE_MODULE"]}}},
+  "BANZ_DECODE_IDX_MME": {
+   "kind": "speed", "values": ["0", "1"], "default": "0", "layouts": ["TP1", "TP2", "TP4", "TP8", "EP4"], "text": "same",
+   "status": {"dsv41": {"state": "off", "value": "", "reason": "decode key scores on the matrix engine in place of the TPC idx_score at rows up to 6 (one chat): exact when every product of a launch is order free (idx_dot_order_free), real spreads 432 of 432 inside the rule; about 2 ms a step at 55K ESTIMATE; never run on a card; host, simulator and dry run proofs only (core/DS_ONE_CHAT_RESULT.md 12 to 14)", "web": ["GW_DSV41_DD_IDX_MME_HOOK", "GW_DSV41_DD_IDX_PICK_HOOK", "GW_IDX_MME_STABLE_RECORDS"]}}},
+  "BANZ_DECODE_IDX_MME_CHECK": {
+   "kind": "debug", "values": ["0", "1"], "default": "0", "layouts": ["TP1", "TP2", "TP4", "TP8", "EP4"], "text": "same",
+   "status": {"dsv41": {"state": "off", "value": "", "reason": "check mode beside BANZ_DECODE_IDX_MME: the matrix scores read back against the TPC scores, one [IDX_MME_VERIFY] line; 4 card reads a step, so its step times are not speed numbers; diagnostics", "web": ["GW_DSV41_DD_IDX_MME_HOOK", "GW_DSV41_DD_IDX_PICK_HOOK", "GW_IDX_MME_STABLE_RECORDS"]}}},
+  "BANZ_DECODE_IDX_MME_CHECK_EVERY": {
+   "kind": "debug", "values": ["1", "16"], "default": "1", "layouts": ["TP1", "TP2", "TP4", "TP8", "EP4"], "text": "same",
+   "status": {"dsv41": {"state": "off", "value": "", "reason": "check mode reads back every Nth launch of a layer (0 or unset: every launch); diagnostics", "web": ["GW_DSV41_DD_IDX_MME_HOOK", "GW_DSV41_DD_IDX_PICK_HOOK", "GW_IDX_MME_STABLE_RECORDS"]}}},
+  "BANZ_DECODE_IDX_MME_MIN_SLOTS": {
+   "kind": "speed", "values": ["4096"], "default": "4096", "layouts": ["TP1", "TP2", "TP4", "TP8", "EP4"], "text": "same",
+   "status": {"dsv41": {"state": "off", "value": "", "reason": "the matrix scores take a launch only from this many key slots (default 4,096); below it the TPC score stays; never run on a card; host, simulator and dry run proofs only (core/DS_ONE_CHAT_RESULT.md 12 to 14)", "web": ["GW_DSV41_DD_IDX_MME_HOOK", "GW_DSV41_DD_IDX_PICK_HOOK", "GW_IDX_MME_STABLE_RECORDS"]}}},
+  "BANZ_DECODE_IDX_MME_MAX_ROWS": {
+   "kind": "speed", "values": ["12"], "default": "", "layouts": ["TP1", "TP2", "TP4", "TP8", "EP4"], "text": "same",
+   "status": {"dsv41": {"state": "off", "value": "", "reason": "a Direct Decode step of more real rows than this keeps the TPC idx_score on every layer (counted in one [IDX_MME_DD] line on rank 0); unset or 0: no limit; the plain matrix score is card measured only at 6 and 12 rows (ks4: 25.3 to 24.9 and 41.8 to 41.5 ms), so 12 is the DeepSeek release value", "web": ["GW_DSV41_DD_IDX_MME_HOOK", "GW_KS4_KEY_SEARCH_1224"]}}},
+  "BANZ_DECODE_IDX_PICK": {
+   "kind": "speed", "values": ["0", "1"], "default": "0", "layouts": ["TP1", "TP2", "TP4", "TP8", "EP4"], "text": "same",
+   "status": {"dsv41": {"state": "off", "value": "", "reason": "decode key pick: each bound idx_select plus its idx_emit become the ten banz_idx_pick_bf16 launches (simulator 1,080 of 1,080 lists byte equal); never run on a card; host, simulator and dry run proofs only (core/DS_ONE_CHAT_RESULT.md 12 to 14)", "web": ["GW_DSV41_DD_IDX_MME_HOOK", "GW_DSV41_DD_IDX_PICK_HOOK", "GW_IDX_MME_STABLE_RECORDS"]}}},
+  "BANZ_DECODE_IDX_PICK_MAX_ROWS": {
+   "kind": "speed", "values": ["12"], "default": "12", "layouts": ["TP1", "TP2", "TP4", "TP8", "EP4"], "text": "same",
+   "status": {"dsv41": {"state": "off", "value": "", "reason": "the pick takes launches up to this many rows (1 to 48, default 12); never run on a card; host, simulator and dry run proofs only (core/DS_ONE_CHAT_RESULT.md 12 to 14)", "web": ["GW_DSV41_DD_IDX_MME_HOOK", "GW_DSV41_DD_IDX_PICK_HOOK", "GW_IDX_MME_STABLE_RECORDS"]}}},
+  "BANZ_DECODE_IDX_MME_WIDE": {
+   "kind": "speed", "values": ["0", "1"], "default": "0", "layouts": ["TP1", "TP2", "TP4", "TP8", "EP4"], "text": "same",
+   "status": {"dsv41": {"state": "off", "value": "", "reason": "decode key scores on the matrix engine in place of the TPC idx_score for step path launches of 6 to 144 rows (1 to 24 chats, a group a chat, own lengths); exact by the score records (host slot model and simulator byte equal to idx_score); about 5 ms a step at 8 chats of 14K and 15 ms at 40K ESTIMATE in the batches form; never run on a card (core/KEYSEARCH_RESULT.md)", "web": ["GW_STEP8_WIDE_HOOK_STEP1", "GW_STEP8_WIDE_DENSE_FIRST", "GW_DECODE_IDX_MME_WIDE_SIM"]}}},
+  "BANZ_DECODE_IDX_MME_WIDE_CAND": {
+   "kind": "speed", "values": ["0", "1"], "default": "0", "layouts": ["TP1", "TP2", "TP4", "TP8", "EP4"], "text": "same",
+   "status": {"dsv41": {"state": "off", "value": "", "reason": "under BANZ_DECODE_IDX_MME_WIDE: candidate index layers too, with the identity lists of rows inside 2,048 candidate blocks (64K tokens at ratio 4), so a chat's rows share their gathers; a row past it keeps the TPC score for the launch; never run on a card", "web": ["GW_STEP8_WIDE_HOOK_STEP1", "GW_STEP8_WIDE_DENSE_FIRST", "GW_DECODE_IDX_MME_WIDE_SIM"]}}},
+  "BANZ_DECODE_IDX_MME_WIDE_CHECK": {
+   "kind": "debug", "values": ["0", "1"], "default": "0", "layouts": ["TP1", "TP2", "TP4", "TP8", "EP4"], "text": "same",
+   "status": {"dsv41": {"state": "off", "value": "", "reason": "check mode beside BANZ_DECODE_IDX_MME_WIDE: each taken launch's scores read back against the TPC score of the same launch, 'scores equal' or 'scores differ' a layer in the check log; two syncs a launch, so its step times are not speed numbers; diagnostics", "web": ["GW_STEP8_WIDE_HOOK_STEP1", "GW_STEP8_WIDE_DENSE_FIRST", "GW_DECODE_IDX_MME_WIDE_SIM"]}}},
+  "BANZ_DECODE_IDX_MME_WIDE_FORM": {
+   "kind": "speed", "values": ["plain", "sets", "batches"], "default": "plain", "layouts": ["TP1", "TP2", "TP4", "TP8", "EP4"], "text": "same",
+   "status": {"dsv41": {"state": "off", "value": "", "reason": "executor form of the wide key search: plain (each op waits on all), sets (two SRAM tile sets in turn) or batches (8 key tiles a gather and reduce launch, two sets); only the batches form is priced above 4 ms a step at 8 chats ESTIMATE; never run on a card", "web": ["GW_STEP8_WIDE_HOOK_STEP1", "GW_STEP8_WIDE_DENSE_FIRST", "GW_DECODE_IDX_MME_WIDE_SIM"]}}},
+  "BANZ_DECODE_IDX_LIST_READ": {
+   "kind": "debug", "values": ["0", "1"], "default": "0", "layouts": ["TP1", "TP2", "TP4", "TP8", "EP4"], "text": "same",
+   "status": {"dsv41": {"state": "off", "value": "", "reason": "candidate list read for card runs: every 16th step at 24 rows or more rank 0 reads a candidate layer's lists back and prints one [IDX_LISTS] line, the union size a chat over the row cap; two syncs a read; diagnostics", "web": ["GW_STEP8_WIDE_HOOK_STEP1", "GW_STEP8_WIDE_DENSE_FIRST", "GW_DECODE_IDX_MME_WIDE_SIM"]}}},
+  "BANZ_DSV41_DD_HC_STAGE_FAST": {
+   "kind": "speed", "values": ["0", "1", "2"], "default": "0", "layouts": ["TP1", "TP2", "TP4", "TP8", "EP4"], "text": "same",
+   "status": {"dsv41": {"state": "candidate", "value": "2", "reason": "hc_stage_q32 fast builds in Direct Decode at 1 chat: 1 = norm weight batched to VLM and the norm and FP8 loops 4 tiles at a time, 2 = the same plus L0 prefetch; simulator byte equal to the live kernel; card run pw24 12-25: 6 row check 20.139 to 19.905 ms; on from release 26", "web": ["GW_CAND2_FINISHED_PARTS_1224", "GW_PW23_1225"]}}},
+    "BANZ_CORE_EFUSE_TPC_MAP": {
+      "kind": "operational",
+      "values": ["0", "1"],
+      "default": "0",
+      "layouts": ["TP1", "TP2", "TP4", "TP8", "EP4", "EP8"],
+      "text": "same",
+      "status": {
+        "dsv41": {"state": "off", "value": "0", "reason": "pure-header helper with CPU unit tests; off by default", "web": []},
+        "glm53": {"state": "off", "value": "0", "reason": "pure-header helper with CPU unit tests; off by default", "web": []},
+        "qwen4": {"state": "off", "value": "0", "reason": "pure-header helper with CPU unit tests; off by default", "web": []}
+      }
+    },
+    "BANZ_CORE_VLM_BUDGET_KB": {
+      "kind": "operational",
+      "values": ["0", "16", "80"],
+      "default": "0",
+      "layouts": ["TP1", "TP2", "TP4", "TP8", "EP4", "EP8"],
+      "text": "same",
+      "status": {
+        "dsv41": {"state": "off", "value": "0", "reason": "pure-header VLM occupancy selector helper with CPU unit tests; off by default", "web": []},
+        "glm53": {"state": "off", "value": "0", "reason": "pure-header VLM occupancy selector helper with CPU unit tests; off by default", "web": []},
+        "qwen4": {"state": "off", "value": "0", "reason": "pure-header VLM occupancy selector helper with CPU unit tests; off by default", "web": []}
+      }
+    }
+,
+  "BANZ_CORE_SPEC_TREE_ONCARD": {
+   "kind": "speed", "values": ["0", "1", "on"], "default": "0", "layouts": ["TP1", "TP2", "TP4", "TP8", "EP4", "EP8"], "text": "same",
+   "status": {
+    "dsv41": {"state": "off", "value": "", "reason": "header-only core planner and verifier host-tested; live wiring pending", "web": []},
+    "muse-glimmer-1.5-30b": {"state": "off", "value": "", "reason": "header-only core planner and verifier host-tested; live wiring pending", "web": []}}},
+  "BANZ_CORE_DUAL_MICROBATCH": {
+   "kind": "speed", "values": ["0", "1"], "default": "0", "layouts": ["TP4", "EP4"], "text": "same",
+   "status": {"dsv41": {"state": "off", "value": "", "reason": "planner, two-queue encoder, live compute0/compute1 port, and dry-chain tests integrated; half-bucket R/2 layer chain emitter and card A/B pending", "web": []}}},
+  "BANZ_CORE_MXFP4_UNPACK_FAST_F8_SWZ": {
+   "kind": "speed", "values": ["0", "1"], "default": "0", "layouts": ["TP4", "EP4"], "text": "same", "needs": {"firmware": "", "kernels": ["core_mxfp4_unpack_fast_f8_swz"], "spec": [], "switches": {}},
+   "status": {"dsv41": {"state": "off", "value": "", "reason": "Card 5 winner on swizzled K=4096 (T=16); K=2304 (T=9) stays on stock_lu; opt-in pending E2E A/B", "web": []}}}
+ }
+}

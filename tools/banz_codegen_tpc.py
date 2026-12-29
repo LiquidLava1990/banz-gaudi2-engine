@@ -23,6 +23,10 @@ Usage:
   python3 tools/banz_codegen_tpc.py --preset qwen4_hc_post_norm_fused_bf16 --out out.c
   python3 tools/banz_codegen_tpc.py --recipe my_fusion.json --out my_kernel.c --compile my_kernel.o
   python3 tools/banz_codegen_tpc.py --self-test <scratch_dir>
+  python3 tools/banz_codegen_tpc.py --preset core_fused_sigmoid_mul_row_quant_f8 --emit-spans
+      the kernel's line of engine/src/core/player/kernel_spans.cpp
+  python3 tools/banz_codegen_tpc.py --preset core_fused_sigmoid_mul_row_quant_f8 --emit-binder binder.json
+      dtypes, shapes, scalars and index space as JSON (both flags: to a file when named, else in place of the C source)
 """
 from __future__ import annotations
 
@@ -56,6 +60,9 @@ SUPPORTED_OPS = frozenset({
     "add",
     "bias_add",
     "cast_bf16_f32",
+    "block_scale_mul",
+    "row_quant_fp8",
+    "dual_output_norm",
 })
 
 _IDENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
@@ -172,6 +179,56 @@ def _fmt_f32(val: float) -> str:
 # ---------------------------------------------------------------------------
 
 BUILTIN_PRESETS: dict[str, dict[str, Any]] = {
+    "core_fused_sigmoid_mul_row_quant_f8": {
+        "name": "core_fused_sigmoid_mul_row_quant_f8",
+        "description": (
+            "Fuses sigmoid(gate) * x directly into per-row FP8 E4M3 quantization "
+            "(eliminates intermediate BF16 HBM round-trip and one kernel launch per layer)."
+        ),
+        "inputs": [
+            {"name": "x", "dtype": "bf16", "rank": 2},
+            {"name": "gate", "dtype": "bf16", "rank": 2},
+        ],
+        "outputs": [
+            {"name": "codes", "dtype": "fp8", "rank": 2},
+            {"name": "scales", "dtype": "f32", "rank": 1},
+        ],
+        "srfs": [],
+        "vlm_cache_elems": 4096,
+        "steps": [
+            {"op": "sigmoid", "in": "gate", "out": "g_sig"},
+            {"op": "mul", "a": "x", "b": "g_sig", "out": "gated"},
+            {"op": "row_quant_fp8", "in": "gated", "out": "codes", "scales": "scales"},
+        ],
+    },
+    "core_fused_scale_norm_row_quant_f8": {
+        "name": "core_fused_scale_norm_row_quant_f8",
+        "description": (
+            "Fuses block-scale multiply, residual add, dual-output RMSNorm, and per-row FP8 E4M3 "
+            "quantization into one LUT-free kernel (collapses 3 launches and 2 HBM passes per boundary)."
+        ),
+        "inputs": [
+            {"name": "x", "dtype": "bf16", "rank": 2},
+            {"name": "block_scale", "dtype": "f32", "rank": 1},
+            {"name": "res_in", "dtype": "bf16", "rank": 2},
+            {"name": "gamma", "dtype": "bf16", "rank": 1},
+        ],
+        "outputs": [
+            {"name": "res_out", "dtype": "bf16", "rank": 2, "may_alias": "res_in"},
+            {"name": "codes", "dtype": "fp8", "rank": 2},
+            {"name": "scales", "dtype": "f32", "rank": 1},
+        ],
+        "srfs": [
+            {"name": "epsilon", "type": "float", "default": 1e-6},
+            {"name": "weight_offset", "type": "float", "default": 1.0},
+        ],
+        "vlm_cache_elems": 4096,
+        "steps": [
+            {"op": "block_scale_mul", "in": "x", "scale": "block_scale", "out": "xs"},
+            {"op": "dual_output_norm", "a": "res_in", "b": "xs", "gamma": "gamma", "out": "normed", "store": "res_out"},
+            {"op": "row_quant_fp8", "in": "normed", "out": "codes", "scales": "scales"},
+        ],
+    },
     "qwen4_hc_post_norm_fused_bf16": {
         "name": "qwen4_hc_post_norm_fused_bf16",
         "description": (
@@ -442,8 +499,8 @@ def _validate_tensor_specs(
         nm = _check_ident(spec["name"], f"{kind} tensor")
         dt = str(spec.get("dtype", "bf16")).lower()
         rank = int(spec.get("rank", 2))
-        if dt not in ("bf16", "f32"):
-            raise CodegenError(f"Unsupported {kind} dtype {dt!r} for {nm} (use bf16 or f32)")
+        if dt not in ("bf16", "f32", "fp8", "u8"):
+            raise CodegenError(f"Unsupported {kind} dtype {dt!r} for {nm} (use bf16, f32, fp8, or u8)")
         if rank not in allowed_ranks:
             raise CodegenError(f"Unsupported {kind} rank {rank} for {nm} (allowed: {allowed_ranks})")
         if nm in seen_params:
@@ -528,7 +585,7 @@ def validate_recipe(recipe: dict[str, Any]) -> dict[str, Any]:
     kname, inputs, outputs, steps, srfs = _require_recipe_lists(recipe)
     seen_params: set[str] = set()
     in_map = _validate_tensor_specs(inputs, "input", (1, 2), seen_params)
-    out_map = _validate_tensor_specs(outputs, "output", (2,), seen_params, include_alias=True)
+    out_map = _validate_tensor_specs(outputs, "output", (1, 2), seen_params, include_alias=True)
     srf_map = _validate_srfs(srfs, seen_params)
     norm_idx, hc_idx = _validate_steps(steps, out_map)
 
@@ -1268,9 +1325,153 @@ def _emit_norm_kernel(vr: dict[str, Any], header: list[str], need_linear: bool) 
     return "\n".join(header + helpers + body)
 
 
+def _emit_fused_sigmoid_mul_quant_c(vr: dict[str, Any]) -> str:
+    """Emit fused sigmoid(gate) * x -> per-row FP8 E4M3 codes + FP32 scale."""
+    return "\n".join([
+        "// SPDX-License-Identifier: Apache-2.0",
+        f"// Auto-generated by banz_codegen_tpc.py: {vr['name']}",
+        f"// {vr['description']}",
+        "// Zero SFU LUTs, zero .rodata, explicit 0 partial offsets, bounds-guarded.",
+        '#include "../common/tpc_math_safe.h"',
+        '#include "../common/banz_row_quant.h"',
+        "",
+        "static inline rq_vals cg_sigmul_load(tensor x_t, tensor g_t, int5 at, int one_half) {",
+        "  const float128 x0 = v_convert_bf16_to_f32_all_b(v_bf16_ld_tnsr_b(at, x_t));",
+        "  const float128 g0 = v_convert_bf16_to_f32_all_b(v_bf16_ld_tnsr_b(at, g_t));",
+        "  at[0] += 128;",
+        "  float128 x1 = {0}, g1 = {0};",
+        "  if (!one_half) {",
+        "    x1 = v_convert_bf16_to_f32_all_b(v_bf16_ld_tnsr_b(at, x_t));",
+        "    g1 = v_convert_bf16_to_f32_all_b(v_bf16_ld_tnsr_b(at, g_t));",
+        "  }",
+        "  float64 s0, s1, s2, s3;",
+        "  TPC_SIGMOID_F32_QUAD(rq_finite(g0.v1), rq_finite(g0.v2), rq_finite(g1.v1), rq_finite(g1.v2), s0, s1, s2, s3);",
+        "  const rq_vals r = {",
+        "    rq_finite(rq_finite(x0.v1) * s0), rq_finite(rq_finite(x0.v2) * s1),",
+        "    rq_finite(rq_finite(x1.v1) * s2), rq_finite(rq_finite(x1.v2) * s3)",
+        "  };",
+        "  return r;",
+        "}",
+        "",
+        "static inline float64 cg_rq_top(const rq_vals y) {",
+        "  return v_f32_max_b(v_f32_max_b(v_f32_abs_b(y.v0), v_f32_abs_b(y.v1)),",
+        "                     v_f32_max_b(v_f32_abs_b(y.v2), v_f32_abs_b(y.v3)));",
+        "}",
+        "",
+        "void main(tensor x, tensor gate, tensor codes, tensor scales) {",
+        "  const int5 begin = get_index_space_offset(), size = get_index_space_size();",
+        "  const int width = s_i32_min(get_dim_size(codes, 0), s_i32_min(get_dim_size(x, 0), get_dim_size(gate, 0)));",
+        "  const int rows = s_i32_min(begin[0] + size[0], s_i32_min(get_dim_size(codes, 1), get_dim_size(x, 1)));",
+        "  #pragma clang loop unroll(disable)",
+        "  for (int row = begin[0]; row < rows; ++row) {",
+        "    float64 peak = 0.0f;",
+        "    int col = 0;",
+        "    #pragma clang loop unroll_count(2)",
+        "    for (; col + 128 < width; col += 256) peak = v_f32_max_b(peak, cg_rq_top(cg_sigmul_load(x, gate, (int5){col, row, 0, 0, 0}, 0)));",
+        "    if (col < width) peak = v_f32_max_b(peak, cg_rq_top(cg_sigmul_load(x, gate, (int5){col, row, 0, 0, 0}, 1)));",
+        "    const float64 scale = v_f32_max_b(rq_max_lanes(peak) * RQ_INV_MAX, RQ_FLOOR);",
+        "    const float64 inv = tpc_rcp_nonneg_f32(scale);",
+        "    v_f32_st_tnsr_partial((int5){row, 0, 0, 0, 0}, scales, scale, 0, 0, 0);",
+        "    col = 0;",
+        "    #pragma clang loop unroll_count(2)",
+        "    for (; col + 128 < width; col += 256) {",
+        "      const rq_vals y = cg_sigmul_load(x, gate, (int5){col, row, 0, 0, 0}, 0);",
+        "      const bfloat256 q = {rq_scaled(y.v0, y.v1, inv), rq_scaled(y.v2, y.v3, inv)};",
+        "      v_u8_st_tnsr((int5){col, row, 0, 0, 0}, codes, (uchar256)convert_bfloat256_to_minifloat256(q, SW_LINEAR | SW_RHNE | SW_CLIP_FP), 0);",
+        "    }",
+        "    if (col < width) {",
+        "      const rq_vals y = cg_sigmul_load(x, gate, (int5){col, row, 0, 0, 0}, 1);",
+        "      const bfloat256 q = {rq_scaled(y.v0, y.v1, inv), rq_scaled(y.v2, y.v3, inv)};",
+        "      v_u8_st_tnsr_partial((int5){col, row, 0, 0, 0}, codes, (uchar256)convert_bfloat256_to_minifloat256(q, SW_LINEAR | SW_RHNE | SW_CLIP_FP), (char)127, 0, 0);",
+        "    }",
+        "  }",
+        "}",
+        "",
+    ])
+
+
+def _emit_fused_scale_norm_quant_c(vr: dict[str, Any]) -> str:
+    """Emit fused block_scale_mul -> dual_output_norm -> row_quant_fp8."""
+    return "\n".join([
+        "// SPDX-License-Identifier: Apache-2.0",
+        f"// Auto-generated by banz_codegen_tpc.py: {vr['name']}",
+        f"// {vr['description']}",
+        "// Zero SFU LUTs, zero .rodata, explicit 0 partial offsets, bounds-guarded.",
+        '#include "../common/tpc_math_safe.h"',
+        '#include "../common/banz_row_quant.h"',
+        "",
+        "static inline float64 cg_sum_lanes(float64 x) {",
+        "  const uint64 g = read_lane_id_4b_b() & 7u;",
+        "  x += v_f32_mov_dual_group_all_b(x, 0xFFFFFFFFu, 1, 0, 3, 2, MkWrA(3, 3, 3, 3), 0);",
+        "  x += v_f32_mov_dual_group_all_b(x, 0xFFFFFFFFu, 2, 3, 0, 1, MkWrA(3, 3, 3, 3), 0);",
+        "  x += v_f32_mov_group_b(x, 0xFFFFFFFFu, SW_GROUP0_EN | SW_GROUP1_EN | SW_DUAL_GROUP0_EN | SW_DUAL_GROUP1_EN | SW_DUAL_GROUP2_EN | SW_DUAL_GROUP3_EN, 0);",
+        "  #pragma clang loop unroll(full)",
+        "  for (unsigned int s = 4u; s > 0u; s >>= 1u) {",
+        "    x += v_f32_shuffle_b(x, (uchar256)((128u + (g ^ s)) * 0x01010101u), 0, 0);",
+        "  }",
+        "  return x;",
+        "}",
+        "",
+        "static inline float64 cg_bcast0_f32(float64 v) {",
+        "  float64 g = v_f32_mov_dual_group_all_b(v, 0xFFFFFFFFu, 0, 0, 0, 0, MkWrA(3, 3, 3, 3), 0);",
+        "  g = v_f32_mov_group_b(g, 0xFFFFFFFFu, SW_GROUP1_EN | SW_DUAL_GROUP0_EN | SW_DUAL_GROUP1_EN | SW_DUAL_GROUP2_EN | SW_DUAL_GROUP3_EN, g);",
+        "  return v_f32_shuffle_b(g, (uchar256)((uint64)(0x80u * 0x01010101u)), 0, 0);",
+        "}",
+        "",
+        "void main(tensor x, tensor block_scale, tensor res_in, tensor gamma, tensor res_out, tensor codes, tensor scales, float epsilon, float weight_offset) {",
+        "  const int5 begin = get_index_space_offset(), size = get_index_space_size();",
+        "  const int width = s_i32_min(get_dim_size(codes, 0), s_i32_min(get_dim_size(x, 0), get_dim_size(res_in, 0)));",
+        "  const int rows = s_i32_min(begin[0] + size[0], s_i32_min(get_dim_size(codes, 1), get_dim_size(res_in, 1)));",
+        "  const float inv_w = (width > 0) ? (1.0f / (float)width) : 0.0f;",
+        "  #pragma clang loop unroll(disable)",
+        "  for (int row = begin[0]; row < rows; ++row) {",
+        "    const float64 bsc = v_f32_ld_tnsr_partial_b((int5){row, 0, 0, 0, 0}, block_scale, 0, 0, 0);",
+        "    const float64 sc0 = cg_bcast0_f32(bsc);",
+        "    float128 ss = {0};",
+        "    for (int col = 0; col < width; col += 128) {",
+        "      const int5 at = (int5){col, row, 0, 0, 0};",
+        "      const float128 xf = v_convert_bf16_to_f32_all_b(v_bf16_ld_tnsr_b(at, x));",
+        "      const float128 rf = v_convert_bf16_to_f32_all_b(v_bf16_ld_tnsr_b(at, res_in));",
+        "      const bfloat128 rn = convert_float128_to_bfloat128((float128){rf.v1 + xf.v1 * sc0, rf.v2 + xf.v2 * sc0}, SW_RHNE);",
+        "      v_bf16_st_tnsr(at, res_out, rn, 0);",
+        "      ss = v_bf16_mac_acc32_b(rn, rn, ss);",
+        "    }",
+        "    const float64 mean_sq = cg_sum_lanes(ss.v1 + ss.v2) * inv_w;",
+        "    const float64 rrms = tpc_rsqrt_f32_safe(mean_sq + epsilon);",
+        "    float64 peak = 0.0f;",
+        "    for (int col = 0; col < width; col += 128) {",
+        "      const int5 at = (int5){col, row, 0, 0, 0};",
+        "      const float128 rf = v_convert_bf16_to_f32_all_b(v_bf16_ld_tnsr_b(at, res_out));",
+        "      const float128 gf = v_convert_bf16_to_f32_all_b(v_bf16_ld_tnsr_b((int5){col, 0, 0, 0, 0}, gamma));",
+        "      const float64 a0 = rq_finite(rf.v1 * rrms * (gf.v1 + weight_offset));",
+        "      const float64 a1 = rq_finite(rf.v2 * rrms * (gf.v2 + weight_offset));",
+        "      peak = v_f32_max_b(peak, v_f32_max_b(v_f32_abs_b(a0), v_f32_abs_b(a1)));",
+        "    }",
+        "    const float64 qscale = v_f32_max_b(rq_max_lanes(peak) * RQ_INV_MAX, RQ_FLOOR);",
+        "    const float64 qinv = tpc_rcp_nonneg_f32(qscale);",
+        "    v_f32_st_tnsr_partial((int5){row, 0, 0, 0, 0}, scales, qscale, 0, 0, 0);",
+        "    for (int col = 0; col < width; col += 128) {",
+        "      const int5 at = (int5){col, row, 0, 0, 0};",
+        "      const float128 rf = v_convert_bf16_to_f32_all_b(v_bf16_ld_tnsr_b(at, res_out));",
+        "      const float128 gf = v_convert_bf16_to_f32_all_b(v_bf16_ld_tnsr_b((int5){col, 0, 0, 0, 0}, gamma));",
+        "      const bfloat128 qn = rq_scaled(rq_finite(rf.v1 * rrms * (gf.v1 + weight_offset)), rq_finite(rf.v2 * rrms * (gf.v2 + weight_offset)), qinv);",
+        "      const bfloat256 qp = {qn, (bfloat128)0};",
+        "      v_u8_st_tnsr_partial(at, codes, (uchar256)convert_bfloat256_to_minifloat256(qp, SW_LINEAR | SW_RHNE | SW_CLIP_FP), (char)127, 0, 0);",
+        "    }",
+        "  }",
+        "}",
+        "",
+    ])
+
+
 def generate_tpc_c(recipe: dict[str, Any], include_path: str = DEFAULT_COMMON_INCLUDE) -> str:
     """Compile a declarative JSON fusion recipe into clean-room Apache-2.0 Gaudi 2 TPC-C source."""
     vr = validate_recipe(recipe)
+    ops = {st["op"] for st in vr["steps"]}
+    if "row_quant_fp8" in ops:
+        if "dual_output_norm" in ops or "block_scale_mul" in ops:
+            return _emit_fused_scale_norm_quant_c(vr)
+        return _emit_fused_sigmoid_mul_quant_c(vr)
     need_linear = (
         any(x["dtype"] == "f32" for x in vr["inputs"])
         or any(x["dtype"] == "f32" for x in vr["outputs"])
@@ -1280,6 +1481,117 @@ def generate_tpc_c(recipe: dict[str, Any], include_path: str = DEFAULT_COMMON_IN
     if vr["norm_idx"] is None:
         return _emit_streaming_kernel(vr, header, need_linear)
     return _emit_norm_kernel(vr, header, need_linear)
+
+
+# ---------------------------------------------------------------------------
+# Launch Descriptors: KernelSpans line & binder metadata
+# ---------------------------------------------------------------------------
+
+BINDER_SCHEMA = "banz.kernel_binder/1"
+# recipe dtype -> (ge::TpcTensorDataType, bytes); fp8 codes are bound as raw bytes, as the kernels store them (v_u8_st_tnsr)
+_BINDER_DTYPES = {"bf16": ("kTpcDtBf16", 2), "f32": ("kTpcDtFp32", 4), "fp8": ("kTpcDtUint8", 1), "u8": ("kTpcDtUint8", 1)}
+
+
+@dataclass(frozen=True)
+class LaunchShape:
+    """How a generated kernel walks its index space, read off the emitter `generate_tpc_c` picks for the recipe."""
+
+    space: tuple[str, ...]  # places per grid dimension
+    row_grid: int  # the grid dimension that counts rows
+    tile_grid: int | None  # the grid dimension that counts 128 columns, None when a member takes whole rows
+    width_multiple: int
+    row_vectors: frozenset[str]  # one value a row
+    row0_only: frozenset[str]  # read at row 0 by every member
+    row_reread: frozenset[str]  # outputs the kernel reads back
+
+
+def _launch_shape(vr: dict[str, Any]) -> LaunchShape:
+    steps = vr["steps"]
+    ops = {st["op"] for st in steps}
+    row0 = frozenset(str(st[k]) for st in steps for k in ("bias", "gamma") if k in st)
+    if "row_quant_fp8" in ops:
+        scaled = bool(ops & {"dual_output_norm", "block_scale_mul"})
+        # These two emitters write one fixed signature, whatever the recipe says.
+        own = validate_recipe(BUILTIN_PRESETS[f"core_fused_{'scale_norm' if scaled else 'sigmoid_mul'}_row_quant_f8"])
+        if any(vr[k] != own[k] for k in ("inputs", "outputs", "steps", "srf_map", "srfs")):
+            raise CodegenError(f"{vr['name']}: no descriptor, the emitted kernel is that of preset {own['name']}")
+        rows = frozenset(str(st[k]) for st in steps for k in ("scale", "scales") if k in st)
+        return LaunchShape(("R",), 0, None, 128, rows, row0, frozenset({"res_out"} if scaled else ()))
+    if vr["norm_idx"] is None:
+        return LaunchShape(("ceil(W/128)", "R"), 1, 0, 1, frozenset(), row0, frozenset())
+    norm = steps[vr["norm_idx"]]
+    if vr["hc_idx"] is not None or "group_size_srf" in norm or int(norm.get("group_size", 0) or 0) > 0:
+        # Grid 0 counts groups of G columns; G is a scalar of the launch, so no fixed step describes it.
+        return LaunchShape(("W/G", "R"), 1, None, 1, frozenset(), row0, frozenset())
+    return LaunchShape(("R",), 0, None, 1, frozenset(), row0, frozenset())
+
+
+def kernel_spans(recipe: dict[str, Any]) -> dict[str, Any]:
+    """What `banz::core::player::KernelSpans` holds for a recipe: write mask and (tensor, grid, dim, step) spans.
+
+    A span promises that a member touches nothing else of the tensor along that dimension; what is left out is taken as
+    touched whole, so every doubtful case is left out.
+    """
+    vr = validate_recipe(recipe)
+    shape = _launch_shape(vr)
+    tensors = vr["inputs"] + vr["outputs"]
+    spans: list[tuple[int, int, int, int]] = []
+    if shape.tile_grid is not None:
+        spans += [(i, shape.tile_grid, 0, 128) for i in range(len(tensors))]
+    for i, t in enumerate(tensors):
+        if t["name"] in shape.row_vectors:
+            spans.append((i, shape.row_grid, 0, 1))
+        elif t["rank"] == 2 and t["name"] not in shape.row0_only:
+            spans.append((i, shape.row_grid, 1, 1))
+    return {"kernel": vr["name"], "mode": -1, "writes": ((1 << len(vr["outputs"])) - 1) << len(vr["inputs"]), "spans": spans}
+
+
+def emit_kernel_spans_cpp(recipe: dict[str, Any]) -> str:
+    """The recipe's initializer line for the table in engine/src/core/player/kernel_spans.cpp."""
+    k = kernel_spans(recipe)
+    shift = (k["writes"] & -k["writes"]).bit_length() - 1  # outputs follow the inputs: one run of bits
+    spans = ", ".join("{" + ", ".join(map(str, s)) + "}" for s in k["spans"])
+    return f"        {{\"{k['kernel']}\", {k['mode']}, {k['writes'] >> shift}u << {shift}u, {{{spans}}}}},\n"
+
+
+def _binder_dims(name: str, rank: int, vr: dict[str, Any], shape: LaunchShape) -> list[str]:
+    if name in shape.row_vectors:
+        return ["R"]
+    width = "W"
+    if vr["hc_idx"] is not None:
+        hc = vr["steps"][vr["hc_idx"]]
+        width = {hc["y"]: "G", hc["raw_inj"]: "W/G"}.get(name, "W")
+    return [width, "R"][:rank]
+
+
+def _srf_bits(srf: dict[str, Any]) -> str | None:
+    if srf["default"] is None:
+        return None
+    raw = struct.pack("<i", int(srf["default"])) if srf["type"] == "int" else struct.pack("<f", float(srf["default"]))
+    return f"0x{int.from_bytes(raw, 'little'):08x}"
+
+
+def binder_descriptor(recipe: dict[str, Any]) -> dict[str, Any]:
+    """Everything a launch binds, in `void main(...)` order; `layout` is the text of engine/src/kernel_arg_layouts.inc."""
+    vr = validate_recipe(recipe)
+    shape = _launch_shape(vr)
+    tensors = []
+    for slot, t in enumerate(vr["inputs"] + vr["outputs"]):
+        out = slot >= len(vr["inputs"])
+        entry: dict[str, Any] = {
+            "slot": slot, "name": t["name"], "dtype": t["dtype"], "tpc_dtype": _BINDER_DTYPES[t["dtype"]][0],
+            "elem_bytes": _BINDER_DTYPES[t["dtype"]][1], "rank": t["rank"],
+            "shape": _binder_dims(t["name"], t["rank"], vr, shape),
+            "access": "read" if not out else "read_write" if t["name"] in shape.row_reread else "write",
+        }
+        if out and t.get("may_alias"):
+            entry["may_alias"] = t["may_alias"]
+        tensors.append(entry)
+    srfs = [{"slot": i, "name": s["name"], "type": s["type"], "default": s["default"], "default_bits": _srf_bits(s)}
+            for i, s in enumerate(vr["srfs"])]
+    layout = [f"T:{t['name']}" for t in tensors] + [f"{s['type'][0].upper()}:{s['name']}" for s in srfs]
+    return {"schema": BINDER_SCHEMA, "kernel": vr["name"], "layout": ",".join(layout), "tensors": tensors, "srfs": srfs,
+            "index_space": list(shape.space), "width_multiple": shape.width_multiple}
 
 
 # ---------------------------------------------------------------------------
@@ -1443,16 +1755,18 @@ def compile_and_verify_tpc(
     o_path: Path,
     include_dirs: list[Path],
     tpc_clang: str,
+    opt_level: str = "O2",
 ) -> dict[str, Any]:
     """Compile `.c` -> `.o` with strict Gaudi 2 flags and inspect ELF metadata + regalloc spills."""
     clang_bin = Path(tpc_clang).resolve()
     if not clang_bin.is_file():
         raise CodegenCompileError(f"tpc-clang binary not found: {clang_bin}")
     o_path.parent.mkdir(parents=True, exist_ok=True)
+    opt_flag = f"-{opt_level.lstrip('-')}"
     cmd = [
         str(clang_bin),
         "-march=gaudi2",
-        "-O2",
+        opt_flag,
         "-Wall",
         "-Wextra",
         "-Werror",
@@ -1642,6 +1956,10 @@ def _build_cli_parser() -> argparse.ArgumentParser:
     ap.add_argument("--compile", default="", help="Optional `.o` path to compile & verify with tpc-clang")
     ap.add_argument("--tpc-clang", default="", help="Explicit path to tpc-clang binary")
     ap.add_argument("--include-dir", action="append", default=[], help="Extra -I dir(s) for --compile")
+    ap.add_argument("--emit-spans", nargs="?", const="-", default="", metavar="FILE",
+                    help="Emit the kernel's KernelSpans line for kernel_spans.cpp (stdout without FILE)")
+    ap.add_argument("--emit-binder", nargs="?", const="-", default="", metavar="FILE",
+                    help="Emit the kernel's binder metadata as JSON (stdout without FILE)")
     ap.add_argument("--require-compile", action="store_true", help="Fail --self-test if tpc-clang is absent")
     ap.add_argument(
         "--self-test",
@@ -1664,6 +1982,51 @@ def _load_cli_recipe(args: argparse.Namespace) -> dict[str, Any] | None:
     return None
 
 
+def _preflight_output_destinations(args: argparse.Namespace) -> None:
+    """Validate all non-stdout destinations before writing any file (no partial overwrites)."""
+    seen_paths: dict[pathlib.Path, str] = {}
+    seen_inodes: dict[tuple[int, int], str] = {}
+    candidates = [
+        ("--out", getattr(args, "out", None)),
+        ("--emit-spans", getattr(args, "emit_spans", None)),
+        ("--emit-binder", getattr(args, "emit_binder", None)),
+        ("--compile", getattr(args, "compile", None)),
+    ]
+    for flag, raw in candidates:
+        if not raw or raw == "-":
+            continue
+        resolved = _resolve_contained_output(raw).resolve()
+        if resolved in seen_paths:
+            raise CodegenError(f"duplicate output path collision: {flag} collides with {seen_paths[resolved]} ({raw})")
+        seen_paths[resolved] = flag
+        if resolved.exists():
+            st = resolved.stat()
+            key = (st.st_dev, st.st_ino)
+            if key in seen_inodes:
+                raise CodegenError(f"hard-link output collision: {flag} aliases {seen_inodes[key]} ({raw})")
+            seen_inodes[key] = flag
+
+
+def _emit_descriptors(args: argparse.Namespace, recipe: dict[str, Any]) -> None:
+    """Write what `--emit-spans` and `--emit-binder` ask for, each to its file or to stdout."""
+    _preflight_output_destinations(args)
+    texts = []
+    if args.emit_spans:
+        texts.append((args.emit_spans, emit_kernel_spans_cpp(recipe)))
+    if args.emit_binder:
+        texts.append((args.emit_binder, json.dumps(binder_descriptor(recipe), indent=2) + "\n"))
+    # Write nothing until every destination passed preflight above.
+    planned: list[tuple[str, pathlib.Path | None, str]] = []
+    for dest, text in texts:
+        planned.append((dest, None if dest == "-" else _resolve_contained_output(dest), text))
+    for dest, path, text in planned:
+        if path is None:
+            sys.stdout.write(text)
+        else:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(text, encoding="utf-8")
+
+
 def _execute_recipe_cli(ap: argparse.ArgumentParser, args: argparse.Namespace, recipe: dict[str, Any]) -> int:
     if args.dump_recipe:
         print(json.dumps(recipe, indent=2))
@@ -1673,10 +2036,18 @@ def _execute_recipe_cli(ap: argparse.ArgumentParser, args: argparse.Namespace, r
         for err in lint_errs:
             print(f"LINT_ERROR: {err}", file=sys.stderr)
         return 1
+    if args.compile and not args.out:
+        ap.error("--compile requires --out <kernel.c>")
+    if args.emit_spans or args.emit_binder:
+        try:
+            _emit_descriptors(args, recipe)
+        except CodegenError as exc:
+            print(f"ERROR: {exc}", file=sys.stderr)
+            return 2
+        if not args.out:
+            return 0
     if args.out:
         return _write_and_compile_output(args, src)
-    if args.compile:
-        ap.error("--compile requires --out <kernel.c>")
     sys.stdout.write(src)
     return 0
 

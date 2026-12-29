@@ -76,13 +76,17 @@ def normalize_answer(text: str) -> str:
 
 
 def apply_answer_results(cards: list[Any], results: dict[int, str | None], strikes: int) -> None:
-    """Score one round: '' is an error or a hang, None is a skipped or inconclusive card."""
+    """Score one round, each model by itself: '' is an error or a hang, None is a skipped or inconclusive card."""
     normalized = {idx: (None if ans is None else normalize_answer(ans)) for idx, ans in results.items()}
-    majority = majority_answer([a for a in normalized.values() if a])
+    by_model: dict[frozenset[str], list[str]] = {}
+    for idx, answer in normalized.items():
+        if answer:
+            by_model.setdefault(frozenset(cards[idx].model_entries), []).append(answer)
     for idx, answer in normalized.items():
         if answer is None:
             continue
         card = cards[idx]
+        majority = majority_answer(by_model.get(frozenset(card.model_entries), []))
         card.last_answer = answer[:ANSWER_TEXT_KEEP]
         if answer and (majority is None or answer == majority):
             card.answer_failures = 0

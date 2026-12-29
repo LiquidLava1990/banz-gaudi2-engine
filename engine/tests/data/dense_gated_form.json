@@ -1,0 +1,210 @@
+{
+  "schema_version": 1,
+  "model_id": "dense-gated-normed-form",
+  "family": "gqa_dense",
+  "hf_reference": {
+    "model_type": "dense_form",
+    "quantization": "bf16",
+    "multimodal_vision": false
+  },
+  "architecture": {
+    "hidden_size": 1024,
+    "num_hidden_layers": 8,
+    "vocab_size": 4096,
+    "max_position_embeddings": 65536,
+    "tie_word_embeddings": false,
+    "eos_token_ids": [
+      1
+    ],
+    "pad_token_id": 0,
+    "final_logit_softcap": 20.0,
+    "final_logit_multiplier": 0.19611613513818404
+  },
+  "primitives": {
+    "norm": "RMSNorm",
+    "token_mixer": [
+      "Attention(Causal)",
+      "Attention(Sliding)"
+    ],
+    "ffn": [
+      "FFN(Dense)"
+    ],
+    "engram": "None",
+    "residual": "Residual(Std)",
+    "decode_loop": "DecodeLoop(Autoregressive)"
+  },
+  "dimensions": {
+    "norm": {
+      "type": "RMSNorm",
+      "eps": 1e-05,
+      "placement": "pre_and_post",
+      "qk_norm": true,
+      "qk_norm_type": "per_head_no_weight",
+      "qk_norm_eps": 1e-05,
+      "post_eps": 1e-08,
+      "weight_offset": 1.0,
+      "final_weight_offset": 0.0,
+      "embedding_norm": {
+        "kind": "rms_no_weight",
+        "eps": 1e-05
+      }
+    },
+    "attention": {
+      "kind": "Causal",
+      "num_attention_heads": 8,
+      "num_key_value_heads": 2,
+      "head_dim": 128,
+      "attention_bias": false,
+      "attention_output_gate": true,
+      "rope": {
+        "enabled": true,
+        "rotary_dim": 128,
+        "interleaved": false,
+        "theta": 500000.0
+      },
+      "sparse_indexer": {
+        "enabled": false
+      },
+      "output_gate_type": "sigmoid",
+      "sliding_window_size": 2048,
+      "layer_rope_theta": [
+        500000.0,
+        500000.0,
+        500000.0,
+        0.0,
+        500000.0,
+        500000.0,
+        500000.0,
+        0.0
+      ],
+      "query_scale": 3.87
+    },
+    "recurrent": {
+      "enabled": false
+    },
+    "ffn": {
+      "dense_intermediate_size": 3072,
+      "activation": "silu",
+      "moe": {
+        "enabled": false
+      }
+    },
+    "residual": {
+      "kind": "Std",
+      "hc_mult": 1,
+      "hc_sinkhorn_iters": 0
+    },
+    "engram_host_prefetch": {
+      "enabled": false
+    }
+  },
+  "layer_schedule": {
+    "attention_layers": [
+      0,
+      1,
+      2,
+      3,
+      4,
+      5,
+      6,
+      7
+    ],
+    "sliding_attention_layers": [
+      0,
+      1,
+      2,
+      4,
+      5,
+      6
+    ],
+    "sparse_attention_layers": [],
+    "recurrent_layers": [],
+    "ffn_dense_layers": [
+      0,
+      1,
+      2,
+      3,
+      4,
+      5,
+      6,
+      7
+    ],
+    "ffn_moe_layers": [],
+    "engram_layers": []
+  },
+  "sharding": {
+    "supported_tp": [
+      1,
+      2,
+      4,
+      8
+    ],
+    "default_tp": 4,
+    "ep_mode": "none",
+    "fast_ar_shm_max_bytes_per_rank": 524288,
+    "rules": {
+      "column_parallel": [
+        "q_proj",
+        "k_proj",
+        "v_proj",
+        "gate_proj",
+        "up_proj",
+        "w13",
+        "lm_head"
+      ],
+      "row_parallel": [
+        "o_proj",
+        "down_proj",
+        "w2"
+      ],
+      "replicated": [
+        "embed_tokens",
+        "layernorm",
+        "norm",
+        "q_norm",
+        "k_norm"
+      ],
+      "host_ram_only": []
+    }
+  },
+  "context_regimes": {
+    "short": {
+      "max_tokens": 4096,
+      "prefill_mode": "dense_sram_mme",
+      "kv_dtype": "int4_symmetric_group32"
+    },
+    "medium": {
+      "max_tokens": 32768,
+      "prefill_tile_rows": 512,
+      "prefill_mode": "rolling_sram_tiled",
+      "kv_dtype": "int4_symmetric_group32"
+    },
+    "long": {
+      "max_tokens": 524288,
+      "prefill_mode": "cp_macro_chunk_standard",
+      "kv_dtype": "int4_symmetric_group32",
+      "cp_degrees": [
+        2,
+        4,
+        8
+      ]
+    }
+  },
+  "kv_cache": {
+    "dtype": "int4_symmetric_group32",
+    "block_tokens": 128,
+    "tp8_lane_or_ownership": true,
+    "host_ram_preempt_by_swap": true,
+    "block_causal_commit": false
+  },
+  "prefix_cache": {
+    "joint_kv_and_recurrent": false,
+    "prompt_end_only": true,
+    "end_of_gen_tail_fuse": true,
+    "one_row_per_session_supersede": true
+  },
+  "decode_loop": {
+    "kind": "Autoregressive",
+    "async_depth": 2
+  }
+}

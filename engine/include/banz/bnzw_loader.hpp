@@ -3,7 +3,7 @@
 // Streams compact 256B-aligned per-rank `.bnzw` shards directly into ONE contiguous HBM
 // arena via 64 MiB double-buffered host staging + 4-thread `pread` pool overlapped with
 // Direct-SCAL async PDMA H2D (zero Synapse runtime, zero extra copies).
-// Also supports optional host-RAM `engram_host_table.bin` mmap and Block-Diffusion metadata.
+// Also reads the Engram and Block-Diffusion metadata of a pack.
 #pragma once
 
 #include "banz/hw_direct_scal.hpp"
@@ -187,7 +187,7 @@ struct BnzwManifest {
     uint32_t                     rank        = 0u;
     uint32_t                     world_size  = 1u;
     bool                         ep          = false;
-    std::string                  moe_layout;   // TOC "moe_layout" (banz/dsv41_moe_layout.hpp); empty when absent
+    std::string                  moe_layout;   // TOC "moe_layout" (banz/core/experts/pack_layout.hpp); empty when absent
     uint64_t                     align_bytes = kBnzwAlign;
     uint64_t                     data_offset   = 0ull;
     uint64_t                     data_bytes    = 0ull;
@@ -262,37 +262,6 @@ struct BnzwHbmResident {
     void release() noexcept;
 };
 
-// Read-only host-RAM mapping for optional `engram_host_table.bin` (0 bytes HBM).
-class BnzwHostTableMmap {
-public:
-    BnzwHostTableMmap() = default;
-    ~BnzwHostTableMmap();
-    BnzwHostTableMmap(const BnzwHostTableMmap&) = delete;
-    BnzwHostTableMmap& operator=(const BnzwHostTableMmap&) = delete;
-    BnzwHostTableMmap(BnzwHostTableMmap&& other) noexcept;
-    BnzwHostTableMmap& operator=(BnzwHostTableMmap&& other) noexcept;
-
-    bool open(const std::string& path, bool prefault_willneed = false, std::string* err_msg = nullptr);
-    void close() noexcept;
-
-    bool           is_open() const noexcept { return base_ != nullptr && size_ > 0; }
-    const uint8_t* data() const noexcept { return base_; }
-    uint64_t       size() const noexcept { return size_; }
-    const std::string& path() const noexcept { return path_; }
-
-    const uint8_t* slice(uint64_t offset, uint64_t nbytes) const noexcept {
-        if (!base_ || offset > size_ || nbytes > size_ - offset) return nullptr;
-        return base_ + offset;
-    }
-
-private:
-    std::string    path_;
-    int            fd_   = -1;
-    const uint8_t* base_ = nullptr;
-    uint64_t       size_ = 0ull;
-    std::vector<uint8_t> fallback_buf_;
-};
-
 class BnzwLoader {
 public:
     BnzwLoader() = default;
@@ -319,12 +288,6 @@ public:
 
     // Build typed tensor views mapped against `arena_base` (works with real HBM VA or mock base).
     BnzwWeightMap build_weight_views(uint64_t arena_base) const;
-    BnzwWeightMap build_weight_views_from_map(const std::unordered_map<std::string, uint64_t>& addrs) const;
-
-    // Open sibling `engram_host_table.bin` in host RAM (returns false cleanly if model has no Engram table).
-    bool open_engram_host_table(BnzwHostTableMmap& out_table,
-                                bool prefault_willneed = false,
-                                std::string* err_msg = nullptr) const;
 
     // Stream entire `.bnzw` payload directly into ONE contiguous HBM arena via double-buffered
     // host staging + multi-thread `pread` & parallel GF(2)-combined CRC-32 overlapped with
@@ -339,26 +302,6 @@ public:
                      bool verbose = true,
                      std::string* err_msg = nullptr,
                      bool verify_crc = true) const;
-
-    // Stream only tensors whose names start with any prefix in `prefixes` into a compact 256B-aligned
-    // single HBM arena (fast 1-layer bring-up; verifies CRC-32 for every selected v2 tensor unless disabled).
-    bool load_subset_to_hbm(DirectScalCard& card,
-                            const std::vector<std::string>& prefixes,
-                            BnzwHbmResident& out_resident,
-                            size_t staging_chunk_mib = kBnzwDefaultStageMiB,
-                            size_t pread_threads = kBnzwDefaultPreadJobs,
-                            bool verbose = true,
-                            std::string* err_msg = nullptr,
-                            bool verify_crc = true) const;
-
-    // CPU-testable streaming sink invoking the exact double-buffered `pread` + optional parallel CRC-32 pipeline.
-    using ChunkSink = std::function<bool(const uint8_t* data, uint64_t dst_offset, uint64_t len, std::string* err)>;
-    bool stream_payload_to_sink(const ChunkSink& sink,
-                                size_t staging_chunk_mib = kBnzwDefaultStageMiB,
-                                size_t pread_threads = kBnzwDefaultPreadJobs,
-                                BnzwLoadStats* out_stats = nullptr,
-                                std::string* err_msg = nullptr,
-                                bool verify_crc = false) const;
 
     // CPU-only self-test helper: generates a spec-exact 256B-aligned `.bnzw` shard on disk.
     static bool write_synthetic_bnzw(const std::string& out_path,
@@ -378,8 +321,6 @@ private:
     bool stream_runs_to_hbm(DirectScalCard& card,
                             const std::vector<CopyRun>& runs,
                             uint64_t total_bytes,
-                            const std::unordered_map<std::string, uint64_t>* custom_rel_offs,
-                            const std::vector<const BnzwTensorEntry*>* subset_tensors,
                             size_t loaded_tensors,
                             size_t staging_chunk_mib,
                             size_t pread_threads,

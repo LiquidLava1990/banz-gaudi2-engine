@@ -4,7 +4,7 @@
 # Checks are single-quoted so paths with spaces expand inside their quotes when the check runs.
 set -uo pipefail
 WRAP="$(readlink -f "$1")"
-SCRATCH="${TMPDIR:-/mnt/data2/Deletable Test/qwen4_wrap_test}"
+SCRATCH="${TMPDIR:-/opt/banz-work}"
 mkdir -p "$SCRATCH"
 WORK="$(mktemp -d "$SCRATCH/qwen4_wrap_test.XXXXXX")"
 trap 'rm -rf "$WORK"' EXIT

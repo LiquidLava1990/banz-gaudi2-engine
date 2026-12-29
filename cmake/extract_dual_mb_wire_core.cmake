@@ -1,0 +1,11 @@
+# Extracts the dual_mb_wire core block from tools/banz_dsv41_session.hpp for test_dual_mb_runner_wire.
+file(READ "${SRC}" _content)
+string(FIND "${_content}" "// BEGIN dual_mb_wire core" _start)
+string(FIND "${_content}" "// END dual_mb_wire core" _end)
+if(_start EQUAL -1 OR _end EQUAL -1 OR _end LESS _start)
+    message(FATAL_ERROR "dual_mb_wire core markers not found in ${SRC}")
+endif()
+string(LENGTH "// END dual_mb_wire core" _end_len)
+math(EXPR _len "${_end} - ${_start} + ${_end_len}")
+string(SUBSTRING "${_content}" ${_start} ${_len} _block)
+file(WRITE "${DST}" "${_block}\n")

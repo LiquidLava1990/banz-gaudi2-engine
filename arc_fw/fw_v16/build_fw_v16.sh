@@ -1,15 +1,15 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: Apache-2.0
 # CPU-Only Builder for Gaudi 2 MME Engine ARC Firmware fw_v1.6 (v5-only slim, F1 prologue, F4 mid-wave sync).
-# NEVER touches /dev/accel* or /mnt/fastmodels/banz-f1/build!
+# NEVER touches /dev/accel* or /opt/banz-f1/build!
 # BUILD holds a flat copy of arc_fw/fw_v16/*; BUILD/v15ref holds arc_fw/fw_v15/{banz_moe_handler_v15.c,
 # banz_arc_abi_v5.h,banz_host_sim_hooks.h} (fw_v1.5 bit-exact reference linked into the simulator).
 set -euo pipefail
 
-BUILD="${BANZ_V16_BUILD:-/mnt/data2/Deletable Test/gemini/fw_v16_build}"
-STAGE="${BANZ_V16_STAGE:-/mnt/data2/Deletable Test/gemini/fw_v16_stage}"
+BUILD="${BANZ_V16_BUILD:-/opt/banz-work}"
+STAGE="${BANZ_V16_STAGE:-/opt/banz-work}"
 V15REF="${BANZ_V15_REF_DIR:-$BUILD/v15ref}"
-TC="${BANZ_ARC_TC:-/mnt/data2/Deletable Test/gemini/w23_r2/fw_v12b/toolchain/arc-multilib-elf32/bin}"
+TC="${BANZ_ARC_TC:-/opt/banz-work}"
 HOST_CC="${BANZ_HOST_CC:-gcc}"
 CC="$TC/arc-elf32-gcc"
 LD="$TC/arc-elf32-ld"

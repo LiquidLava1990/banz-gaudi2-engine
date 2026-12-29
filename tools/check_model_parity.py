@@ -464,6 +464,23 @@ def extract_cpp_struct_span(source: str, struct_name: str = "EngineLevers") -> t
     return (-1, -1, "")
 
 
+# A key the runner takes: compared by hand, or named by a row of its switch table (banz/core/switch_rows.hpp).
+LEVER_KEY_RE = re.compile(r'\b(?:k|key)\s*==\s*"([a-z0-9_]+)"|(?:\{|Row::(?:set_only|gated)\()"([a-z0-9_]+)", &L::')
+_SHARED_SETTER = "banz_qwen4_lever_apply.hpp"
+
+
+def runner_lever_source(runner: Path) -> str:
+    """The runner's EngineLevers body, with the header both Qwen4 runners set their levers through when it calls it."""
+    _, _, body = extract_cpp_struct_span(runner.read_text(encoding="utf-8", errors="replace"), "EngineLevers")
+    if "::set_lever(" in body:
+        body += (runner.parent / _SHARED_SETTER).read_text(encoding="utf-8", errors="replace")
+    return body
+
+
+def runner_lever_keys(source: str) -> set[str]:
+    return {a or b for a, b in LEVER_KEY_RE.findall(source)}
+
+
 def _strip_string_literals(text: str) -> str:
     return _CPP_STR_LIT_RE.sub('""', text)
 

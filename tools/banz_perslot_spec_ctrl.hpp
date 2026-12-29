@@ -137,13 +137,6 @@ public:
         st.recommended_k       = cfg_.initial_k;
     }
 
-    void deactivate_slot(uint64_t slot_id) {
-        auto it = slots_.find(slot_id);
-        if (it != slots_.end()) {
-            it->second.active = false;
-        }
-    }
-
     void remove_slot(uint64_t slot_id) {
         slots_.erase(slot_id);
     }

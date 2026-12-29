@@ -1,0 +1,8 @@
+    {"bf16_mixed", 0x996d04b120bbed80ULL, 1152u, 54336u},
+    {"bf16_pairs", 0x3dd01c5340793ad0ULL, 576u, 27168u},
+    {"bf16_recorded", 0x13b720466ebb0833ULL, 576u, 27168u},
+    {"four_slots", 0x4cef4f72b8d95d6eULL, 4608u, 0u},
+    {"fp8_mixed", 0x450388e3ba0316bbULL, 1152u, 58176u},
+    {"fp8_pairs", 0x3232d5a982597076ULL, 576u, 29088u},
+    {"fp8_recorded", 0x1f6c23efdba92808ULL, 576u, 29088u},
+    {"refusals", 0xc0c197bb3bd73e11ULL, 8u, 0u},

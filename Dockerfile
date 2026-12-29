@@ -39,6 +39,7 @@ WORKDIR /opt/banz-f1-engine
 
 COPY CMakeLists.txt LICENSE COMMERCIAL_LICENSE.md NOTICE README.md QUICKSTART.md BENCHMARKS.md ARCHITECTURE.md ./
 COPY engine/ ./engine/
+COPY addons/ ./addons/
 COPY kernels/ ./kernels/
 COPY tpc_kernels/ ./tpc_kernels/
 COPY models/ ./models/

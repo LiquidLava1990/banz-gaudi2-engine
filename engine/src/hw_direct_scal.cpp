@@ -1,8 +1,25 @@
 // SPDX-License-Identifier: Apache-2.0
+#include "banz/engine_hang_report.hpp"
 #include "banz/hw_direct_scal.hpp"
+#include "banz/direct_scal.hpp"
+#include "banz/edma_sram_prefetch.hpp"
+#include "banz/core/chain/chain_record.hpp"
 #include "banz/native_queue.hpp"
 #include "banz/grouped_wait.hpp"
 #include "banz/decode_trace.hpp"
+#include "banz/static_ecb_layout.hpp"
+#include "banz/core/card_idle.hpp"
+#include "banz/core/cards_first.hpp"
+#include "banz/core/chain/inflight_ranges.hpp"
+#include "banz/core/chain/shared_stream.hpp"
+#include "banz/core/cg_watch.hpp"
+#include "banz/core/last_words.hpp"
+#include "banz/core/nic_watch.hpp"
+#ifdef BANZ_DEVICE_TIMELINE
+#include "banz/device_timeline_slots.hpp"
+#include <optional>
+#include <mutex>
+#endif
 
 #include <algorithm>
 #include <cerrno>
@@ -10,6 +27,8 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <map>
+#include <mutex>
 #include <thread>
 #include <unordered_map>
 
@@ -27,6 +46,23 @@
 #endif
 
 namespace ge {
+
+namespace {
+
+// BANZ_HANG_REPORT=1 also keeps the core completion watch (banz/core/cg_watch.hpp): a CG timeout then names the submit
+// holding the first missing completion and every card stream's counters on one [FAULT] line.
+bool cg_watch_on() noexcept {
+    static const bool on = banz::hang_report_enabled();
+    return on;
+}
+
+// A card launch for the last words and, with the watch on, the name of the submit that follows it on this thread.
+void note_card_launch(const char* kind, uint64_t id, uint32_t ops, uint32_t module) noexcept {
+    banz::core::last_words::note_launch(kind, id, ops, module);
+    if (cg_watch_on()) banz::core::cg_watch::tag(kind, id, ops);
+}
+
+}  // namespace
 #ifdef BANZ_DEVICE_TIMELINE
 static thread_local bool probe_enabled = true;
 extern "C" bool banz_device_probe_enabled(bool enabled) {
@@ -34,90 +70,170 @@ extern "C" bool banz_device_probe_enabled(bool enabled) {
     probe_enabled = enabled;
     return previous;
 }
-// Diagnostic only. One active queue per op. Engine barriers perturb overlap.
-// Each slot retains the latest execution of its chain, in raw device ticks.
+// Diagnostic only. One stamped queue per op (its lane); the row's queue mask names every queue the op runs
+// on, so a matrix job on both engines shows both busy. Engine barriers perturb overlap.
+// Persistent chains keep their slots for the life of the process; temp chains get slots only inside a capture
+// window (banz_device_capture_begin/end), which first clears the persistent slots, so a snapshot holds only the ops
+// that ran inside that window. Raw device ticks, 50 MHz.
 namespace {
 struct DeviceSample {
     size_t segment, index;
     unsigned lane = 0;
+    uint32_t mask = 0;  // queues of its engine group it runs on (TPC core t, MME engine e)
     char name[64]{};
 };
+
+constexpr size_t kTimelineStride = 128;
+
+bool probe_target_matches(size_t op_count) {
+    const char* target = std::getenv("BANZ_DEVICE_PROBE");
+    if (!target || !*target) return false;
+    return !std::strcmp(target, "all") || std::to_string(op_count) == target;
+}
+
+void name_sample(DeviceSample& r, const ChainOpSpec& op) {
+    if (op.kind == ChainOpKind::kDynHbmQmanMme) {
+        const uint32_t sz = std::max(op.dyn_qman_size[0], op.dyn_qman_size[1]);
+        std::snprintf(r.name, sizeof(r.name), "MME_DYN_%uB", unsigned(sz));
+    } else if (op.kind == ChainOpKind::kWaveMmeOp9) {
+        if (op.wave_op9 && op.wave_op9->mme_tmpl) {
+            const auto& k = op.wave_op9->mme_tmpl->key;
+            std::snprintf(r.name, sizeof(r.name), "MME_OP9_%ux%ux%u", unsigned(k.m), unsigned(k.k), unsigned(k.n));
+        } else {
+            std::snprintf(r.name, sizeof(r.name), "MME_OP9");
+        }
+    } else if (op.kind == ChainOpKind::kRoceInChainAr) {
+        std::snprintf(r.name, sizeof(r.name), "ROCE_AR_%u",
+                      op.roce_inchain_ar ? unsigned(op.roce_inchain_ar->ar_index) : 0u);
+    } else if (op.engine_group == kScalGroupMme && op.mme_tmpl) {
+        const auto& k = op.mme_tmpl->key;
+        std::snprintf(r.name, sizeof(r.name), "MME_%ux%ux%u", unsigned(k.m), unsigned(k.k), unsigned(k.n));
+    } else {
+        std::snprintf(r.name, sizeof(r.name), "TPC_%llx", (unsigned long long)op.tpc.kernel_text_hbm_va);
+    }
+}
+
+// Waits (at most 2 s) until compute0 has finished everything submitted, so a clear or a readback never races an op
+// that is still stamping. Returns the wait in microseconds, or -1 on timeout.
+long long wait_compute_idle(DirectScalCard& card) {
+    const auto t0 = std::chrono::steady_clock::now();
+    for (;;) {
+        const long long us =
+            std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - t0).count();
+        if (!card.compute_busy()) return us;
+        if (us > 2000000) return -1;
+        std::this_thread::sleep_for(std::chrono::microseconds(50));
+    }
+}
+
+// Zeroes (`out == nullptr`) or reads back slots [first, first + count) through the card's host scratch, one
+// scratch-sized chunk at a time; the scratch content is restored afterwards.
+bool move_slots(DirectScalCard& card, uint64_t buf_va, size_t first, size_t count, std::vector<uint8_t>* out) {
+    const size_t bytes = count * kTimelineStride;
+    const size_t chunk = static_cast<size_t>(card.scratch_bytes()) & ~(kTimelineStride - 1u);
+    if (bytes == 0u) return true;
+    if (chunk == 0u || card.scratch_host_ptr() == nullptr) return false;
+    auto* scratch = static_cast<uint8_t*>(card.scratch_host_ptr());
+    const std::vector<uint8_t> saved(scratch, scratch + std::min(bytes, chunk));
+    if (out) out->resize(bytes);
+    bool ok = true;
+    for (size_t off = 0u; ok && off < bytes; off += chunk) {
+        const size_t n = std::min(chunk, bytes - off);
+        const uint64_t dev = buf_va + first * kTimelineStride + off;
+        if (!out) {
+            std::memset(scratch, 0, n);
+            ok = card.memcpy_h2d(dev, card.scratch_dev_va(), n, nullptr, nullptr);
+            continue;
+        }
+        ok = card.memcpy_d2h(card.scratch_dev_va(), dev, n, nullptr, nullptr);
+        if (ok) std::memcpy(out->data() + off, scratch, n);
+    }
+    std::memcpy(scratch, saved.data(), saved.size());
+    return ok;
+}
+
 struct DeviceTimeline {
-    static constexpr size_t capacity = 65536, stride = 128;
+    std::mutex mu;
     DirectScalCard* owner = nullptr;
     HbmAlloc buf{};
-    size_t segments = 0;
-    bool overflow = false;
+    banz::trace::TimelineSlots slots;
     std::vector<DeviceSample> samples;
+    size_t segments = 0;
+    long long begin_wait_us = -2;  // -2: no capture opened yet
+    bool cleared = false;          // persistent slots zeroed at the latest capture_begin
 
-    uint64_t reserve(DirectScalCard& card, const std::vector<ChainOpSpec>& ops,
-                     std::string* err) {
-        if (!probe_enabled || overflow) return 0;
-        const auto* target = std::getenv("BANZ_DEVICE_PROBE");
-        if (!target || !*target || (owner && owner != &card)) return 0;
-        if (std::strcmp(target,"all") && std::to_string(ops.size()) != target) return 0;
-        if (ops.size() > capacity - samples.size()) {
-            overflow = true;
-            std::fprintf(stderr,"Device timeline full on module %u\n",card.module_id());
+    bool open(DirectScalCard& card) {
+        const size_t n = banz::trace::TimelineSlots::slots_from_text(std::getenv("BANZ_DEVICE_PROBE_SLOTS"));
+        buf = card.alloc_hbm(n * kTimelineStride, nullptr);
+        if (!buf.valid()) {
+            std::fprintf(stderr, "Device timeline: no HBM for %zu slots on module %u\n", n, card.module_id());
+            return false;
+        }
+        if (!move_slots(card, buf.dev_va, 0u, n, nullptr)) {
+            card.free_hbm(buf);
+            return false;
+        }
+        slots.configure(n);
+        samples.assign(n, DeviceSample{});
+        owner = &card;
+        return true;
+    }
+
+    // Base VA of the chain's first slot, or 0 when the chain is not traced.
+    uint64_t reserve(DirectScalCard& card, const std::vector<ChainOpSpec>& ops, bool temp,
+                     banz::trace::SlotRange& out) {
+        std::lock_guard<std::mutex> lock(mu);
+        if (!probe_enabled || !probe_target_matches(ops.size()) || (owner && owner != &card)) return 0;
+        if (!owner && !open(card)) return 0;
+        out = slots.reserve(ops.size(), temp);
+        if (!out.valid()) {
+            if (slots.skipped_chains() % 256u == 1u) {
+                std::fprintf(stderr, "Device timeline: %zu chains skipped on module %u (%zu of %zu slots held); "
+                             "raise BANZ_DEVICE_PROBE_SLOTS\n", slots.skipped_chains(), card.module_id(),
+                             slots.persistent() + slots.temp_count(), slots.slots());
+            }
             return 0;
         }
-        if (!owner) {
-            constexpr size_t bytes = stride*capacity;
-            if (card.scratch_bytes() < bytes) return 0;
-            buf = card.alloc_hbm(bytes,err);
-            if (!buf.valid()) return 0;
-            auto* scratch = static_cast<uint8_t*>(card.scratch_host_ptr());
-            std::vector<uint8_t> saved(scratch,scratch+bytes);
-            std::memset(scratch,0,bytes);
-            bool ok = card.memcpy_h2d(buf.dev_va,card.scratch_dev_va(),bytes,nullptr,err);
-            std::memcpy(scratch,saved.data(),bytes);
-            if (!ok) { card.free_hbm(buf); return 0; }
-            owner = &card;
-            samples.reserve(capacity);
-        }
-        const auto base = buf.dev_va + stride*samples.size();
-        for (size_t i=0; i<ops.size(); ++i) {
-            const auto& op = ops[i];
-            DeviceSample r{segments,i};
-            if (op.kind == ChainOpKind::kDynHbmQmanMme) {
-                const uint32_t sz = std::max(op.dyn_qman_size[0], op.dyn_qman_size[1]);
-                std::snprintf(r.name,sizeof(r.name),"MME_DYN_%uB",unsigned(sz));
-            } else if (op.kind == ChainOpKind::kWaveMmeOp9) {
-                if (op.wave_op9 && op.wave_op9->mme_tmpl) {
-                    const auto& k = op.wave_op9->mme_tmpl->key;
-                    std::snprintf(r.name,sizeof(r.name),"MME_OP9_%ux%ux%u",
-                                  unsigned(k.m),unsigned(k.k),unsigned(k.n));
-                } else {
-                    std::snprintf(r.name,sizeof(r.name),"MME_OP9");
-                }
-            } else if (op.kind == ChainOpKind::kRoceInChainAr) {
-                std::snprintf(r.name,sizeof(r.name),"ROCE_AR_%u",
-                              op.roce_inchain_ar ? unsigned(op.roce_inchain_ar->ar_index) : 0u);
-            } else if (op.engine_group == kScalGroupMme && op.mme_tmpl) {
-                const auto& k = op.mme_tmpl->key;
-                std::snprintf(r.name,sizeof(r.name),"MME_%ux%ux%u",unsigned(k.m),unsigned(k.k),unsigned(k.n));
-            } else {
-                std::snprintf(r.name,sizeof(r.name),"TPC_%llx",(unsigned long long)op.tpc.kernel_text_hbm_va);
-            }
-            samples.push_back(r);
+        for (size_t i = 0; i < ops.size(); ++i) {
+            DeviceSample& r = samples[out.first + i];
+            r = DeviceSample{segments, i};
+            name_sample(r, ops[i]);
         }
         ++segments;
-        return base;
+        return buf.dev_va + kTimelineStride * out.first;
+    }
+
+    // Segment numbers are never handed out twice, so a released range leaves a gap in them, not a duplicate.
+    void release(const banz::trace::SlotRange& r) {
+        std::lock_guard<std::mutex> lock(mu);
+        slots.release(r);
+    }
+
+    // Same as release, and the chain counts as skipped: it runs, untraced.
+    void drop(const banz::trace::SlotRange& r) {
+        std::lock_guard<std::mutex> lock(mu);
+        slots.release(r);
+        slots.note_skipped(r.count);
     }
 
     void dump(DirectScalCard& card) {
+        std::lock_guard<std::mutex> lock(mu);
         if (owner != &card) return;
-        if (!card.poisoned() && card.memcpy_d2h(card.scratch_dev_va(),buf.dev_va,
-                                               samples.size()*stride,nullptr,nullptr)) {
-            auto* data = static_cast<const uint32_t*>(card.scratch_host_ptr());
-            for (size_t i=0;i<samples.size();++i) {
+        std::vector<uint8_t> raw;
+        if (!card.poisoned() && move_slots(card, buf.dev_va, 0u, slots.persistent(), &raw)) {
+            const auto* data = reinterpret_cast<const uint32_t*>(raw.data());
+            for (size_t i = 0; i < slots.persistent(); ++i) {
                 const auto& r = samples[i];
-                std::fprintf(stderr,"DEVICE_TICK,%u,%zu,%zu,%s,%u,%u,%u\n",card.module_id(),
-                             r.segment,r.index,r.name,r.lane,data[32*i],data[32*i+16]);
+                if (data[32 * i] == 0u && data[32 * i + 16] == 0u) continue;
+                const std::string tail =
+                    banz::trace::tick_row_tail(r.name, r.lane, data[32 * i], data[32 * i + 16], r.mask);
+                std::fprintf(stderr, "DEVICE_TICK,%u,%zu,%zu,%s\n", card.module_id(), r.segment, r.index, tail.c_str());
             }
-        } else std::fprintf(stderr,"Device timeline readback failed on module %u\n",card.module_id());
+        } else std::fprintf(stderr, "Device timeline readback failed on module %u\n", card.module_id());
         card.free_hbm(buf);
-        *this = {};
+        owner = nullptr;
+        samples.clear();
+        slots.configure(0u);
     }
 };
 DeviceTimeline timelines[8];
@@ -127,83 +243,141 @@ struct QueueProbe {
     template <typename Buf>
     void emit(Buf& s, size_t oi, unsigned side, unsigned lane) const {
         samples[oi].lane = lane;
+        banz::trace::note_queue(samples[oi].mask, lane);
         QmanPacketMsgLong pkt{};
         pkt.opcode = kQmanMsgLong;
         pkt.op = 1;
         pkt.eng_barrier = 1;
         pkt.msg_barrier = 1;
-        pkt.addr = base + oi*DeviceTimeline::stride + side*64;
+        pkt.addr = base + oi * kTimelineStride + side * 64;
         const auto* p = reinterpret_cast<const uint8_t*>(&pkt);
-        s.insert(s.end(),p,p+sizeof(pkt));
+        s.insert(s.end(), p, p + sizeof(pkt));
+    }
+    // One more queue the op runs on, for its row's mask; a chain compiled without the probe notes nothing.
+    void note(size_t oi, unsigned queue) const noexcept {
+        if (base) banz::trace::note_queue(samples[oi].mask, queue);
     }
 };
 thread_local QueueProbe queue_probe;
+// Arms the probe for one chain compile. `temp`: a chain compiled for one launch (traced only inside a capture).
 struct DeviceTimelineArmScope {
-    DirectScalCard* card = nullptr;
-    size_t first = 0u;
-    bool armed = false;
+    DeviceTimeline* timeline = nullptr;
+    banz::trace::SlotRange range{};
     bool committed = false;
 
-    DeviceTimelineArmScope(DirectScalCard& c, const std::vector<ChainOpSpec>& ops, std::string* err_msg)
-        : card(&c) {
-        if (c.module_id() < 8u) {
-            auto& timeline = timelines[c.module_id()];
-            first = timeline.samples.size();
-            queue_probe.base = timeline.reserve(c, ops, err_msg);
-            if (queue_probe.base != 0ULL) {
-                queue_probe.samples = timeline.samples.data() + first;
-                armed = true;
-            }
-        }
+    DeviceTimelineArmScope(DirectScalCard& c, const std::vector<ChainOpSpec>& ops, bool temp) {
+        if (c.module_id() >= 8u) return;
+        DeviceTimeline& t = timelines[c.module_id()];
+        const uint64_t base = t.reserve(c, ops, temp, range);
+        if (base == 0ULL) return;
+        timeline = &t;
+        queue_probe.base = base;
+        queue_probe.samples = t.samples.data() + range.first;
     }
+    bool armed() const noexcept { return timeline != nullptr; }
     void commit() noexcept { committed = true; }
+    // Disarms before a compile without probe packets; the slots go back and the chain is counted as skipped.
+    void drop() {
+        queue_probe = {};
+        if (timeline) timeline->drop(range);
+        timeline = nullptr;
+    }
     ~DeviceTimelineArmScope() {
         queue_probe = {};
-        if (armed && !committed && card && card->module_id() < 8u) {
-            auto& timeline = timelines[card->module_id()];
-            if (timeline.owner == card && timeline.samples.size() >= first) {
-                timeline.samples.resize(first);
-                if (timeline.segments > 0u) --timeline.segments;
-            }
-        }
+        if (timeline && !committed) timeline->release(range);
     }
     DeviceTimelineArmScope(const DeviceTimelineArmScope&) = delete;
     DeviceTimelineArmScope& operator=(const DeviceTimelineArmScope&) = delete;
 };
-} // namespace
-extern "C" void banz_device_snapshot(unsigned module, unsigned batch, unsigned sample, long long end) {
-    if (module >= 8) return;
-    auto& timeline = timelines[module];
-    if (timeline.overflow) {
-        std::fprintf(stderr,"Incomplete device timeline on module %u, skipping snapshot\n",module);
+
+// One row per slot that ran inside the capture (every row when the capture did not clear the slots).
+size_t write_tick_rows(FILE* f, const DeviceTimeline& t, const std::vector<uint8_t>& raw, size_t first,
+                       long long end, unsigned module) {
+    const auto* data = reinterpret_cast<const uint32_t*>(raw.data());
+    const size_t count = raw.size() / kTimelineStride;
+    size_t written = 0u;
+    for (size_t i = 0; i < count; ++i) {
+        const uint32_t start = data[32 * i], stop = data[32 * i + 16];
+        if (t.cleared && start == 0u && stop == 0u) continue;
+        const auto& r = t.samples[first + i];
+        const std::string tail = banz::trace::tick_row_tail(r.name, r.lane, start, stop, r.mask);
+        std::fprintf(f, "%lld,%u,%zu,%zu,%s\n", end, module, r.segment, r.index, tail.c_str());
+        ++written;
+    }
+    return written;
+}
+
+void write_meta(const char* path, const DeviceTimeline& t, size_t rows, long long end_wait_us) {
+    FILE* f = std::fopen(path, "wx");
+    if (!f) {
+        std::perror("device snapshot meta open");
         return;
     }
-    auto* card = timeline.owner;
+    std::fprintf(f, "slots=%zu\npersistent=%zu\ntemp=%zu\nsegments=%zu\nrows=%zu\n", t.slots.slots(),
+                 t.slots.persistent(), t.slots.temp_count(), t.segments, rows);
+    std::fprintf(f, "cleared=%d\nskipped_chains_total=%zu\nskipped_chains_in_capture=%zu\n", t.cleared ? 1 : 0,
+                 t.slots.skipped_chains(), t.slots.skipped_in_capture());
+    std::fprintf(f, "idle_wait_us_begin=%lld\nidle_wait_us_end=%lld\n", t.begin_wait_us, end_wait_us);
+    if (std::fclose(f)) std::perror("device snapshot meta close");
+}
+} // namespace
+
+// Opens a capture window on `module`: waits for compute0 to go idle, clears every persistent slot and lets temp
+// chains take slots until banz_device_capture_end. No-op until the module has traced its first chain.
+extern "C" void banz_device_capture_begin(unsigned module) {
+    if (module >= 8) return;
+    auto& t = timelines[module];
+    std::lock_guard<std::mutex> lock(t.mu);
+    if (!t.owner || t.owner->poisoned()) return;
+    t.begin_wait_us = wait_compute_idle(*t.owner);
+    const size_t clear = t.slots.capture_begin();
+    t.cleared = t.begin_wait_us >= 0 && move_slots(*t.owner, t.buf.dev_va, 0u, clear, nullptr);
+    if (!t.cleared) std::fprintf(stderr, "Device timeline: capture on module %u could not clear its slots\n", module);
+}
+
+extern "C" void banz_device_capture_end(unsigned module) {
+    if (module >= 8) return;
+    auto& t = timelines[module];
+    std::lock_guard<std::mutex> lock(t.mu);
+    t.slots.capture_end();
+}
+
+extern "C" void banz_device_snapshot(unsigned module, unsigned batch, unsigned sample, long long end) {
+    if (module >= 8) return;
+    auto& t = timelines[module];
+    std::lock_guard<std::mutex> lock(t.mu);
+    auto* card = t.owner;
     const char* dir = std::getenv("BANZ_TRACE_DIR");
-    if (!card || !dir || card->poisoned() || timeline.samples.empty()) return;
-    const size_t bytes = timeline.samples.size()*DeviceTimeline::stride;
-    auto* ptr = static_cast<uint8_t*>(card->scratch_host_ptr());
-    std::vector<uint8_t> saved(ptr,ptr+bytes);
-    bool ok = card->memcpy_d2h(card->scratch_dev_va(),timeline.buf.dev_va,bytes,nullptr,nullptr);
-    if (ok) {
-        char path[4096];
-        const int len = std::snprintf(path,sizeof(path),"%s/device_b%u_m%u_s%u.ticks",dir,batch,module,sample);
-        FILE* f = len > 0 && size_t(len)<sizeof(path) ? std::fopen(path,"wx") : nullptr;
-        if (f) {
-            const auto* data = reinterpret_cast<const uint32_t*>(ptr);
-            for (size_t i=0;i<timeline.samples.size();++i) {
-                const auto& r = timeline.samples[i];
-                std::fprintf(f,"%lld,%u,%zu,%zu,%s,%u,%u,%u\n",end,module,r.segment,r.index,r.name,
-                             r.lane,data[32*i],data[32*i+16]);
-            }
-            if (std::fclose(f)) std::perror("device snapshot close");
-        } else std::perror("device snapshot open");
-    } else std::fprintf(stderr,"Device snapshot failed on module %u\n",module);
-    std::memcpy(ptr,saved.data(),bytes);
+    if (!card || !dir || card->poisoned() || t.slots.persistent() + t.slots.temp_count() == 0u) return;
+    const long long end_wait_us = wait_compute_idle(*card);
+    std::vector<uint8_t> lo, hi;
+    if (!move_slots(*card, t.buf.dev_va, 0u, t.slots.persistent(), &lo) ||
+        !move_slots(*card, t.buf.dev_va, t.slots.temp_begin(), t.slots.temp_count(), &hi)) {
+        std::fprintf(stderr, "Device snapshot failed on module %u\n", module);
+        return;
+    }
+    char path[4096];
+    const int len = std::snprintf(path, sizeof(path), "%s/device_b%u_m%u_s%u.ticks", dir, batch, module, sample);
+    FILE* f = len > 0 && size_t(len) < sizeof(path) ? std::fopen(path, "wx") : nullptr;
+    if (!f) {
+        std::perror("device snapshot open");
+        return;
+    }
+    const size_t rows = write_tick_rows(f, t, lo, 0u, end, module) +
+                        write_tick_rows(f, t, hi, t.slots.temp_begin(), end, module);
+    if (std::fclose(f)) std::perror("device snapshot close");
+    std::snprintf(path, sizeof(path), "%s/device_b%u_m%u_s%u.meta", dir, batch, module, sample);
+    write_meta(path, t, rows, end_wait_us);
 }
 #endif
 
 namespace {
+
+#ifdef BANZ_DEVICE_TIMELINE
+inline void probe_note(size_t oi, unsigned queue) noexcept { queue_probe.note(oi, queue); }
+#else
+inline void probe_note(size_t, unsigned) noexcept {}
+#endif
 
 // SCAL's reserved long-SO monitor workaround SOB on DCORE0 (`sos_pool_long_monitor_wa`,
 // index 8184 = 0xFC107FE0). Must NEVER be used as our TPC dummy completion sink.
@@ -219,10 +393,10 @@ struct ScalBufferInfoAbi {
     uint64_t device_address;
 };
 
-// Host-pool chain images are written through the host mapping SCAL gives the buffer.
-bool copy_to_host_chain_buffer(void* host_address, const std::vector<uint8_t>& img, std::string* err_msg) {
+// Host-pool images are written through the host mapping SCAL gives the buffer.
+bool copy_to_host_buffer(const char* program, void* host_address, const std::vector<uint8_t>& img, std::string* err_msg) {
     if (!host_address) {
-        if (err_msg) *err_msg = "PreparedChain host_shared buffer has null host_address";
+        if (err_msg) *err_msg = std::string(program) + " host_shared buffer has null host_address";
         return false;
     }
     std::memcpy(host_address, img.data(), img.size());
@@ -568,7 +742,148 @@ bool DirectScalCard::is_module_allowed(uint32_t module_id,
     return false;
 }
 
+namespace edma_sram {
+namespace {
+
+// One resident shape per open card. Card owners operate on distinct runs.
+// The lock covers the registry only, never staging, dispatch or CG waits.
+std::mutex run_lock;
+std::map<DirectScalCard*, std::shared_ptr<LiveRun>> resident;
+
+// Registration is tied to open/close. Five completions alone are insufficient.
+void register_five_engines(DirectScalCard& card) {
+    std::lock_guard guard(run_lock);
+    resident[&card] = std::make_shared<LiveRun>();
+}
+
+void release_run(DirectScalCard& card, LiveRun& run) {
+    run.ready = false;
+    // A failed submit or wait may still reference these buffers. SCAL
+    // teardown owns them in that case. Never recycle them on a live card.
+    if (!card.poisoned()) {
+        for (auto& pl : run.mme) card.free_prepared_launch(pl);
+        for (auto& pl : run.copies) card.free_prepared_launch(pl);
+    }
+    run = {};
+}
+
+void forget_run(DirectScalCard& card) {
+    std::shared_ptr<LiveRun> old;
+    {
+        std::lock_guard guard(run_lock);
+        auto it = resident.find(&card);
+        if (it == resident.end()) return;
+        old = std::move(it->second);
+        resident.erase(it);
+    }
+    release_run(card, *old);
+}
+
+bool in_hbm(uint64_t address, uint64_t bytes) {
+    return address >= kG2HbmVaSpaceStart && address < kG2HbmVaSpaceEnd &&
+           address % 256 == 0 && bytes <= kG2HbmVaSpaceEnd - address;
+}
+
+bool dense_ok(const DenseOp& op, uint32_t prompt) {
+    const auto& k = op.desc.key;
+    if (MmeDescriptorTemplate::has_store_en1(op.desc.dwords)) return false;
+    for (const auto& part : op.desc.descs)
+        if (MmeDescriptorTemplate::has_store_en1(part.dwords) || part.delta_b < 0 ||
+            static_cast<uint64_t>(part.delta_b) >= kLiveWeightBytes) return false;
+    return live_shape(k.m, k.k, k.n, prompt) && k.dtype == MmeDType::FP8_143 &&
+           k.out_dtype == MmeDType::BF16 && !k.trans_a && k.trans_b <= 1 &&
+           k.batch == 1 && !k.batch_interleaved && !k.a_row_stride && !k.c_row_stride &&
+           !op.desc.delta_b && in_hbm(op.a, uint64_t{k.m} * k.k) &&
+           in_hbm(op.b, kLiveWeightBytes) && in_hbm(op.c, uint64_t{k.m} * k.n * 2);
+}
+
+bool make_copy(DirectScalCard& card, uint64_t src, uint64_t dst,
+               PreparedLaunch& pl, std::string* err) {
+    namespace sp = banz::sram_prefetch;
+    const uint64_t sink = (kG2Dcore0SmObjsBase & 0xffffffff00000000ULL) | card.tpc_sink_sob_lbw();
+    sp::PrefetchPayloadItem item{};
+    item.hbm_src_va = src;
+    item.sram_va = dst;
+    item.bytes = kLiveWeightBytes;
+    sp::EdmaStaticEcbResult image;
+    if (!sp::build_static_qman_5edma_ecb_image({item}, 5, 5, sink,
+            sp::EdmaQmanSyncMode::OuterBarrierSink, nullptr, image, err)) return false;
+    const auto audit = sp::verify_static_qman_5edma_ecb_image(image);
+    if (!audit.ok || audit.transfers.size() != 5 || image.dyn_off != 0 ||
+        image.stat_off != kEcbChunkBytes || image.static_chunks != 1 ||
+        audit.fence_waits_found || audit.mon_arms_found) return false;
+    uint64_t offset = 0;
+    for (size_t i = 0; i < 5; ++i) {
+        const auto& x = audit.transfers[i];
+        if (x.engine_id != i || x.src_va != src + offset || x.dst_va != dst + offset ||
+            !x.bytes || x.bytes % 256 || x.bytes > kLiveWeightBytes - offset ||
+            x.wr_comp_addr != sink || x.wr_comp_wdata != sp::kEdmaSobAtomicNoop) return false;
+        offset += x.bytes;
+    }
+    if (offset != kLiveWeightBytes ||
+        !card.prepare_card_image("dense B prefetch", image.image, kScalGroupEdma,
+                                 pl, err, banz::core::ProgramHome::kCardOnly)) return false;
+    pl.static_chunks = image.static_chunks;
+    pl.single_static = image.single_static;
+    pl.single_dynamic = true;
+    pl.eng_offset_chunks = image.eng_offset_chunks;
+    return pl.valid() && !pl.in_host_pool;
+}
+
+} // namespace
+
+std::shared_ptr<LiveRun> prepare_live_run(DirectScalCard& card, LiveWindows slots,
+                                         std::vector<DenseOp> ops, uint32_t prompt,
+                                         std::string* err) {
+    if (!edma_async_sram_from_env() || !card.is_open() || card.poisoned() ||
+        card.edma_completions() != 5 || card.mme_completions() != 4 ||
+        card.compute_cg_index() > 255 || !card.tpc_sink_sob_lbw() || ops.size() < 2 ||
+        !live_windows(card.sram_base_addr(), card.sram_size_bytes(), kSramReservedBottom,
+                      slots.first, 2 * kLiveWeightBytes) || card.compute_busy()) return {};
+    for (size_t i = 0; i < ops.size(); ++i) {
+        if (!dense_ok(ops[i], prompt) || (i && ops[i-1].dispatch >= ops[i].dispatch)) return {};
+        // No output may mutate a future immutable weight.
+        for (const auto& b : ops)
+            if (detail::overlaps(ops[i].c, 2ull * 256 * 4096, b.b, kLiveWeightBytes)) return {};
+    }
+
+    std::shared_ptr<LiveRun> cached;
+    {
+        std::lock_guard guard(run_lock);
+        const auto it = resident.find(&card);
+        if (it == resident.end()) return {};
+        cached = it->second;
+    }
+    auto& run = *cached;
+    if (run.ready && run.epoch == card.kernel_epoch() && run.first == slots.first &&
+        run.ops == ops) {
+        run.next = 0;
+        return cached;
+    }
+    release_run(card, run);
+    run.ops = std::move(ops);
+    run.first = slots.first;
+    run.epoch = card.kernel_epoch();
+    run.mme.resize(run.ops.size());
+    run.copies.resize(run.ops.size());
+    for (size_t i = 0; i < run.ops.size(); ++i) {
+        const auto& op = run.ops[i];
+        const uint64_t b = i ? slots.at(i - 1) : op.b;
+        if ((i && !make_copy(card, op.b, b, run.copies[i], err)) ||
+            !card.prepare_mme_launch(op.desc, op.a, b, op.c, run.mme[i], err) ||
+            run.mme[i].in_host_pool || !run.mme[i].valid()) {
+            release_run(card, run);
+            return {};
+        }
+    }
+    run.ready = true;
+    return cached;
+}
+
+} // namespace edma_sram
+
 DirectScalCard::~DirectScalCard() {
+    home_->leave();  // kept chains freed after this touch nothing (their caches may outlive the card)
     close();
 }
 
@@ -742,15 +1057,15 @@ TpcBinningInfo decode_tpc_binning_mask(uint64_t raw_tpc_binning_mask) noexcept {
 }
 
 bool binning_aware_tpc_env_enabled() noexcept {
-    const char* env = std::getenv("BANZ_BINNING_AWARE_TPC");
-    if (!env || !*env) return true;
-    if (std::strcmp(env, "0") == 0 || std::strcmp(env, "false") == 0 ||
-        std::strcmp(env, "FALSE") == 0 || std::strcmp(env, "off") == 0 ||
-        std::strcmp(env, "OFF") == 0 || std::strcmp(env, "no") == 0 ||
-        std::strcmp(env, "NO") == 0) {
-        return false;
-    }
-    return true;
+    static const bool on = [] {  // asked for every TPC operation of a step: the text is read once
+        const char* env = std::getenv("BANZ_BINNING_AWARE_TPC");
+        if (env == nullptr) return true;
+        for (const char* off : {"0", "false", "FALSE", "off", "OFF", "no", "NO"}) {
+            if (std::strcmp(env, off) == 0) return false;
+        }
+        return true;
+    }();
+    return on;
 }
 
 namespace {
@@ -871,6 +1186,123 @@ TpcBinningInfo probe_tpc_binning_info(int compute_fd, uint32_t module_id) noexce
 }
 } // namespace
 
+// The descriptors DirectScalCard::open_first left, by module, and the library that made them.
+namespace {
+struct OpenedFirst {
+    std::mutex              mu;
+    HlThunkApiTable         api;
+    std::map<uint32_t, int> fds;
+};
+
+OpenedFirst& opened_first() {
+    static OpenedFirst held;
+    return held;
+}
+
+// The descriptor kept for `module_id`, now the caller's, or -1.
+int take_opened_first(uint32_t module_id) {
+    OpenedFirst&                      held = opened_first();
+    const std::lock_guard<std::mutex> lock(held.mu);
+    const auto                        at = held.fds.find(module_id);
+    if (at == held.fds.end()) return -1;
+    const int fd = at->second;
+    held.fds.erase(at);
+    if (held.fds.empty()) unload_hlthunk_api(held.api);
+    return fd;
+}
+
+int wait_open(const HlThunkApiTable& api, uint32_t module_id, banz::core::CardOpenTry& last, std::string* err_msg) {
+    const auto fn_open  = reinterpret_cast<FnHltOpenMod>(api.hlthunk_open_by_module_id);
+    const auto try_open = [&]() {
+        errno        = 0;
+        const int fd = fn_open(module_id);
+        return last = banz::core::CardOpenTry{fd, errno};
+    };
+    const auto nap = [](uint32_t ms) { std::this_thread::sleep_for(std::chrono::milliseconds(ms)); };
+    return banz::core::wait_card_open(try_open, nap, banz::core::card_idle_wait_ms(),
+                                      "card module " + std::to_string(module_id), err_msg);
+}
+}  // namespace
+
+void DirectScalCard::drop_opened_first() noexcept {
+    OpenedFirst&                      held = opened_first();
+    const std::lock_guard<std::mutex> lock(held.mu);
+    if (held.fds.empty()) return;
+    const auto fn_close = reinterpret_cast<FnHltClose>(held.api.hlthunk_close);
+    for (const auto& [module, fd] : held.fds) fn_close(fd);
+    held.fds.clear();
+    unload_hlthunk_api(held.api);
+}
+
+bool DirectScalCard::open_first(std::span<const uint32_t> modules, std::string* err_msg) {
+    for (const uint32_t module : modules) {
+        if (!is_module_allowed(module, nullptr, err_msg)) return false;
+    }
+    drop_opened_first();
+    HlThunkApiTable api;
+    if (!load_hlthunk_api(api, err_msg)) return false;
+    banz::core::CardsFirstPort port;
+    port.open  = [&api](uint32_t m, banz::core::CardOpenTry& last, std::string* e) { return wait_open(api, m, last, e); };
+    port.close = [&api](int fd) { reinterpret_cast<FnHltClose>(api.hlthunk_close)(fd); };
+    std::vector<int> fds;
+    if (!banz::core::open_cards_first(port, modules, banz::core::card_room_wait_ms(), fds, err_msg)) {
+        unload_hlthunk_api(api);
+        return false;
+    }
+    OpenedFirst&                      held = opened_first();
+    const std::lock_guard<std::mutex> lock(held.mu);
+    held.api = api;
+    for (size_t i = 0u; i < fds.size(); ++i) held.fds.emplace(modules[i], fds[i]);
+    return true;
+}
+
+// Opens the card once the driver lets this process have it: while an earlier process still holds or releases the
+// card, or the driver resets it after that release, the open is refused with EBUSY or EAGAIN and tried again, bounded
+// by BANZ_CARD_IDLE_WAIT_MS (banz/core/card_idle.hpp). A descriptor open_first keeps for the card is taken as it is.
+// Returns the descriptor or -1 with `err_msg`.
+static int open_card_when_ready(const HlThunkApiTable& api, uint32_t module_id, std::string* err_msg) {
+    const int first = take_opened_first(module_id);
+    if (first >= 0) return first;
+    banz::core::CardOpenTry last;
+    return wait_open(api, module_id, last, err_msg);
+}
+
+// Waits, read only, until the driver reports every engine of the open card idle (its HW_IDLE info query through
+// hlthunk_get_busy_engines_mask, judged by the call's own result, never by errno; no reset, no register write), bounded
+// by BANZ_CARD_IDLE_WAIT_MS, so that no chain of an earlier process still runs when this one starts. Only idle opens
+// the card, said once with the time it took: busy engines or a query the driver does not answer for the whole bound, a
+// query that fails, or a thunk without the query (the refusal names the missing symbol and what to do) refuse the open
+// with `err_msg`. A failed or missing query is never idle.
+static bool card_engines_idle(const HlThunkApiTable& api, int fd, uint32_t module_id, std::string* err_msg) {
+    using FnBusyMask          = int (*)(int, banz::core::CardEnginesIdleInfo*);
+    const auto        fn_mask = reinterpret_cast<FnBusyMask>(api.hlthunk_get_busy_engines_mask);
+    const std::string card    = "card module " + std::to_string(module_id);
+    const uint32_t    wait_ms = banz::core::card_idle_wait_ms();
+    uint32_t          reads   = 0u;
+    const auto read_idle = [&]() {
+        ++reads;
+        if (fn_mask == nullptr) return banz::core::card_idle_query_missing();
+        banz::core::CardEnginesIdleInfo info{};
+        return banz::core::card_idle_read(fn_mask(fd, &info), info);
+    };
+    const auto  nap = [](uint32_t ms) { std::this_thread::sleep_for(std::chrono::milliseconds(ms)); };
+    const auto  t0  = std::chrono::steady_clock::now();
+    std::string said;
+    const auto  outcome = banz::core::wait_card_idle(read_idle, nap, wait_ms, card, &said);
+    if (outcome != banz::core::CardIdleOutcome::kIdle) {
+        if (err_msg != nullptr) *err_msg = said;
+        return false;
+    }
+    const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    if (wait_ms == 0u) {
+        std::fprintf(stderr, "[INIT] %s: engine idle check off (BANZ_CARD_IDLE_WAIT_MS=0)\n", card.c_str());
+    } else {
+        std::fprintf(stderr, "[INIT] %s: engine idle check passed, idle after %.1f ms (%u read%s, bound %u ms)\n",
+                     card.c_str(), ms, reads, reads == 1u ? "" : "s", wait_ms);
+    }
+    return true;
+}
+
 bool DirectScalCard::open(uint32_t module_id, std::string* err_msg) {
     close();
 
@@ -887,10 +1319,8 @@ bool DirectScalCard::open(uint32_t module_id, std::string* err_msg) {
         return false;
     }
 
-    auto fn_open = reinterpret_cast<FnHltOpenMod>(hlt_api_.hlthunk_open_by_module_id);
-    fd_ = fn_open(module_id);
-    if (fd_ < 0) {
-        if (err_msg) *err_msg = "hlthunk_open_by_module_id(" + std::to_string(module_id) + ") failed: fd=" + std::to_string(fd_);
+    fd_ = open_card_when_ready(hlt_api_, module_id, err_msg);
+    if (fd_ < 0 || !card_engines_idle(hlt_api_, fd_, module_id, err_msg)) {
         close();
         return false;
     }
@@ -986,6 +1416,9 @@ bool DirectScalCard::open(uint32_t module_id, std::string* err_msg) {
         if (fn_cluster(scal_, name, &cl) != 0 || !cl) return false;
         ScalClusterInfoAbi ci{};
         if (fn_cluster_info(cl, &ci) != 0 || ci.numCompletions == 0u) return false;
+        if (edma_sram::edma_async_sram_from_env() && std::strcmp(name, "compute_edma") == 0 &&
+            ci.numEngines == 5 && ci.numCompletions == 5)
+            edma_sram::register_five_engines(*this);
         out_count = ci.numCompletions;
         return true;
     };
@@ -1120,6 +1553,8 @@ bool DirectScalCard::open(uint32_t module_id, std::string* err_msg) {
             }
         }
     }
+    open_chain_pool_budget();
+    command_watch_.open("module " + std::to_string(module_id_));
 
     std::printf("[INFO] DirectScalCard mod=%u ready: sram(base=0x%llx bytes=%u) "
                 "completions(tpc=%u mme=%u edma=%u rot=%u) tpc_sink_sob(idx=%u lbw=0x%08x) "
@@ -1137,6 +1572,9 @@ bool DirectScalCard::open(uint32_t module_id, std::string* err_msg) {
 }
 
 void DirectScalCard::close() noexcept {
+    edma_sram::forget_run(*this);
+    close_chain_pool_budget();  // before the pool goes: the budget reads and waits on this card no more
+    tpc_code_regions_drop(this, 0ULL, ~0ULL);  // the card's code goes with it
 #ifdef BANZ_DEVICE_TIMELINE
     if (module_id()<8) timelines[module_id()].dump(*this);
 #endif
@@ -1251,6 +1689,7 @@ HbmAlloc DirectScalCard::alloc_hbm(uint64_t bytes, std::string* err_msg) {
 
 void DirectScalCard::free_hbm(HbmAlloc& alloc) noexcept {
     if (!alloc.valid()) return;
+    tpc_code_regions_drop(this, alloc.dev_va, alloc.dev_va + alloc.bytes);  // its texts no longer load
     if (alloc.scal_buf && scal_api_.scal_free_buffer) {
         reinterpret_cast<FnScalFreeBuf>(scal_api_.scal_free_buffer)(alloc.scal_buf);
         alloc = HbmAlloc{};
@@ -1325,9 +1764,57 @@ bool DirectScalCard::submit_stream_ccb(StreamCtx& ctx,
         return false;
     }
     ctx.cg_target += (cg_inc == 0ULL ? 1ULL : cg_inc);
+    if (cg_watch_on()) {
+        banz::core::cg_watch::note_submit(module_id_, ctx.cg_index, ctx.cg_target, cg_inc, ctx.host_fence_counter,
+                                          {ctx.ccb_pi - static_cast<uint32_t>(pkt.size()),
+                                           static_cast<uint32_t>(pkt.size()), ctx.ccb_size});
+    }
+    if (banz::core::wait_nap::on()) {
+        ctx.nap.note_submit(ctx.cg_target,
+                            banz::core::wait_nap::shape_of(pkt.size(), static_cast<uint32_t>(ctx.inflight.size())),
+                            banz::core::wait_nap::now_ns());
+    }
     ctx.inflight.emplace_back(ctx.cg_target, ctx.ccb_pi - static_cast<uint32_t>(pkt.size()));
     if (out_target) *out_target = ctx.cg_target;
     return true;
+}
+
+namespace {
+// BANZ_HANG_REPORT=1: the driver's engine tables after a completion that never came; with BANZ_TPC_CODE_LOAD on,
+// every TPC's STATUS bit by bit (banz/engine_hang_report.hpp).
+// Then the core completion watch's one line: the stuck submit, every card stream's counters and the busy engines
+// (without the TPC rows), as a [FAULT] line that the release's marks log keeps, ended by the network part of the sum
+// between cards (every NIC endpoint's doorbell producer index against the hardware consumer mirror, read here and
+// only here: banz/core/nic_watch.hpp; on a second [FAULT] line when the first would pass 1,500 characters).
+void print_hang_report(uint32_t module_id, int fd, void* hlthunk_library, const std::string& msg, uint32_t cg,
+                       uint64_t target, uint64_t current) {
+    if (!banz::hang_report_enabled()) return;
+    const bool tpc_rows = tpc_code_load_from_env() != TpcCodeLoad::kOff;
+    const auto        status   = banz::engine_status_fn(hlthunk_library);
+    const std::string full     = banz::engine_hang_report(fd, status, tpc_rows);
+    std::fprintf(stderr, "[HANG-REPORT] mod=%u %s, %s\n", module_id, msg.c_str(), full.c_str());
+    const std::string engines = tpc_rows ? banz::engine_hang_report(fd, status, false) : full;
+    const std::string nic = banz::core::nic_watch::text(module_id);
+    std::fprintf(stderr, "%s\n",
+                 banz::core::cg_watch::timeout_report(module_id, cg, target, current, engines, nic).c_str());
+}
+}  // namespace
+
+// BANZ_WAIT_NAP=1 (banz/core/wait_nap.hpp): sleep until the planned wake before the spin; true when it slept.
+bool DirectScalCard::nap_before_wait(StreamCtx& ctx, uint64_t target) {
+    if (!banz::core::wait_nap::on() || !banz::core::wait_nap::g_arm_live.load(std::memory_order_relaxed)) return false;
+    const int64_t wake = ctx.nap.wake_at(target, banz::core::wait_nap::now_ns(), banz::core::wait_nap::settings());
+    if (wake == 0) return false;
+    banz::core::wait_nap::nap_until(wake, module_id_);
+    return true;
+}
+
+// The wait saw `target` done after `spins` polls: a run seen pending first counts; done at the first poll after a nap
+// is a late wake.
+void DirectScalCard::note_nap_done(StreamCtx& ctx, uint64_t target, bool napped, uint64_t spins) {
+    if (!banz::core::wait_nap::on()) return;
+    if (spins > 0u) ctx.nap.note_spun_done(target, banz::core::wait_nap::now_ns());
+    else if (napped) ctx.nap.note_late(target);
 }
 
 bool DirectScalCard::wait_stream_cg(StreamCtx& ctx, uint64_t target, double timeout_ms, std::string* err_msg) {
@@ -1339,6 +1826,7 @@ bool DirectScalCard::wait_stream_cg(StreamCtx& ctx, uint64_t target, double time
                           std::chrono::microseconds(static_cast<int64_t>(timeout_ms * 1000.0));
     ScalCgInfoV3Abi info{};
     uint64_t spins = 0;
+    const bool napped = nap_before_wait(ctx, target);
     for (;;) {
         uint64_t cur_val = 0ULL;
         bool used_direct = poll_host_fence_counter_acquire(ctx.host_fence_counter, cur_val);
@@ -1376,6 +1864,8 @@ bool DirectScalCard::wait_stream_cg(StreamCtx& ctx, uint64_t target, double time
             // Never free queue space from an unconfirmed observation.
             while (!ctx.inflight.empty() && ctx.inflight.front().first <= cur_val)
                 ctx.inflight.pop_front();
+            if (cg_watch_on()) banz::core::cg_watch::note_seen(module_id_, ctx.cg_index, cur_val);
+            note_nap_done(ctx, target, napped, spins);
             return true;
         }
         cpu_relax();
@@ -1405,6 +1895,7 @@ bool DirectScalCard::wait_stream_cg(StreamCtx& ctx, uint64_t target, double time
                                         " current=" + std::to_string(cur_val) +
                                         " (cg_idx=" + std::to_string(ctx.cg_index) + ")";
                 if (err_msg) *err_msg = msg;
+                print_hang_report(module_id_, fd_, hlt_api_.handle, msg, ctx.cg_index, target, cur_val);
                 if (abort_) abort_->trigger_abort(module_id_, kScalTimedOut, msg.c_str());
                 return false;
             }
@@ -2143,64 +2634,20 @@ bool DirectScalCard::prepare_tpc_launch(const TpcLaunchParams& params,
         return false;
     }
 
-    auto fn_buf_info  = reinterpret_cast<FnScalBufInfo>(scal_api_.scal_buffer_get_info);
-    auto fn_free_buf  = reinterpret_cast<FnScalFreeBuf>(scal_api_.scal_free_buffer);
-    auto fn_alloc_buf = reinterpret_cast<FnScalAllocBuf>(scal_api_.scal_allocate_buffer);
-    bool use_hbm      = (hbm_shared_pool_ != nullptr);
-
-    void* buf = use_hbm ? alloc_launch_buffer(hbm_shared_pool_, img.size()) : nullptr;
-    if (!buf && host_pool_ != nullptr && fn_alloc_buf != nullptr) {
-        if (fn_alloc_buf(host_pool_, LaunchBufferPool::class_bytes(img.size()), &buf) == 0 && buf) {
-            use_hbm = false;
-        } else {
-            buf = nullptr;
-        }
-    }
-    if (!buf) {
-        if (err_msg) *err_msg = "scal_allocate_buffer(PreparedLaunch TPC) failed";
-        return false;
-    }
-    ScalBufferInfoAbi info{};
-    if (fn_buf_info(buf, &info) != 0 || info.device_address == 0ULL) {
-        fn_free_buf(buf);
-        if (err_msg) *err_msg = "scal_buffer_get_info(PreparedLaunch TPC) failed";
-        return false;
-    }
-
-    if (use_hbm) {
-        if (!stage_hbm_image(info.device_address, img.data(), img.size(), err_msg)) {
-            fn_free_buf(buf);
-            return false;
-        }
-    } else {
-        if (!info.host_address) {
-            fn_free_buf(buf);
-            if (err_msg) *err_msg = "PreparedLaunch host_shared buffer has null host_address";
-            return false;
-        }
-        std::memcpy(info.host_address, img.data(), img.size());
-        __atomic_thread_fence(__ATOMIC_RELEASE);
-    }
-
-    out.hbm_scal_buf            = buf;
-    out.owner_scal              = scal_;
-    out.owner_instance_id       = scal_instance_id_;
-    out.exec_dev_va             = info.device_address;
-    out.dyn_core_addr           = info.core_address + dyn_off;
+    PlacedImage at{};
+    if (!place_launch_image("PreparedLaunch TPC", img, banz::core::ProgramHome::kCardFirst, at, err_msg)) return false;
+    keep_placed_image(at, img.size(), kScalGroupTpc, out);
+    out.dyn_core_addr           = at.core + dyn_off;
     out.static_chunks           = static_cast<uint16_t>((stat_off - dyn_off) / kEcbChunkBytes);
     out.warm_static_chunks      = (warm_stat_off != 0u)
                                       ? static_cast<uint16_t>((warm_stat_off - dyn_off) / kEcbChunkBytes)
                                       : 0u;
     out.eng_offset_chunks       = 0u;
-    out.image_bytes             = static_cast<uint32_t>(img.size());
     out.tpc_cmd_dw_offset       = cmd_dw_off;
     out.warm_shared_delta       = warm_delta;
-    out.engine_group            = kScalGroupTpc;
     out.single_static           = single_static;
     out.single_dynamic          = true;
     out.has_cold_icache_variant = invalidate_icache;
-    out.in_host_pool            = !use_hbm;
-    out.kernel_epoch            = kernel_epoch_;
     out.code_hash               = params.code_hash;
     out.tpc_kernel_va           = params.kernel_text_hbm_va;
     out.patch_offsets           = std::move(patches);
@@ -2231,66 +2678,87 @@ bool DirectScalCard::prepare_mme_launch(const MmeDescriptorTemplate& tmpl,
         return false;
     }
 
-    auto fn_buf_info  = reinterpret_cast<FnScalBufInfo>(scal_api_.scal_buffer_get_info);
-    auto fn_free_buf  = reinterpret_cast<FnScalFreeBuf>(scal_api_.scal_free_buffer);
-    auto fn_alloc_buf = reinterpret_cast<FnScalAllocBuf>(scal_api_.scal_allocate_buffer);
-    bool use_hbm      = (hbm_shared_pool_ != nullptr);
-
-    void* buf = use_hbm ? alloc_launch_buffer(hbm_shared_pool_, img.size()) : nullptr;
-    if (!buf && host_pool_ != nullptr && fn_alloc_buf != nullptr) {
-        if (fn_alloc_buf(host_pool_, LaunchBufferPool::class_bytes(img.size()), &buf) == 0 && buf) {
-            use_hbm = false;
-        } else {
-            buf = nullptr;
-        }
-    }
-    if (!buf) {
-        if (err_msg) *err_msg = "scal_allocate_buffer(PreparedLaunch MME) failed";
-        return false;
-    }
-    ScalBufferInfoAbi info{};
-    if (fn_buf_info(buf, &info) != 0 || info.device_address == 0ULL) {
-        fn_free_buf(buf);
-        if (err_msg) *err_msg = "scal_buffer_get_info(PreparedLaunch MME) failed";
-        return false;
-    }
-
-    if (use_hbm) {
-        if (!stage_hbm_image(info.device_address, img.data(), img.size(), err_msg)) {
-            fn_free_buf(buf);
-            return false;
-        }
-    } else {
-        if (!info.host_address) {
-            fn_free_buf(buf);
-            if (err_msg) *err_msg = "PreparedLaunch host_shared buffer has null host_address";
-            return false;
-        }
-        std::memcpy(info.host_address, img.data(), img.size());
-        __atomic_thread_fence(__ATOMIC_RELEASE);
-    }
-
-    out.hbm_scal_buf            = buf;
-    out.owner_scal              = scal_;
-    out.owner_instance_id       = scal_instance_id_;
-    out.exec_dev_va             = info.device_address;
-    out.dyn_core_addr           = info.core_address + dyn_off;
+    PlacedImage at{};
+    if (!place_launch_image("PreparedLaunch MME", img, banz::core::ProgramHome::kCardFirst, at, err_msg)) return false;
+    keep_placed_image(at, img.size(), kScalGroupMme, out);
+    out.dyn_core_addr           = at.core + dyn_off;
     out.static_chunks           = static_cast<uint16_t>((stat_off - dyn_off) / kEcbChunkBytes);
     out.warm_static_chunks      = 0u;
     out.eng_offset_chunks       = eng_offset_chunks;
-    out.image_bytes             = static_cast<uint32_t>(img.size());
     out.tpc_cmd_dw_offset       = 0u;
     out.warm_shared_delta       = 0u;
-    out.engine_group            = kScalGroupMme;
     out.single_static           = single_static;
     out.single_dynamic          = true;
     out.has_cold_icache_variant = true;
-    out.in_host_pool            = !use_hbm;
-    out.kernel_epoch            = kernel_epoch_;
     out.code_hash               = fnv1a_64_bytes(img.data(), img.size());
     out.tpc_kernel_va           = 0ULL;
     out.patch_offsets           = std::move(patches);
     return true;
+}
+
+bool DirectScalCard::prepare_card_image(const char* program, const std::vector<uint8_t>& img, uint8_t engine_group,
+                                        PreparedLaunch& out, std::string* err_msg, banz::core::ProgramHome home) {
+    free_prepared_launch(out);
+    if (!check_not_poisoned(err_msg)) return false;
+    if (!is_open() || img.empty()) {
+        if (err_msg) *err_msg = std::string("prepare_card_image(") + program + "): no open card or no image";
+        return false;
+    }
+    if (engine_group == kScalGroupEdma) home = banz::core::ProgramHome::kCardOnly;  // hangs from host memory (hg21, 12-25)
+    PlacedImage at{};
+    if (!place_launch_image(program, img, home, at, err_msg)) return false;
+    if (at.core == 0u || (at.core % kEcbChunkBytes) != 0u) {
+        reinterpret_cast<FnScalFreeBuf>(scal_api_.scal_free_buffer)(at.buf);
+        if (err_msg) *err_msg = std::string("prepare_card_image(") + program + "): buffer without a usable card address";
+        return false;
+    }
+    keep_placed_image(at, img.size(), engine_group, out);
+    return true;
+}
+
+bool DirectScalCard::place_launch_image(const char* program, const std::vector<uint8_t>& img, banz::core::ProgramHome home,
+                                        PlacedImage& out, std::string* err_msg) {
+    out = {};
+    const auto on_card = [&] {
+        out.buf = hbm_shared_pool_ != nullptr ? alloc_launch_buffer(hbm_shared_pool_, img.size()) : nullptr;
+        return out.buf != nullptr;
+    };
+    const auto in_host = [&] {
+        out.in_host = alloc_host_buf(LaunchBufferPool::class_bytes(img.size()), out.buf);
+        return out.in_host;
+    };
+    if (banz::core::place_program(command_watch_, program, img.size(), home, on_card, in_host) ==
+        banz::core::ProgramPlace::kNone) {
+        if (err_msg) *err_msg = std::string("scal_allocate_buffer(") + program + ") failed";
+        return false;
+    }
+    if (!out.in_host) gauge_command_pool();
+    ScalBufferInfoAbi info{};
+    const bool known = reinterpret_cast<FnScalBufInfo>(scal_api_.scal_buffer_get_info)(out.buf, &info) == 0 &&
+                       info.device_address != 0ULL;
+    if (!known && err_msg) *err_msg = std::string("scal_buffer_get_info(") + program + ") failed";
+    if (!known || !(out.in_host ? copy_to_host_buffer(program, info.host_address, img, err_msg)
+                                : stage_hbm_image(info.device_address, img.data(), img.size(), err_msg))) {
+        reinterpret_cast<FnScalFreeBuf>(scal_api_.scal_free_buffer)(out.buf);
+        out = {};
+        return false;
+    }
+    out.dev_va = info.device_address;
+    out.core   = info.core_address;
+    return true;
+}
+
+void DirectScalCard::keep_placed_image(const PlacedImage& at, uint64_t image_bytes, uint8_t engine_group,
+                                       PreparedLaunch& out) const noexcept {
+    out.hbm_scal_buf      = at.buf;
+    out.owner_scal        = scal_;
+    out.owner_instance_id = scal_instance_id_;
+    out.exec_dev_va       = at.dev_va;
+    out.dyn_core_addr     = at.core;
+    out.image_bytes       = static_cast<uint32_t>(image_bytes);
+    out.engine_group      = engine_group;
+    out.in_host_pool      = at.in_host;
+    out.kernel_epoch      = kernel_epoch_;
 }
 
 // Launch images come from the pool of freed ones first; SCAL is asked only on a miss, and once more after the pool
@@ -2475,6 +2943,7 @@ bool DirectScalCard::launch_prepared_sync(const PreparedLaunch& pl,
                                           LaunchTimingUs* timing,
                                           std::string* err_msg,
                                           uint64_t expected_code_hash) {
+    note_card_launch("launch_prepared_sync", pl.exec_dev_va, 1u, module_id_);
     uint16_t dispatch_static_chunks = 0u;
     if (!validate_and_select_prepared_chunks(pl, expected_code_hash, dispatch_static_chunks, err_msg)) {
         return false;
@@ -2530,6 +2999,7 @@ bool DirectScalCard::launch_prepared_async(const PreparedLaunch& pl,
                                            std::string* err_msg,
                                            uint64_t expected_code_hash) {
     if (!has_async_chain()) return launch_prepared_sync(pl, nullptr, err_msg, expected_code_hash);
+    note_card_launch("launch_prepared_async", pl.exec_dev_va, 1u, module_id_);
     uint16_t dispatch_static_chunks = 0u;
     if (!validate_and_select_prepared_chunks(pl, expected_code_hash, dispatch_static_chunks, err_msg)) {
         return false;
@@ -2573,6 +3043,7 @@ bool DirectScalCard::launch_prepared_async(const PreparedLaunch& pl,
 bool DirectScalCard::launch_tpc_sync(const TpcLaunchParams& params,
                                      LaunchTimingUs* timing,
                                      std::string* err_msg) {
+    note_card_launch("launch_tpc_sync", params.kernel_text_hbm_va, 1u, module_id_);
     if (!check_not_poisoned(err_msg)) return false;
     if (!is_open()) {
         if (err_msg) *err_msg = "DirectScalCard is not open";
@@ -2653,6 +3124,7 @@ bool DirectScalCard::launch_mme_sync(const MmeDescriptorTemplate& tmpl,
                                      LaunchTimingUs* timing,
                                      std::string* err_msg,
                                      uint64_t addr_cout1) {
+    note_card_launch("launch_mme_sync", addr_c, 1u, module_id_);
     if (!check_not_poisoned(err_msg)) return false;
     if (!is_open()) {
         if (err_msg) *err_msg = "DirectScalCard is not open";
@@ -3257,7 +3729,7 @@ bool verify_chain_mme_op9_ecb_image_per_eng(const std::vector<uint8_t>& mme_img,
             return fail("verify_chain_mme_op9_ecb_image: invalid Static ECB LIST_SIZE for engine " + std::to_string(e));
         }
 
-        size_t pos = 4u;
+        size_t pos = static_ecb::kFirstEntryOff;
         uint32_t op9_seen = 0u;
         bool prev_was_setup_desc = false;
         bool prev_setup_wrote_0xb004 = false;
@@ -3609,6 +4081,10 @@ struct FastByteBuf {
     }
 };
 
+using banz::core::chain::InflightRanges;
+using banz::core::chain::SharedStream;
+using banz::core::chain::StreamStep;
+
 struct ChainCompileScratch {
     static constexpr uint16_t kTpcShadowBaseReg = kRegTpcTensor0Base; // 0xB5DC
     static constexpr uint32_t kTpcShadowDwords  = (kRegTpcNonTensorLast - kRegTpcTensor0Base) / 4u + 1u; // 375
@@ -3617,10 +4093,9 @@ struct ChainCompileScratch {
         // Interleaved register order [base0, size0, base1, size1, ..., base4, size4] (0xBAEC..0xBB10).
         uint32_t coords[10];
     };
-    struct FastTpcStep {
-        uint32_t off;          // byte offset in shared_tpc_blob (shared), tpc_priv_bytes[e] (private), or tpc_rw_qman_hbm_va (dyn_hbm)
-        uint32_t len_and_flag; // bit 31 = is_shared, bit 30 = is_dyn_hbm, bits [12:0] = exact byte length (<= 8160)
-    };
+    // off: byte offset in shared_tpc_blob (shared), tpc_priv_bytes[e] (private), or tpc_rw_qman_hbm_va (dyn_hbm);
+    // len_and_flag: bit 31 = is_shared, bit 30 = is_dyn_hbm, bits [12:0] = exact byte length (<= 8160).
+    using FastTpcStep = StreamStep;
     struct TpcEcbStep {
         bool     is_shared       = false;
         bool     is_dyn_hbm      = false;
@@ -3716,8 +4191,10 @@ struct ChainCompileScratch {
     std::array<std::vector<DeltaChunk>, 24>                  tpc_delta_chunks;
     std::array<std::vector<PlainChunk>, 24>                  tpc_plain_chunks;
     std::array<std::vector<FastTpcStep>, 24>                 tpc_fast_steps;
+    // Ops encoded once for all cores; putting the image out writes each core's own words into it, so it is mutable.
+    mutable SharedStream                                     shared_stream;
+    std::array<uint64_t, 24>                                 tpc_monitors = {};
     std::array<std::vector<MmeEmitItem>, 2>                  mme_emit_items;
-    std::array<std::vector<const ChainOpSpec*>, 2>           mme_inflight;
     struct PendingRoceArRelBinding {
         uint32_t ar_index              = 0u;
         uint32_t num_doorbells         = 0u;
@@ -4050,6 +4527,19 @@ inline void copy_to_ecb_dst(uint8_t* dst, const uint8_t* src, size_t n, bool non
     std::memcpy(dst, src, n);
 }
 
+// Whole lines of 64 bytes to a line of the ring: also a short piece is streamed, so no line of the ring is read first.
+inline void copy_lines_to_ecb(uint8_t* dst, const uint8_t* src, size_t n, bool non_temporal) noexcept {
+#if defined(__x86_64__) && defined(__AVX512F__)
+    if (non_temporal && ((reinterpret_cast<uintptr_t>(dst) | n) & 63u) == 0u) {
+        for (size_t i = 0u; i < n; i += 64u) {
+            _mm512_stream_si512(reinterpret_cast<__m512i*>(dst + i), _mm512_loadu_si512(src + i));
+        }
+        return;
+    }
+#endif
+    copy_to_ecb_dst(dst, src, n, non_temporal);
+}
+
 inline void finish_ecb_stream_stores(bool non_temporal) noexcept {
 #if defined(__x86_64__) && (defined(__AVX512F__) || defined(__AVX2__))
     if (non_temporal) _mm_sfence();
@@ -4084,25 +4574,6 @@ inline void zero_pad_gap_nt(uint8_t* dst, size_t end_off, size_t aligned_off, bo
     std::memset(dst + end_off, 0, n);
 }
 
-inline void finish_static_ecb_tail(uint8_t* dst, size_t pos, size_t target_bytes) noexcept {
-    const size_t rem = pos & (kEcbChunkBytes - 1u);
-    if (rem != 0u) {
-        const size_t pad_bytes = kEcbChunkBytes - rem;
-        const uint32_t nop = kEcbNop | (static_cast<uint32_t>((pad_bytes / 4u - 1u) & 0x007FFFFFu) << 9);
-        store_u32(dst + pos, nop);
-        if (pad_bytes > 4u) std::memset(dst + pos + 4u, 0, pad_bytes - 4u);
-        pos += pad_bytes;
-    }
-    const uint32_t full_nop = kEcbNop | (((kEcbChunkBytes / 4u) - 1u) << 9);
-    while (pos < target_bytes) {
-        store_u32(dst + pos, full_nop);
-        std::memset(dst + pos + 4u, 0, kEcbChunkBytes - 4u);
-        pos += kEcbChunkBytes;
-    }
-    const uint32_t hdr = kEcbListSize | (1u << 5) | ((static_cast<uint32_t>(target_bytes) & 0x00FFFFFFu) << 8);
-    store_u32(dst, hdr);
-}
-
 inline void write_tpc_static_ecb_fast(uint8_t* dst,
                                       uint8_t cpu_index,
                                       uint32_t payload_base,
@@ -4119,10 +4590,10 @@ inline void write_tpc_static_ecb_fast(uint8_t* dst,
     const size_t n = steps.size();
     const auto* st = steps.data();
     size_t idx = 0u;
-    size_t pos = 4u;
+    size_t pos = static_ecb::kFirstEntryOff;
 
     // Chunk 0 fits up to 31 8-byte STATIC_DESC_V2 entries after the 4-byte LIST_SIZE header.
-    const size_t n0 = std::min<size_t>(n, 31u);
+    const size_t n0 = std::min<size_t>(n, static_ecb::kChunk0Entries);
     for (; idx < n0; ++idx) {
         const uint32_t lf = st[idx].len_and_flag;
         const bool is_dyn = (lf & 0x40000000u) != 0u;
@@ -4134,8 +4605,7 @@ inline void write_tpc_static_ecb_fast(uint8_t* dst,
     }
     if (idx < n) {
         // Exactly 4 bytes left in chunk 0 -> 1-dword NOP (padding=0) advances to offset 256.
-        store_u32(dst + 252u, kEcbNop);
-        pos = kEcbChunkBytes;
+        pos = static_ecb::open_chunk1(dst);
         // Subsequent chunks hold 32 entries each with zero per-entry chunk boundary checks.
         for (; idx < n; ++idx) {
             const uint32_t lf = st[idx].len_and_flag;
@@ -4147,7 +4617,7 @@ inline void write_tpc_static_ecb_fast(uint8_t* dst,
             pos += 8u;
         }
     }
-    finish_static_ecb_tail(dst, pos, target_bytes);
+    static_ecb::finish_tail(dst, pos, target_bytes);
 }
 
 template <typename ChunkVec>
@@ -4165,9 +4635,9 @@ inline void write_tpc_static_ecb_direct(uint8_t* dst,
     const size_t n = chunks.size();
     const auto* ch = chunks.data();
     size_t idx = 0u;
-    size_t pos = 4u;
+    size_t pos = static_ecb::kFirstEntryOff;
 
-    const size_t n0 = std::min<size_t>(n, 31u);
+    const size_t n0 = std::min<size_t>(n, static_ecb::kChunk0Entries);
     for (; idx < n0; ++idx) {
         const bool is_dyn = ch[idx].is_dyn_hbm;
         const uint32_t w0 = (is_dyn ? dyn_w0 : base_w0) | ((static_cast<uint32_t>(ch[idx].len) & 0x1FFFu) << 16);
@@ -4176,8 +4646,7 @@ inline void write_tpc_static_ecb_direct(uint8_t* dst,
         pos += 8u;
     }
     if (idx < n) {
-        store_u32(dst + 252u, kEcbNop);
-        pos = kEcbChunkBytes;
+        pos = static_ecb::open_chunk1(dst);
         for (; idx < n; ++idx) {
             const bool is_dyn = ch[idx].is_dyn_hbm;
             const uint32_t w0 = (is_dyn ? dyn_w0 : base_w0) | ((static_cast<uint32_t>(ch[idx].len) & 0x1FFFu) << 16);
@@ -4186,7 +4655,7 @@ inline void write_tpc_static_ecb_direct(uint8_t* dst,
             pos += 8u;
         }
     }
-    finish_static_ecb_tail(dst, pos, target_bytes);
+    static_ecb::finish_tail(dst, pos, target_bytes);
 }
 
 inline void write_mme_static_ecb_direct(uint8_t* dst,
@@ -4201,7 +4670,7 @@ inline void write_mme_static_ecb_direct(uint8_t* dst,
     const size_t n = items.size();
     const auto* it = items.data();
     size_t idx = 0u;
-    size_t pos = 4u;
+    size_t pos = static_ecb::kFirstEntryOff;
 
     auto write_item = [&](const ChainCompileScratch::MmeEmitItem& ei, uint8_t* p) noexcept {
         if (ei.is_op9) {
@@ -4220,20 +4689,19 @@ inline void write_mme_static_ecb_direct(uint8_t* dst,
         }
     };
 
-    const size_t n0 = std::min<size_t>(n, 31u);
+    const size_t n0 = std::min<size_t>(n, static_ecb::kChunk0Entries);
     for (; idx < n0; ++idx) {
         write_item(it[idx], dst + pos);
         pos += 8u;
     }
     if (idx < n) {
-        store_u32(dst + 252u, kEcbNop);
-        pos = kEcbChunkBytes;
+        pos = static_ecb::open_chunk1(dst);
         for (; idx < n; ++idx) {
             write_item(it[idx], dst + pos);
             pos += 8u;
         }
     }
-    finish_static_ecb_tail(dst, pos, target_bytes);
+    static_ecb::finish_tail(dst, pos, target_bytes);
 }
 
 inline void zero_pad_gap(uint8_t* dst, size_t end_off, size_t aligned_off) noexcept {
@@ -4369,6 +4837,87 @@ inline uint32_t compute_chain_tpc_cmd_val(bool first_op_on_core,
     return cold_ic ? 0x0Fu : 0x0Eu;
 }
 
+// The bulk-load choice of one compile, made only at a cold switch to a real text: a flagged op takes
+// `tpc_icache_prefetch_kb` (benches); BANZ_TPC_CODE_LOAD (`tpc_code_load`, resolved) loads every text its loader
+// placed alone at the start of a 64 KB region, at the size banz/tpc_code_load.hpp gives its length (one snapshot of
+// the region table a compile); the older `enable_tpc_icache_prefetch` loads 64 KB at every cold switch. TPC_EXECUTE
+// waits for the load (the NOP) when `tpc_icache_prefetch_wait` asks, and always with BANZ_TPC_CODE_LOAD on unless
+// the variable names its nowait control.
+class ChainCodeLoad {
+public:
+    ChainCodeLoad(const ChainBuildOptions& opts, uint8_t code_load_kb)
+        : opts_(opts),
+          mode_(static_cast<TpcCodeLoad>(code_load_kb)),
+          regions_(code_load_kb != 0u ? tpc_code_regions_snapshot() : TpcCodeRegions{}),
+          wait_(opts.tpc_icache_prefetch_wait || tpc_code_load_waits(code_load_kb)) {}
+
+    uint32_t bit(uint8_t op_flags, bool cold_ic, uint64_t text_va) const noexcept {
+        if (!cold_ic || text_va == 0ULL) return 0u;
+        if ((op_flags & kChainOpIcachePrefetch) != 0u && opts_.tpc_icache_prefetch_kb != 0u) {
+            return bit_for_kb(opts_.tpc_icache_prefetch_kb);
+        }
+        if (mode_ != TpcCodeLoad::kOff) {
+            return bit_for_kb(tpc_code_load_kb(mode_, tpc_code_region_text_bytes(regions_, text_va)));
+        }
+        return opts_.enable_tpc_icache_prefetch ? kTpcCmdIcachePref64Kb : 0u;
+    }
+
+    // Whether TPC_EXECUTE waits for this compile's loads (the NOP right after TPC_CMD).
+    bool wait() const noexcept { return wait_; }
+
+private:
+    static uint32_t bit_for_kb(uint32_t kb) noexcept {
+        return kb == 32u ? kTpcCmdIcachePref32Kb : (kb == 64u ? kTpcCmdIcachePref64Kb : 0u);
+    }
+
+    const ChainBuildOptions& opts_;
+    TpcCodeLoad              mode_;
+    TpcCodeRegions           regions_;
+    bool                     wait_;
+};
+
+// BANZ_TPC_CODE_LOAD on, a compile that follows it, a TPC op with a text, and no loader noted any text for this
+// thread's card (tpc_code_loader_noted): the texts came from a loader outside the common upload
+// (banz/tpc_code_upload.hpp), so no op would load and nothing would say so (12-23, card 7: another model at 32wait ran as
+// fast as without the load). Such a compile is refused, and the first refusal is also printed on stderr.
+bool code_load_has_noting_loader(const std::vector<ChainOpSpec>& ops, const ChainBuildOptions& opts,
+                                 uint8_t code_load_kb, std::string* err_msg) {
+    if (code_load_kb == 0u || opts.tpc_code_load != kTpcCodeLoadFollowEnv || tpc_code_loader_noted()) return true;
+    const bool has_text = std::any_of(ops.begin(), ops.end(), [](const ChainOpSpec& op) {
+        return op.engine_group == kScalGroupTpc && op.tpc.kernel_text_hbm_va != 0ULL;
+    });
+    if (!has_text) return true;
+    const std::string why = "compile_chain_images: BANZ_TPC_CODE_LOAD=" + std::to_string(code_load_kb) +
+                            " is on, but no loader noted a TPC text for this card: its kernels were placed without "
+                            "the common code upload (ge::upload_tpc_code_arena), so no load would happen; move that "
+                            "loader onto it or unset BANZ_TPC_CODE_LOAD";
+    static std::once_flag said;
+    std::call_once(said, [&why] { std::fprintf(stderr, "[TPC-CODE-LOAD] %s\n", why.c_str()); });
+    if (err_msg) *err_msg = why;
+    return false;
+}
+
+// Bytes `write_chain_tpc_cmd_at` writes.
+inline size_t chain_tpc_cmd_bytes(uint32_t prefetch_bit, bool wait) noexcept {
+    if (prefetch_bit == 0u) return 8u;
+    return wait ? 32u : 24u;
+}
+
+// TPC_CMD of one op on one core, carrying `eb`. With a bulk load (`prefetch_bit` set): ICACHE_BASE_ADDERESS is not a
+// shadow register (written under a running kernel it stalled the QMAN on 12-13, web GW_MYTH_TPC_ICACHE_PREF), so the
+// low base write takes the engine barrier (the core has finished), then the high base write, then TPC_CMD with the
+// invalidate and prefetch bits and no barrier of its own (nothing ran since), then in wait mode an engine-barrier NOP
+// so TPC_EXECUTE follows the load: Intel's gaudi_run_tpc_kernel order (habanalabs gaudi/gaudi.c:8755).
+inline uint8_t* write_chain_tpc_cmd_at(uint8_t* p, uint32_t tpc_cmd_val, bool eb, uint32_t prefetch_bit,
+                                       uint64_t text_va, bool wait) noexcept {
+    if (prefetch_bit == 0u) return write_qman_wreg32_ctrl_at(p, kRegTpcCmd, tpc_cmd_val, eb, /*mb=*/true);
+    p = write_qman_wreg32_ctrl_at(p, kRegTpcIcacheBaseLo, static_cast<uint32_t>(text_va & 0xFFFFFFFFULL),
+                                  /*eb=*/true, /*mb=*/true);
+    p = write_qman_wreg32_at(p, kRegTpcIcacheBaseHi, static_cast<uint32_t>(text_va >> 32));
+    p = write_qman_wreg32_ctrl_at(p, kRegTpcCmd, tpc_cmd_val | prefetch_bit, /*eb=*/false, /*mb=*/true);
+    return wait ? write_qman_nop_at(p, /*eb=*/true, /*mb=*/true) : p;
+}
+
 bool compile_chain_stage1(const std::vector<ChainOpSpec>& ops,
                           const ChainSyncConfig& sync_cfg,
                           const ChainBuildOptions& opts,
@@ -4377,6 +4926,7 @@ bool compile_chain_stage1(const std::vector<ChainOpSpec>& ops,
                           bool fast_broadcast,
                           std::string* err_msg,
                           const CompileEnvFlags* env_flags_override = nullptr) {
+    chain_record::record(ops, opts.in_chain_sob_reset);  // BANZ_CHAIN_RECORD_DIR, off: one bool
     reset_compiled_chain_images(out);
     if (ops.empty()) {
         if (err_msg) *err_msg = "compile_chain_images requires at least one ChainOpSpec";
@@ -4389,6 +4939,23 @@ bool compile_chain_stage1(const std::vector<ChainOpSpec>& ops,
         if (err_msg) *err_msg = "compile_chain_images: invalid ChainSyncConfig";
         return false;
     }
+    if (opts.tpc_icache_prefetch_kb != 0u && opts.tpc_icache_prefetch_kb != 32u && opts.tpc_icache_prefetch_kb != 64u) {
+        if (err_msg) {
+            *err_msg = "compile_chain_images: tpc_icache_prefetch_kb must be 0, 32 or 64 (TPC_CMD bit 5 or 4), not " +
+                       std::to_string(opts.tpc_icache_prefetch_kb);
+        }
+        return false;
+    }
+    const uint8_t code_load_kb = resolve_tpc_code_load(opts.tpc_code_load);
+    if (code_load_kb != 0u && code_load_kb != 32u && code_load_kb != 64u) {
+        if (err_msg) {
+            *err_msg = "compile_chain_images: tpc_code_load (BANZ_TPC_CODE_LOAD) must be 0, 32 or 64, not " +
+                       std::to_string(code_load_kb);
+        }
+        return false;
+    }
+    if (!code_load_has_noting_loader(ops, opts, code_load_kb, err_msg)) return false;
+    const ChainCodeLoad code_load(opts, code_load_kb);
 
     const uint32_t n_tpc = sync_cfg.num_tpc;
     const uint32_t n_mme = sync_cfg.num_mme;
@@ -4758,6 +5325,51 @@ bool compile_chain_stage1(const std::vector<ChainOpSpec>& ops,
         tpc_fast_steps[t].push_back(FastTpcStep{off, len | 0x40000000u});
         tpc_last_ctl[t] = SIZE_MAX;
     };
+    // One stream for all cores while every op runs one box on each and all cores are in the same state (core 0's is kept).
+    SharedStream& shared_stream = scratch.shared_stream;
+    shared_stream.clear(opts.enable_qman_compaction ? 56u : 80u);
+#ifndef BANZ_DEVICE_TIMELINE
+    const bool may_share_stream =
+        (opts.shared_core_stream < 0 ? banz::core::chain::shared_stream_on() : opts.shared_core_stream == 1) &&
+        use_fast_broadcast && opts.enable_shadow_preload && !group_equal_waits && n_tpc >= 2u && wave_op9_cnt == 0u &&
+        dyn_hbm_tpc_cnt == 0u && dyn_hbm_qman_cnt == 0u && roce_inchain_cnt == 0u;
+#else
+    const bool may_share_stream = false;
+#endif
+    if (may_share_stream) {
+        for (uint32_t t = 0u; t < n_tpc; ++t) scratch.tpc_monitors[t] = mon_arm64(sync_cfg.mon_tpc[t]);
+    }
+    auto enter_shared_stream = [&]() -> bool {
+        if (shared_stream.in_run()) return true;
+        for (uint32_t t = 1u; t < n_tpc; ++t) {
+            if (tpc_last_isa[t] != tpc_last_isa[0] || tpc_pending_eb[t] != tpc_pending_eb[0] ||
+                tpc_waited[t] != tpc_waited[0]) {
+                return false;
+            }
+        }
+        SharedStream::PerCore bytes{}, steps{};
+        for (uint32_t t = 0u; t < n_tpc; ++t) {
+            close_fast_priv(t);
+            bytes[t] = static_cast<uint32_t>(tpc_priv_bytes[t].size_);
+            steps[t] = static_cast<uint32_t>(tpc_fast_steps[t].size());
+        }
+        shared_stream.begin_run(bytes, steps);
+        return true;
+    };
+    auto leave_shared_stream = [&]() {
+        if (!shared_stream.in_run()) return;
+        shared_stream.end_run(scratch.tpc_monitors, n_tpc,
+                              [&](uint32_t t, const uint8_t* seg, uint32_t len, size_t last_ctl) {
+            auto& pb          = tpc_priv_bytes[t];
+            fast_priv_beg[t]  = static_cast<uint32_t>(pb.size_);
+            fast_priv_open[t] = true;
+            tpc_last_ctl[t]   = last_ctl == SIZE_MAX ? SIZE_MAX : pb.size_ + last_ctl;
+            pb.append(seg, len);
+            tpc_last_isa[t]   = tpc_last_isa[0];
+            tpc_pending_eb[t] = tpc_pending_eb[0];
+            tpc_waited[t]     = tpc_waited[0];
+        });
+    };
     auto ensure_fast_priv_open = [&](uint32_t t, size_t next_pkt_bytes) {
         auto& pb = tpc_priv_bytes[t];
         if (fast_priv_open[t] && (pb.size_ - fast_priv_beg[t]) + next_pkt_bytes > 8160u) {
@@ -4913,10 +5525,7 @@ bool compile_chain_stage1(const std::vector<ChainOpSpec>& ops,
     std::array<bool, 2>                mme_pending_eb{false, false};
     std::array<const ChainOpSpec*, 2>  mme_pending_b2b_op{nullptr, nullptr};
     // Every MME op committed on engine e since its last engine barrier (EB elision proof set).
-    constexpr size_t kMaxMmeB2bInflight = 8u;
-    auto& mme_inflight = scratch.mme_inflight;
-    mme_inflight[0].clear();
-    mme_inflight[1].clear();
+    std::array<InflightRanges, 2> mme_inflight{};
     uint32_t mme_eb_emitted_cnt  = 0u;
     uint32_t mme_eb_elided_cnt   = 0u;
     uint32_t mme_eb_deferred_cnt = 0u;
@@ -5143,7 +5752,7 @@ bool compile_chain_stage1(const std::vector<ChainOpSpec>& ops,
                     bind.dw0_src_off[di] = p0; // QmanPacketMsgLong::value is at byte offset +0
                     fast_append_msg_long(buf, rs.db_fifo_lbw64[di], dw0_val,
                                          /*eb=*/(di == 0u), /*mb=*/true, /*swtc=*/false);
-                    if (opt_bounds) mark_bound(buf, *opt_bounds);
+                    // No bound inside the pair: the host patch and its check read both packets side by side.
                     fast_append_msg_long(buf, rs.db_fifo_lbw64[di] + 4ULL, rs.db_dw1[di],
                                          /*eb=*/false, /*mb=*/true, /*swtc=*/false);
                     if (opt_bounds) mark_bound(buf, *opt_bounds);
@@ -5152,8 +5761,7 @@ bool compile_chain_stage1(const std::vector<ChainOpSpec>& ops,
                 bind.mon_arm_src_off = p_arm; // QmanPacketMsgLong::value is at byte offset +0
                 fast_append_msg_long(buf, mon0_arm64, rx_arm_val,
                                      /*eb=*/false, /*mb=*/true, /*swtc=*/false);
-                if (opt_bounds) mark_bound(buf, *opt_bounds);
-
+                // Nor between the arm and its fence.
                 fast_append_fence(buf, kG2ChainQmanFenceId, 1u, 1u,
                                   /*eb=*/false, /*mb=*/true, /*swtc=*/false);
                 if (opt_bounds) mark_bound(buf, *opt_bounds);
@@ -5286,6 +5894,10 @@ bool compile_chain_stage1(const std::vector<ChainOpSpec>& ops,
             const bool grid_2d_plain =
                 (g_sz[2] == 1u && g_sz[3] == 1u && g_sz[4] == 1u && !op.row_balance.active());
             const bool need_check_wait = (!op.signal_after && opts.in_chain_sob_reset && wait_mask != 0u);
+            const bool in_stream = may_share_stream && box_assign.total_boxes == n_tpc && !op.row_balance.active() &&
+                                   enter_shared_stream();
+            if (!in_stream) leave_shared_stream();
+            uint32_t stream_boxes = 0u;
             constexpr uint32_t kFastMboxCap = 8u;
             TpcBox fast_boxes[24];
             TpcBox fast_mboxes[24][kFastMboxCap];
@@ -5294,7 +5906,46 @@ bool compile_chain_stage1(const std::vector<ChainOpSpec>& ops,
             uint32_t fast_box_mask = 0u;
             uint32_t active_tpcs = 0u;
             bool any_eng_will_wait = false;
-            if (single_box_fast) {
+            const size_t box_coord_bytes = opts.enable_qman_compaction ? 56u : 80u;
+            auto write_tpc_box_coords_at = [&](uint8_t* p, const TpcBox& bx) noexcept -> uint8_t* {
+                if (opts.enable_qman_compaction) {
+                    p = write_qman_wreg32_at(p, 0xBAECu, bx.coords[0], false);
+                    p = write_qman_wreg_bulk_at(p, 0xBAF0u, bx.coords + 1, 4u, false);
+                    p = write_qman_wreg32_at(p, 0xBB10u, bx.coords[9], false);
+                    return p;
+                }
+                for (int d = 0; d < 5; ++d) {
+                    p = write_qman_wreg32_at(p, static_cast<uint16_t>(0xBAECu + d * 8u),      bx.coords[2 * d],     false);
+                    p = write_qman_wreg32_at(p, static_cast<uint16_t>(0xBAECu + d * 8u + 4u), bx.coords[2 * d + 1], false);
+                }
+                return p;
+            };
+            // Every core's box of a grid that has one a core, in the order the lanes below hand them out.
+            auto encode_core_boxes = [&](auto& code) {
+                uint32_t t = box_assign.start_engine;
+                TpcBox   bx;
+                const auto dim = [&](int d, uint32_t c) {
+                    bx.coords[2 * d]     = tp.base_cord[d] + c;
+                    bx.coords[2 * d + 1] = std::min<uint32_t>(b_sz[d], g_sz[d] - c);
+                };
+                for (uint32_t c4 = 0u; c4 < g_sz[4]; c4 += b_sz[4])
+                for (uint32_t c3 = 0u; c3 < g_sz[3]; c3 += b_sz[3])
+                for (uint32_t c2 = 0u; c2 < g_sz[2]; c2 += b_sz[2])
+                for (uint32_t c1 = 0u; c1 < g_sz[1]; c1 += b_sz[1])
+                for (uint32_t c0 = 0u; c0 < g_sz[0]; c0 += b_sz[0]) {
+                    dim(0, c0), dim(1, c1), dim(2, c2), dim(3, c3), dim(4, c4);
+                    write_tpc_box_coords_at(code[t].data(), bx);
+                    if (++t == n_tpc) t = 0u;
+                }
+            };
+            if (in_stream) {
+                SharedStream::BoxKey key{};
+                for (uint32_t d = 0u; d < 5u; ++d) key[d] = g_sz[d], key[5u + d] = b_sz[d], key[10u + d] = tp.base_cord[d];
+                key[15]           = box_assign.start_engine;
+                stream_boxes      = shared_stream.box_set(key, encode_core_boxes);
+                active_tpcs       = n_tpc;
+                any_eng_will_wait = need_check_wait && has_pending_wait_mask(tpc_waited[0], wait_target_sob, wait_mask);
+            } else if (single_box_fast) {
                 uint32_t box_idx = 0u;
                 uint32_t t_cur   = box_assign.start_engine;
                 if (grid_2d_plain) {
@@ -5525,20 +6176,6 @@ bool compile_chain_stage1(const std::vector<ChainOpSpec>& ops,
                 nt_words = reinterpret_cast<const uint32_t*>(&nt);
             }
 
-            const size_t box_coord_bytes = opts.enable_qman_compaction ? 56u : 80u;
-            auto write_tpc_box_coords_at = [&](uint8_t* p, const TpcBox& bx) noexcept -> uint8_t* {
-                if (opts.enable_qman_compaction) {
-                    p = write_qman_wreg32_at(p, 0xBAECu, bx.coords[0], false);
-                    p = write_qman_wreg_bulk_at(p, 0xBAF0u, bx.coords + 1, 4u, false);
-                    p = write_qman_wreg32_at(p, 0xBB10u, bx.coords[9], false);
-                    return p;
-                }
-                for (int d = 0; d < 5; ++d) {
-                    p = write_qman_wreg32_at(p, static_cast<uint16_t>(0xBAECu + d * 8u),      bx.coords[2 * d],     false);
-                    p = write_qman_wreg32_at(p, static_cast<uint16_t>(0xBAECu + d * 8u + 4u), bx.coords[2 * d + 1], false);
-                }
-                return p;
-            };
             auto emit_tpc_box_coords = [&](auto& s, const TpcBox& bx) {
                 write_tpc_box_coords_at(alloc_tail(s, box_coord_bytes), bx);
             };
@@ -5718,6 +6355,7 @@ bool compile_chain_stage1(const std::vector<ChainOpSpec>& ops,
                 for (uint32_t t = 0u; t < n_tpc; ++t) {
                     const size_t n_boxes = tpc_box_count(t);
                     if (n_boxes == 0u) continue;
+                    probe_note(oi, t);
                     const TpcBox* const boxes = tpc_box_ptr(t);
                     const bool first_op_on_core = (tpc_last_isa[t] == 0ULL);
                     const bool cold_ic = first_op_on_core ? opts.initial_cold_icache
@@ -5769,17 +6407,11 @@ bool compile_chain_stage1(const std::vector<ChainOpSpec>& ops,
                             return;
                         }
                         auto& seg = tpc_priv_seg(t);
-                        if (opts.enable_tpc_icache_prefetch && cold_ic && tp.kernel_text_hbm_va != 0ULL) {
-                            uint8_t* p = alloc_tail(pb, 24u);
-                            p = write_qman_wreg32_at(p, kRegTpcIcacheBaseLo,
-                                                     static_cast<uint32_t>(tp.kernel_text_hbm_va & 0xFFFFFFFFULL), false);
-                            p = write_qman_wreg32_at(p, kRegTpcIcacheBaseHi,
-                                                     static_cast<uint32_t>(tp.kernel_text_hbm_va >> 32), false);
-                            tpc_cmd_val |= kTpcCmdIcachePref64Kb;
-                            write_qman_wreg32_ctrl_at(p, kRegTpcCmd, tpc_cmd_val, eb, /*mb=*/true, false);
-                        } else {
-                            fast_append_wreg32_ctrl(pb, kRegTpcCmd, tpc_cmd_val, eb, /*mb=*/true);
-                        }
+                        const uint32_t pf_bit =
+                            code_load.bit(op.flags, cold_ic, tp.kernel_text_hbm_va);
+                        const bool pf_wait = code_load.wait();
+                        write_chain_tpc_cmd_at(alloc_tail(pb, chain_tpc_cmd_bytes(pf_bit, pf_wait)), tpc_cmd_val, eb,
+                                               pf_bit, tp.kernel_text_hbm_va, pf_wait);
                         if (pb.size() > seg.byte_beg) {
                             mark_bound(pb, pbd);
                         }
@@ -6000,70 +6632,71 @@ bool compile_chain_stage1(const std::vector<ChainOpSpec>& ops,
                     const uint32_t sig_sob_inc  = manual_sig ? make_g2_sob_inc(1u) : 0u;
                     const uint32_t max_waits    = wait_mask ? static_cast<uint32_t>(__builtin_popcount(wait_mask)) : 0u;
 
-                    uint32_t rem_t = fast_box_mask;
-                    while (rem_t != 0u) {
-                        const uint32_t t = static_cast<uint32_t>(__builtin_ctz(rem_t));
-                        rem_t &= (rem_t - 1u);
+                    const bool   pf_wait  = code_load.wait();
+                    const size_t max_tail = box_coord_bytes + static_cast<size_t>(max_waits) * 24u +
+                                            chain_tpc_cmd_bytes(kTpcCmdIcachePref64Kb, pf_wait) + 24u;
+                    // Core `t`'s bytes behind its box: waits, command, execute, signal. `on_monitor` hears where the
+                    // address of the core's own monitor stands, `last_ctl` is the last control word (none: nullptr).
+                    auto encode_one_box = [&](uint32_t t, uint8_t* p, auto&& on_monitor, const uint8_t*& last_ctl) -> uint8_t* {
                         const bool first_op_on_core = (tpc_last_isa[t] == 0ULL);
                         const bool cold_ic = first_op_on_core ? opts.initial_cold_icache
                                                               : (tpc_last_isa[t] != tp.kernel_text_hbm_va);
+                        const uint32_t pf_bit = code_load.bit(op.flags, cold_ic, tp.kernel_text_hbm_va);
+                        const uint64_t mon_addr = mon_arm64(sync_cfg.mon_tpc[t]);
+                        auto& waited_t = tpc_waited[t];
+                        for (uint32_t rm = wait_mask; rm != 0u; rm &= (rm - 1u)) {
+                            const uint32_t sl = static_cast<uint32_t>(__builtin_ctz(rm));
+                            if (wait_target_sob[sl] <= waited_t[sl]) continue;
+                            const uint32_t arm = make_g2_mon_arm(sob_id_for_slot(sl), wait_target_sob[sl], false);
+                            p = write_qman_msg_long_at(p, mon_addr, arm, false, true, false);
+                            on_monitor(p - 8u);
+                            p = write_qman_fence_at(p, kG2ChainQmanFenceId, 1u, 1u, false, true, false);
+                            waited_t[sl] = wait_target_sob[sl];
+                            op_had_wait = true;
+                        }
+                        const uint32_t tpc_cmd_val = compute_chain_tpc_cmd_val(
+                            first_op_on_core, cold_ic, op.flags, opts.enable_smart_cache_inv);
+                        if (tpc_cmd_val != 0u) {
+                            p = write_chain_tpc_cmd_at(p, tpc_cmd_val, /*eb=*/tpc_pending_eb[t], pf_bit,
+                                                       tp.kernel_text_hbm_va, pf_wait);
+                        } else if (tpc_pending_eb[t]) {
+                            p = write_qman_nop_at(p, /*eb=*/true, /*mb=*/true, false);
+                        }
+                        p = write_qman_wreg32_at(p, kRegTpcExecute, 1u, false);
+                        tpc_pending_eb[t] = !manual_sig && omit_trailing_nop;
+                        last_ctl = tpc_pending_eb[t] ? nullptr : p + 4u;
+                        if (tpc_pending_eb[t]) return p;
+                        return manual_sig ? write_qman_msg_long_at(p, sig_sob_addr, sig_sob_inc, true, true, false)
+                                          : write_qman_nop_at(p, true, true, false);
+                    };
+                    if (in_stream) {
+                        uint8_t* p = shared_stream.begin_op(StreamStep{sh_off, common_len | 0x80000000u},
+                                                            static_cast<uint32_t>(max_tail));
+                        shared_stream.box_at(p, stream_boxes);
+                        const uint8_t* last_ctl = nullptr;
+                        p = encode_one_box(0u, p + box_coord_bytes, [&](const uint8_t* at) { shared_stream.monitor_at(at); },
+                                           last_ctl);
+                        shared_stream.end_op(p, last_ctl);
+                        tpc_last_isa[0] = tp.kernel_text_hbm_va;
+                    }
+
+                    uint32_t rem_t = in_stream ? 0u : fast_box_mask;
+                    while (rem_t != 0u) {
+                        const uint32_t t = static_cast<uint32_t>(__builtin_ctz(rem_t));
+                        rem_t &= (rem_t - 1u);
                         push_fast_shared(t, sh_off, common_len);
 
                         auto& pb = tpc_priv_bytes[t];
                         const size_t seg_byte_beg = pb.size_;
                         fast_priv_beg[t]  = static_cast<uint32_t>(seg_byte_beg);
                         fast_priv_open[t] = true;
-                        const bool do_ic_pref = opts.enable_tpc_icache_prefetch && cold_ic && tp.kernel_text_hbm_va != 0ULL;
-                        const size_t max_tail = box_coord_bytes + static_cast<size_t>(max_waits) * 24u + (do_ic_pref ? 24u : 8u) + 24u;
                         pb.reserve(seg_byte_beg + max_tail + 64u);
                         uint8_t* const p_beg = pb.ptr_ + seg_byte_beg;
-                        uint8_t* p = write_tpc_box_coords_at(p_beg, fast_boxes[t]);
-
-                        if (wait_mask != 0u) {
-                            uint32_t rm = wait_mask;
-                            const uint64_t mon_addr = mon_arm64(sync_cfg.mon_tpc[t]);
-                            auto& waited_t = tpc_waited[t];
-                            while (rm != 0u) {
-                                const uint32_t sl = static_cast<uint32_t>(__builtin_ctz(rm));
-                                rm &= (rm - 1u);
-                                if (wait_target_sob[sl] > waited_t[sl]) {
-                                    const uint32_t arm = make_g2_mon_arm(sob_id_for_slot(sl), wait_target_sob[sl], false);
-                                    p = write_qman_msg_long_at(p, mon_addr, arm, false, true, false);
-                                    p = write_qman_fence_at(p, kG2ChainQmanFenceId, 1u, 1u, false, true, false);
-                                    waited_t[sl] = wait_target_sob[sl];
-                                    op_had_wait = true;
-                                }
-                            }
-                        }
-                        uint32_t tpc_cmd_val = compute_chain_tpc_cmd_val(
-                            first_op_on_core, cold_ic, op.flags, opts.enable_smart_cache_inv);
-                        if (tpc_cmd_val == 0u) {
-                            if (tpc_pending_eb[t]) {
-                                p = write_qman_nop_at(p, /*eb=*/true, /*mb=*/true, false);
-                            }
-                        } else {
-                            if (do_ic_pref) {
-                                p = write_qman_wreg32_at(p, kRegTpcIcacheBaseLo, kva_lo, false);
-                                p = write_qman_wreg32_at(p, kRegTpcIcacheBaseHi, kva_hi, false);
-                                tpc_cmd_val |= kTpcCmdIcachePref64Kb;
-                            }
-                            p = write_qman_wreg32_ctrl_at(p, kRegTpcCmd, tpc_cmd_val, /*eb=*/tpc_pending_eb[t], /*mb=*/true, false);
-                        }
-                        p = write_qman_wreg32_at(p, kRegTpcExecute, 1u, false);
-                        size_t last_ctl = SIZE_MAX;
-                        if (manual_sig) {
-                            last_ctl = seg_byte_beg + static_cast<size_t>(p - p_beg) + 4u;
-                            p = write_qman_msg_long_at(p, sig_sob_addr, sig_sob_inc, true, true, false);
-                            tpc_pending_eb[t] = false;
-                        } else if (omit_trailing_nop) {
-                            tpc_pending_eb[t] = true;
-                        } else {
-                            last_ctl = seg_byte_beg + static_cast<size_t>(p - p_beg) + 4u;
-                            p = write_qman_nop_at(p, true, true, false);
-                            tpc_pending_eb[t] = false;
-                        }
-                        pb.size_ = seg_byte_beg + static_cast<size_t>(p - p_beg);
-                        tpc_last_ctl[t] = last_ctl;
+                        const uint8_t* last_ctl = nullptr;
+                        const uint8_t* const p_end = encode_one_box(
+                            t, write_tpc_box_coords_at(p_beg, fast_boxes[t]), [](const uint8_t*) {}, last_ctl);
+                        pb.size_ = seg_byte_beg + static_cast<size_t>(p_end - p_beg);
+                        tpc_last_ctl[t] = last_ctl == nullptr ? SIZE_MAX : static_cast<size_t>(last_ctl - pb.ptr_);
                         tpc_last_isa[t] = tp.kernel_text_hbm_va;
                     }
                 } else if (fast_mbox_shadow) {
@@ -6092,8 +6725,11 @@ bool compile_chain_stage1(const std::vector<ChainOpSpec>& ops,
                             write_common_at(alloc_tail(pb, common_len), single_box_auto);
                         }
 
-                        const bool do_ic_pref = opts.enable_tpc_icache_prefetch && cold_ic && tp.kernel_text_hbm_va != 0ULL;
-                        const size_t box0_max = box_coord_bytes + static_cast<size_t>(max_waits) * 24u + (do_ic_pref ? 24u : 8u) + 24u;
+                        const uint32_t pf_bit =
+                            code_load.bit(op.flags, cold_ic, tp.kernel_text_hbm_va);
+                        const bool pf_wait = code_load.wait();
+                        const size_t box0_max = box_coord_bytes + static_cast<size_t>(max_waits) * 24u +
+                                                chain_tpc_cmd_bytes(pf_bit, pf_wait) + 24u;
                         const size_t rest_max = (n_boxes > 1u) ? ((n_boxes - 1u) * (box_coord_bytes + 16u) + 24u) : 0u;
 
                         // Emit box 0 (flat pointer, single reserve).
@@ -6126,12 +6762,8 @@ bool compile_chain_stage1(const std::vector<ChainOpSpec>& ops,
                                 p = write_qman_nop_at(p, /*eb=*/true, /*mb=*/true, false);
                             }
                         } else {
-                            if (do_ic_pref) {
-                                p = write_qman_wreg32_at(p, kRegTpcIcacheBaseLo, kva_lo, false);
-                                p = write_qman_wreg32_at(p, kRegTpcIcacheBaseHi, kva_hi, false);
-                                tpc_cmd_val |= kTpcCmdIcachePref64Kb;
-                            }
-                            p = write_qman_wreg32_ctrl_at(p, kRegTpcCmd, tpc_cmd_val, /*eb=*/tpc_pending_eb[t], /*mb=*/true, false);
+                            p = write_chain_tpc_cmd_at(p, tpc_cmd_val, /*eb=*/tpc_pending_eb[t], pf_bit,
+                                                       tp.kernel_text_hbm_va, pf_wait);
                         }
                         p = write_qman_wreg32_at(p, kRegTpcExecute, 1u, false);
                         if (n_boxes == 1u && manual_sig) {
@@ -6214,6 +6846,7 @@ bool compile_chain_stage1(const std::vector<ChainOpSpec>& ops,
                 for (uint32_t t = 0u; t < n_tpc; ++t) {
                     const size_t n_boxes = tpc_box_count(t);
                     if (n_boxes == 0u) continue;
+                    probe_note(oi, t);
                     const TpcBox* const boxes = tpc_box_ptr(t);
                     const bool first_op_on_core = (tpc_last_isa[t] == 0ULL);
                     const bool cold_ic = first_op_on_core ? opts.initial_cold_icache
@@ -6262,17 +6895,13 @@ bool compile_chain_stage1(const std::vector<ChainOpSpec>& ops,
                             }
                             return;
                         }
-                        if (opts.enable_tpc_icache_prefetch && cold_ic && tp.kernel_text_hbm_va != 0ULL) {
-                            ensure_fast_priv_open(t, 24u);
-                            uint8_t* p = alloc_tail(pb, 24u);
-                            p = write_qman_wreg32_at(p, kRegTpcIcacheBaseLo, kva_lo, false);
-                            p = write_qman_wreg32_at(p, kRegTpcIcacheBaseHi, kva_hi, false);
-                            tpc_cmd_val |= kTpcCmdIcachePref64Kb;
-                            write_qman_wreg32_ctrl_at(p, kRegTpcCmd, tpc_cmd_val, eb, /*mb=*/true, false);
-                        } else {
-                            ensure_fast_priv_open(t, 8u);
-                            fast_append_wreg32_ctrl(pb, kRegTpcCmd, tpc_cmd_val, eb, /*mb=*/true);
-                        }
+                        const uint32_t pf_bit =
+                            code_load.bit(op.flags, cold_ic, tp.kernel_text_hbm_va);
+                        const bool pf_wait = code_load.wait();
+                        const size_t cmd_bytes = chain_tpc_cmd_bytes(pf_bit, pf_wait);
+                        ensure_fast_priv_open(t, cmd_bytes);
+                        write_chain_tpc_cmd_at(alloc_tail(pb, cmd_bytes), tpc_cmd_val, eb, pf_bit,
+                                               tp.kernel_text_hbm_va, pf_wait);
                     };
 
                     if (opts.enable_shadow_preload) {
@@ -6405,6 +7034,7 @@ bool compile_chain_stage1(const std::vector<ChainOpSpec>& ops,
                 for (uint32_t t = 0u; t < n_tpc; ++t) {
                     const size_t n_boxes = tpc_box_count(t);
                     if (n_boxes == 0u) continue;
+                    probe_note(oi, t);
                     const TpcBox* const boxes = tpc_box_ptr(t);
                     auto& s = tpc_streams[t];
                     auto& b = tpc_bounds[t];
@@ -6450,17 +7080,11 @@ bool compile_chain_stage1(const std::vector<ChainOpSpec>& ops,
                             }
                             return;
                         }
-                        if (opts.enable_tpc_icache_prefetch && cold_ic && tp.kernel_text_hbm_va != 0ULL) {
-                            uint8_t* p = alloc_tail(s, 24u);
-                            p = write_qman_wreg32_at(p, kRegTpcIcacheBaseLo,
-                                                     static_cast<uint32_t>(tp.kernel_text_hbm_va & 0xFFFFFFFFULL), false);
-                            p = write_qman_wreg32_at(p, kRegTpcIcacheBaseHi,
-                                                     static_cast<uint32_t>(tp.kernel_text_hbm_va >> 32), false);
-                            tpc_cmd_val |= kTpcCmdIcachePref64Kb;
-                            write_qman_wreg32_ctrl_at(p, kRegTpcCmd, tpc_cmd_val, eb, /*mb=*/true, false);
-                        } else {
-                            fast_append_wreg32_ctrl(s, kRegTpcCmd, tpc_cmd_val, eb, /*mb=*/true);
-                        }
+                        const uint32_t pf_bit =
+                            code_load.bit(op.flags, cold_ic, tp.kernel_text_hbm_va);
+                        const bool pf_wait = code_load.wait();
+                        write_chain_tpc_cmd_at(alloc_tail(s, chain_tpc_cmd_bytes(pf_bit, pf_wait)), tpc_cmd_val, eb,
+                                               pf_bit, tp.kernel_text_hbm_va, pf_wait);
                         mark_bound(s, b);
                     };
 
@@ -6724,6 +7348,7 @@ bool compile_chain_stage1(const std::vector<ChainOpSpec>& ops,
             for (uint32_t e = 0u; e < n_mme; ++e) {
                 const size_t n_acts = mme_eng_count(e);
                 if (n_acts == 0u) continue;
+                probe_note(oi, e);
                 auto& seg = qman_seg(e);
                 auto& s   = mme_priv_bytes[e];
                 auto& b   = mme_priv_bounds[e];
@@ -6805,39 +7430,9 @@ bool compile_chain_stage1(const std::vector<ChainOpSpec>& ops,
                     } else {
                         if (!emit_regs()) return false;
                     }
-                    const auto ranges_overlap = [](const ChainOpSpec::MmeVaRange& x,
-                                                   const ChainOpSpec::MmeVaRange& y) noexcept {
-                        return x.lo < y.hi && y.lo < x.hi;
-                    };
-                    const auto mme_b2b_disjoint = [&](const ChainOpSpec* prev,
-                                                      const ChainOpSpec& cur) noexcept {
-                        if (!opts.enable_mme_b2b_no_eb || prev == nullptr ||
-                            !prev->mme_b2b_footprint_valid || !cur.mme_b2b_footprint_valid ||
-                            prev->mme_b2b_write_count == 0u || cur.mme_b2b_write_count == 0u ||
-                            prev->mme_b2b_write_count > prev->mme_b2b_writes.size() ||
-                            cur.mme_b2b_read_count > cur.mme_b2b_reads.size() ||
-                            cur.mme_b2b_write_count > cur.mme_b2b_writes.size()) {
-                            return false;
-                        }
-                        if (prev->mme_b2b_read_count > prev->mme_b2b_reads.size()) return false;
-                        for (uint8_t pi = 0u; pi < prev->mme_b2b_write_count; ++pi) {
-                            const auto& pw = prev->mme_b2b_writes[pi];
-                            for (uint8_t ci = 0u; ci < cur.mme_b2b_read_count; ++ci) {
-                                if (ranges_overlap(pw, cur.mme_b2b_reads[ci])) return false;
-                            }
-                            for (uint8_t ci = 0u; ci < cur.mme_b2b_write_count; ++ci) {
-                                if (ranges_overlap(pw, cur.mme_b2b_writes[ci])) return false;
-                            }
-                        }
-                        // WAR: the in-flight op may still stream its inputs while the next op writes.
-                        for (uint8_t pi = 0u; pi < prev->mme_b2b_read_count; ++pi) {
-                            const auto& pr = prev->mme_b2b_reads[pi];
-                            for (uint8_t ci = 0u; ci < cur.mme_b2b_write_count; ++ci) {
-                                if (ranges_overlap(pr, cur.mme_b2b_writes[ci])) return false;
-                            }
-                        }
-                        return true;
-                    };
+                    const InflightRanges::JobOf<ChainOpSpec::MmeVaRange> op_ranges{
+                        op.mme_b2b_reads.data(), op.mme_b2b_writes.data(), op.mme_b2b_read_count,
+                        op.mme_b2b_write_count, op.mme_b2b_footprint_valid};
 #ifdef BANZ_DEVICE_TIMELINE
                     if (!traced_lane && !ai && queue_probe.base) {
                         queue_probe.emit(s,oi,0,e);
@@ -6849,10 +7444,7 @@ bool compile_chain_stage1(const std::vector<ChainOpSpec>& ops,
                         // The EB may be dropped only if `op` is disjoint from EVERY op committed on this
                         // engine since the last EB (an earlier elision means those ops may still run).
                         auto& infl = mme_inflight[e];
-                        bool omit_eb = (ai == 0u) && !infl.empty() && infl.size() <= kMaxMmeB2bInflight;
-                        for (size_t pi = 0u; omit_eb && pi < infl.size(); ++pi) {
-                            omit_eb = mme_b2b_disjoint(infl[pi], op);
-                        }
+                        const bool omit_eb = ai == 0u && opts.enable_mme_b2b_no_eb && infl.free_of(op_ranges);
                         emit_wreg32_ctrl(s, kRegMmeCtrlLoCmd, kMmeCommitAllMask,
                                          /*eb=*/!omit_eb, /*mb=*/true);
                         if (omit_eb) ++mme_eb_elided_cnt; else ++mme_eb_emitted_cnt;
@@ -6869,10 +7461,7 @@ bool compile_chain_stage1(const std::vector<ChainOpSpec>& ops,
                         traced_lane = true;
                     }
 #endif
-                    const auto track_inflight = [&]() {
-                        auto& infl = mme_inflight[e];
-                        if (infl.empty() || infl.back() != &op) infl.push_back(&op);
-                    };
+                    const auto track_inflight = [&]() { mme_inflight[e].add(op_ranges); };
                     if (use_mme_auto_sig) {
                         if (opts.enable_shadow_preload) {
                             // MME HW auto-signals `sig_sob`; omit blocking MSG_LONG(EB=1) / NOP(EB=1)
@@ -6993,6 +7582,7 @@ bool compile_chain_stage1(const std::vector<ChainOpSpec>& ops,
             bool op_had_wait = false;
             for (uint32_t e = 0u; e < n_mme; ++e) {
                 if ((op.mme_engine_mask & (1u << e)) == 0u) continue;
+                probe_note(oi, e);
 
                 // 1. Pre-segment (`addr_index = 1` in MME Static ECB): drain pending EB & emit MON_ARM+FENCE3.
                 {
@@ -7531,6 +8121,7 @@ bool compile_chain_stage1(const std::vector<ChainOpSpec>& ops,
             bool op_had_wait = need_op9_wait_sob;
             for (uint32_t e = 0u; e < n_mme; ++e) {
                 if (per_eng[e].empty()) continue;
+                probe_note(oi, e);
 
                 // Drain any pending auto-signaled MME op and emit QMAN queue-level MON_ARM+FENCE3
                 // before op9 STATIC_DESC_V2 setup steps.
@@ -7730,6 +8321,9 @@ bool compile_chain_stage1(const std::vector<ChainOpSpec>& ops,
             }
         }
     }
+
+    leave_shared_stream();
+    banz::core::chain::say_shared_stream(shared_stream.ops(), ops.size());
 
     // Collect touched SOBs and verify all touched SOBs share a single 2048-SOB `msb_sid` group
     // (so hardware MON_CONFIG never needs reconfiguration at runtime).
@@ -7938,8 +8532,9 @@ bool compile_chain_stage1(const std::vector<ChainOpSpec>& ops,
             for (size_t e = 0u; e < ne; ++e) {
                 if (cur_rel > 0xFFFFFFFFULL) return false;
                 scratch.plan_tpc_eng_priv_base[e] = static_cast<uint32_t>(cur_rel);
-                cur_rel += static_cast<uint64_t>(tpc_priv_bytes[e].size());
-                const uint64_t ch64 = (static_cast<uint64_t>(tpc_fast_steps[e].size()) + 32ULL) / 32ULL;
+                cur_rel += static_cast<uint64_t>(tpc_priv_bytes[e].size()) + shared_stream.bytes();
+                const uint64_t ch64 =
+                    (static_cast<uint64_t>(tpc_fast_steps[e].size()) + shared_stream.steps() + 32ULL) / 32ULL;
                 if (ch64 > 0xFFFFULL || ch64 * kEcbChunkBytes > kMaxEngEcbListBytes) return false;
                 max_ch = std::max(max_ch, static_cast<uint32_t>(ch64));
             }
@@ -8199,6 +8794,7 @@ void emit_compiled_tpc_image_to(uint8_t* dst, const ChainCompileScratch& scratch
     const uint32_t per_eng_bytes     = scratch.plan_tpc_per_eng_bytes;
     const uint32_t payload_base      = scratch.plan_tpc_payload_base;
     const uint8_t  normal_addr_index = scratch.plan_tpc_has_dyn_hbm ? 0u : 1u;
+    SharedStream&  shared_stream     = scratch.shared_stream;
 
     write_dyn_ecb_switch_cq_256(dst, non_temporal);
     if (scratch.plan_tpc_use_fast_steps) {
@@ -8208,14 +8804,16 @@ void emit_compiled_tpc_image_to(uint8_t* dst, const ChainCompileScratch& scratch
         const bool stage_hdr = non_temporal && (per_eng_bytes <= sizeof(stat_stage));
         for (uint32_t e = 0u; e < ne; ++e) {
             uint8_t* const eng_dst = dst + kEcbChunkBytes + static_cast<size_t>(e) * per_eng_bytes;
+            const auto& steps = shared_stream.empty() ? scratch.tpc_fast_steps[e]
+                                                      : shared_stream.core_steps(e, scratch.tpc_fast_steps[e]);
             if (stage_hdr) {
                 write_tpc_static_ecb_fast(stat_stage, static_cast<uint8_t>(e), payload_base,
-                                          scratch.plan_tpc_eng_priv_base[e], max_ch, scratch.tpc_fast_steps[e],
+                                          scratch.plan_tpc_eng_priv_base[e], max_ch, steps,
                                           normal_addr_index);
                 copy_to_ecb_dst(eng_dst, stat_stage, per_eng_bytes, true);
             } else {
                 write_tpc_static_ecb_fast(eng_dst, static_cast<uint8_t>(e), payload_base,
-                                          scratch.plan_tpc_eng_priv_base[e], max_ch, scratch.tpc_fast_steps[e],
+                                          scratch.plan_tpc_eng_priv_base[e], max_ch, steps,
                                           normal_addr_index);
             }
         }
@@ -8225,7 +8823,14 @@ void emit_compiled_tpc_image_to(uint8_t* dst, const ChainCompileScratch& scratch
         }
         for (uint32_t e = 0u; e < ne; ++e) {
             const size_t psz = scratch.tpc_priv_bytes[e].size();
-            if (psz > 0u) {
+            if (!shared_stream.empty()) {
+                uint8_t* at = dst + static_cast<size_t>(payload_base) + scratch.plan_tpc_eng_priv_base[e];
+                shared_stream.write_core(e, scratch.tpc_monitors[e], scratch.tpc_priv_bytes[e].data(),
+                                         static_cast<uint32_t>(psz), [&](const uint8_t* piece, uint32_t n) {
+                    copy_lines_to_ecb(at, piece, n, non_temporal);
+                    at += n;
+                });
+            } else if (psz > 0u) {
                 copy_to_ecb_dst(dst + static_cast<size_t>(payload_base) + scratch.plan_tpc_eng_priv_base[e],
                                 scratch.tpc_priv_bytes[e].data(), psz, non_temporal);
             }
@@ -8321,8 +8926,9 @@ bool compile_chain_images_with_scratch(const std::vector<ChainOpSpec>& ops,
                                        CompiledChainImages& out,
                                        ChainCompileScratch& scratch,
                                        std::string* err_msg,
-                                       bool fast_broadcast = false) {
-    if (!compile_chain_stage1(ops, sync_cfg, opts, out, scratch, fast_broadcast, err_msg)) {
+                                       bool fast_broadcast = false,
+                                       const CompileEnvFlags* env_flags = nullptr) {
+    if (!compile_chain_stage1(ops, sync_cfg, opts, out, scratch, fast_broadcast, err_msg, env_flags)) {
         return false;
     }
     if (out.tpc_op_count > 0u) {
@@ -8537,6 +9143,65 @@ bool compile_chain_images(const std::vector<ChainOpSpec>& ops,
     return compile_chain_images_with_scratch(ops, sync_cfg, opts, out, scratch, err_msg);
 }
 
+namespace {
+
+// The compiler of `launch_temp_chain_async`, whole images in memory; `env_flags` nullptr reads the environment.
+bool compile_temp_images_with(const std::vector<ChainOpSpec>& ops, const ChainSyncConfig& sync_cfg,
+                              const ChainBuildOptions& opts, const CompileEnvFlags* env_flags,
+                              CompiledChainImages& out, std::string* err_msg) {
+    thread_local ChainCompileScratch scratch;
+    ChainBuildOptions topts  = opts;
+    topts.in_chain_sob_reset = true;
+    return compile_chain_images_with_scratch(ops, sync_cfg, topts, out, scratch, err_msg,
+                                             temp_ecb_fast_compile_env() && !topts.enable_qman_delta_compaction,
+                                             env_flags);
+}
+
+}  // namespace
+
+bool compile_temp_chain_images(const std::vector<ChainOpSpec>& ops,
+                               const ChainSyncConfig& sync_cfg,
+                               const ChainBuildOptions& opts,
+                               CompiledChainImages& out,
+                               std::string* err_msg) {
+    return compile_temp_images_with(ops, sync_cfg, opts, nullptr, out, err_msg);
+}
+
+bool compile_temp_chain_to(const std::vector<ChainOpSpec>& ops, const ChainSyncConfig& sync_cfg,
+                           const ChainBuildOptions& opts, uint8_t* ring, size_t ring_bytes, TempChainSizes& sizes,
+                           std::string* err_msg) {
+    thread_local ChainCompileScratch scratch;
+    thread_local CompiledChainImages out;
+    ChainBuildOptions topts  = opts;
+    topts.in_chain_sob_reset = true;
+    sizes                    = TempChainSizes{};
+    if (!compile_chain_stage1(ops, sync_cfg, topts, out, scratch,
+                              temp_ecb_fast_compile_env() && !topts.enable_qman_delta_compaction, err_msg)) {
+        return false;
+    }
+    sizes.tpc_bytes     = out.tpc_op_count > 0u ? scratch.plan_tpc_total_bytes : 0u;
+    sizes.mme_bytes     = out.mme_op_count > 0u ? scratch.plan_mme_total_bytes : 0u;
+    sizes.shared_ops    = scratch.shared_stream.ops();
+    const size_t mme_at = (sizes.tpc_bytes + 255u) & ~static_cast<size_t>(255u);
+    if (out.wave_op9_count > 0u || mme_at + sizes.mme_bytes > ring_bytes) {
+        if (err_msg) *err_msg = "compile_temp_chain_to: an op9 wave or an image larger than the ring";
+        return false;
+    }
+    if (sizes.tpc_bytes > 0u) emit_compiled_tpc_image_to(ring, scratch, /*non_temporal=*/true);
+    if (sizes.mme_bytes > 0u) emit_compiled_mme_image_to(ring + mme_at, scratch, /*non_temporal=*/true);
+    return true;
+}
+
+bool DirectScalCard::compile_temp_images(const std::vector<ChainOpSpec>& ops, const ChainBuildOptions& opts,
+                                         CompiledChainImages& out, std::string* err_msg) {
+    ChainSyncConfig sync_cfg{};
+    if (!get_chain_sync_config(sync_cfg, err_msg)) return false;
+    const CompileEnvFlags env_flags{chain_group_equal_waits_, chain_fold_box_};
+    return compile_temp_images_with(ops, sync_cfg, opts, &env_flags, out, err_msg);
+}
+
+bool DirectScalCard::compute_done(uint64_t target) noexcept { return try_poll_compute_cg(target); }
+
 bool build_prepared_chain_single_ccb(const PreparedChain& ch,
                                      uint8_t cg_index,
                                      uint16_t barrier_target_all,
@@ -8628,6 +9293,7 @@ bool DirectScalCard::compile_chain_images(const std::vector<ChainOpSpec>& ops,
                                           const ChainBuildOptions& opts,
                                           CompiledChainImages& out,
                                           std::string* err_msg) {
+    const chain_record::Scope rec_scope(static_cast<int>(module_id_));  // chains name their card
     if (!check_not_poisoned(err_msg)) return false;
     if (!is_open()) {
         if (err_msg) *err_msg = "DirectScalCard is not open";
@@ -8643,7 +9309,7 @@ bool DirectScalCard::compile_chain_images(const std::vector<ChainOpSpec>& ops,
     if (!get_chain_sync_config(sync_cfg, err_msg)) return false;
 
 #ifdef BANZ_DEVICE_TIMELINE
-    DeviceTimelineArmScope timeline_scope(*this, ops, err_msg);
+    DeviceTimelineArmScope timeline_scope(*this, ops, /*temp=*/false);
 #endif
     if (!compile_scratch_) compile_scratch_.reset(new ChainCompileScratch());
     if (!compile_chain_images_with_scratch(ops, sync_cfg, opts, out, *compile_scratch_, err_msg)) {
@@ -8754,6 +9420,16 @@ void DirectScalCard::free_prepared_chain(PreparedChain& ch) noexcept {
     ch = PreparedChain{};
 }
 
+// A kept chain back on the card that prepared it (ChainHome): the card's own free while it lives, which frees nothing
+// for a chain of an earlier, closed instance; once the card is destroyed only the chain is cleared.
+void DirectScalCard::Home::free_chain(PreparedChain& chain) noexcept {
+    if (DirectScalCard* card = card_.load(std::memory_order_acquire); card != nullptr) {
+        card->free_prepared_chain(chain);
+        return;
+    }
+    chain = PreparedChain{};
+}
+
 bool DirectScalCard::alloc_hbm_shared_qman(size_t bytes,
                                            void*& out_scal_buf,
                                            ChainSlabAllocator::Block& out_slab_blk,
@@ -8795,11 +9471,13 @@ bool DirectScalCard::alloc_hbm_shared_qman(size_t bytes,
         out_scal_buf  = buf;
         out_dev_va    = va;
         out_core_addr = info.core_address + static_cast<uint32_t>(pad);
+        gauge_command_pool();
         return true;
     }
 
     const ChainSlabAllocator::Block blk = chain_slab_.allocate(alloc_bytes);
     if (!blk.valid()) {
+        command_watch_.note_place("queue buffer", alloc_bytes, banz::core::ProgramPlace::kNone);
         if (err_msg) *err_msg = "alloc_hbm_shared_qman: hbm_shared_pool_ and chain_slab_ exhausted";
         return false;
     }
@@ -8940,7 +9618,7 @@ bool DirectScalCard::stage_chain_image(const std::vector<uint8_t>& img, void*& o
             const char* v = std::getenv("BANZ_CHAIN_HOST_SPILL");
             return v == nullptr || v[0] != '0';
         }();
-        if ((host_spill || defer_slab_for_host) && fn_alloc_buf(host_pool_, img.size(), &buf) == 0 && buf) {
+        if ((host_spill || defer_slab_for_host) && alloc_host_buf(img.size(), buf)) {
             in_hbm = false;
             static std::atomic<uint64_t> spill_cnt{0ULL};
             const uint64_t sc = spill_cnt.fetch_add(1ULL, std::memory_order_relaxed) + 1ULL;
@@ -8964,6 +9642,7 @@ bool DirectScalCard::stage_chain_image(const std::vector<uint8_t>& img, void*& o
         if (pool != nullptr && trim_launch_buffers() > 0ULL && fn_alloc_buf(pool, retry_sz, &buf) == 0 && buf) {
             in_hbm = (pool == hbm_shared_pool_);
         } else {
+            if (!allow_host_spill) command_watch_.note_place("chain image", img.size(), banz::core::ProgramPlace::kNone);
             if (err_msg) {
                 *err_msg = allow_host_spill
                                ? "scal_allocate_buffer(PreparedChain) failed"
@@ -8978,6 +9657,7 @@ bool DirectScalCard::stage_chain_image(const std::vector<uint8_t>& img, void*& o
         if (err_msg) *err_msg = "scal_buffer_get_info(PreparedChain) failed";
         return false;
     }
+    if (in_hbm) gauge_command_pool();
     const uint64_t stage_va = (in_hbm && !allow_host_spill)
                                   ? align_up_u64(info.device_address, kDynHbmQmanOffsetAlignBytes)
                                   : info.device_address;
@@ -8988,7 +9668,7 @@ bool DirectScalCard::stage_chain_image(const std::vector<uint8_t>& img, void*& o
         return false;
     }
     const bool staged = in_hbm ? stage_hbm_image(stage_va, img.data(), img.size(), err_msg)
-                               : copy_to_host_chain_buffer(info.host_address, img, err_msg);
+                               : copy_to_host_buffer("PreparedChain", info.host_address, img, err_msg);
     if (!staged) {
         fn_free_buf(buf);
         return false;
@@ -9028,6 +9708,122 @@ void DirectScalCard::release_chain_image(void* buf, const ChainSlabAllocator::Bl
         return;
     }
     if (buf && scal_api_.scal_free_buffer) reinterpret_cast<FnScalFreeBuf>(scal_api_.scal_free_buffer)(buf);
+}
+
+// ---- The chain pool budget over host_shared (banz/core/chain_pool_budget.hpp) ----
+
+namespace {
+// scal_pool_get_info's pool record, as direct_roce_nic.cpp reads it for global_hbm (64 B, sizes at 48 and 56).
+struct ScalPoolInfoAbi {
+    void*       scal;
+    const char* name;
+    uint32_t    idx;
+    uint32_t    pad0;
+    uint64_t    device_base_address;
+    void*       host_base_address;
+    uint32_t    core_base_address;
+    uint32_t    pad1;
+    uint64_t    total_size;
+    uint64_t    free_size;
+};
+static_assert(sizeof(ScalPoolInfoAbi) == 64, "ScalPoolInfoAbi size mismatch");
+static_assert(offsetof(ScalPoolInfoAbi, total_size) == 48 && offsetof(ScalPoolInfoAbi, free_size) == 56,
+              "ScalPoolInfoAbi size field offsets mismatch");
+using FnScalPoolInfo = int (*)(void*, ScalPoolInfoAbi*);
+}  // namespace
+
+bool DirectScalCard::HostPoolGauge::read(uint64_t& total_bytes, uint64_t& free_bytes) const noexcept {
+    const auto fn = reinterpret_cast<FnScalPoolInfo>(card_.scal_api_.scal_pool_get_info);
+    ScalPoolInfoAbi pi{};
+    if (fn == nullptr || card_.host_pool_ == nullptr || fn(card_.host_pool_, &pi) != 0) return false;
+    total_bytes = pi.total_size;
+    free_bytes  = pi.free_size;
+    return pi.total_size > 0ULL && pi.free_size <= pi.total_size;
+}
+
+uint64_t DirectScalCard::ComputeClock::submitted() const noexcept { return card_.compute_.cg_target; }
+
+bool DirectScalCard::pool_span(const char* name, PoolSpan& out, std::string* err) const {
+    const auto by_name = reinterpret_cast<FnScalGetByName>(scal_api_.scal_get_pool_handle_by_name);
+    const auto info = reinterpret_cast<FnScalPoolInfo>(scal_api_.scal_pool_get_info);
+    if (scal_ == nullptr || by_name == nullptr || info == nullptr || name == nullptr) {
+        if (err) *err = "the card is not open";
+        return false;
+    }
+    void* pool = nullptr;
+    ScalPoolInfoAbi pi{};
+    if (by_name(scal_, name, &pool) != 0 || pool == nullptr || info(pool, &pi) != 0) {
+        if (err) *err = std::string("libscal has no pool named ") + name;
+        return false;
+    }
+    out = PoolSpan{pi.device_base_address, pi.total_size, pi.free_size};
+    return true;
+}
+
+// Every compute0 launch up to `target` finished; a card error or timeout poisons the card as any wait does.
+bool DirectScalCard::ComputeClock::wait_done(uint64_t target) noexcept {
+    if (target == 0ULL) return true;
+    std::string err;
+    if (card_.wait_compute_cg(target, 5000.0, &err)) return true;
+    std::fprintf(stderr, "[WARN] chain pool budget on module %u: wait for launch %llu failed: %s\n", card_.module_id_,
+                 static_cast<unsigned long long>(target), err.c_str());
+    return false;
+}
+
+// BANZ_CHAIN_POOL_BUDGET=1: a budget over host_shared once the pool reads sanely, else one warning and none.
+void DirectScalCard::open_chain_pool_budget() {
+    if (!banz::core::chain_pool_budget_on()) return;
+    uint64_t total = 0ULL, free_b = 0ULL;
+    if (!pool_gauge_.read(total, free_b)) {
+        std::fprintf(stderr, "[WARN] BANZ_CHAIN_POOL_BUDGET=1 but host_shared of module %u cannot be read "
+                             "(scal_pool_get_info): no chain pool budget on this card\n", module_id_);
+        return;
+    }
+    const banz::core::ChainPoolLimits limits = banz::core::chain_pool_limits_from_env();
+    pool_budget_ = std::make_shared<banz::core::ChainPoolBudget>(&pool_gauge_, &pool_clock_, limits,
+                                                                 "module " + std::to_string(module_id_) + " host_shared");
+    std::fprintf(stderr, "[INFO] chain pool budget on module %u: host_shared %llu MiB, %llu MiB free, high %u %%, "
+                         "low %u %%\n", module_id_, static_cast<unsigned long long>(total >> 20u),
+                 static_cast<unsigned long long>(free_b >> 20u), limits.high_pct, limits.low_pct);
+}
+
+void DirectScalCard::close_chain_pool_budget() noexcept {
+    if (pool_budget_ == nullptr) return;
+    const banz::core::ChainPoolStats st = pool_budget_->stats();
+    std::fprintf(stderr, "[STATS] chain pool budget on module %u at close: placed=%llu evicted=%llu room_passes=%llu "
+                         "retries=%llu drainer_runs=%llu exhausted=%llu settle_fails=%llu\n", module_id_,
+                 static_cast<unsigned long long>(st.placed), static_cast<unsigned long long>(st.evicted),
+                 static_cast<unsigned long long>(st.room_passes), static_cast<unsigned long long>(st.retries),
+                 static_cast<unsigned long long>(st.drainer_runs), static_cast<unsigned long long>(st.exhausted),
+                 static_cast<unsigned long long>(st.settle_fails));
+    pool_budget_->detach();
+    pool_budget_.reset();
+}
+
+bool DirectScalCard::alloc_host_buf(size_t bytes, void*& buf) {
+    const auto fn_alloc_buf = reinterpret_cast<FnScalAllocBuf>(scal_api_.scal_allocate_buffer);
+    if (fn_alloc_buf == nullptr || host_pool_ == nullptr) return false;
+    const auto try_alloc = [&]() {
+        buf           = nullptr;
+        const bool ok = fn_alloc_buf(host_pool_, bytes, &buf) == 0 && buf != nullptr;
+        if (!ok) buf = nullptr;
+        return ok;
+    };
+    return pool_budget_ != nullptr ? pool_budget_->place(bytes, try_alloc) : try_alloc();
+}
+
+bool DirectScalCard::prepare_chain_or_temp(const std::vector<ChainOpSpec>& ops, PreparedChain& ch,
+                                           const ChainBuildOptions& opts, bool async, bool& ran_temp,
+                                           std::string* err_msg) {
+    const banz::core::ChainPlacement route = banz::core::keep_or_run_temp(
+        pool_budget_.get(), [&] { return prepare_chain(ops, ch, opts, err_msg); },
+        [&] {
+            return async && has_async_chain() ? launch_temp_chain_async(ops, opts, err_msg)
+                                              : launch_temp_chain_sync(ops, opts, err_msg);
+        },
+        err_msg);
+    ran_temp = route == banz::core::ChainPlacement::kTemp;
+    return route != banz::core::ChainPlacement::kFailed;
 }
 
 bool DirectScalCard::reserve_chain_slabs(uint64_t total_bytes, uint64_t max_slab_bytes, std::string* err_msg) {
@@ -9090,7 +9886,17 @@ bool DirectScalCard::reserve_chain_slabs(uint64_t total_bytes, uint64_t max_slab
                      static_cast<unsigned long long>(env_mib),
                      static_cast<double>(reserved) / (1024.0 * 1024.0));
     }
+    gauge_command_pool();
     return true;
+}
+
+// hbm_shared as SCAL counts it, less the slabs and the fixed staging buffer; prints only at the start and new highs.
+void DirectScalCard::gauge_command_pool() noexcept {
+    const auto      info = reinterpret_cast<FnScalPoolInfo>(scal_api_.scal_pool_get_info);
+    ScalPoolInfoAbi pi{};
+    if (info == nullptr || hbm_shared_pool_ == nullptr || info(hbm_shared_pool_, &pi) != 0) return;
+    command_watch_.note_use({pi.total_size, pi.free_size, ecb_hbm_size_ + chain_slab_.stats().slab_bytes,
+                             launch_pool_.held_bytes()});
 }
 
 void DirectScalCard::drop_chain_slabs() noexcept {
@@ -9239,9 +10045,19 @@ bool DirectScalCard::build_chain_ccb(const PreparedChain& ch,
     return finalize_chain_sync_ccb(ccb, err_msg);
 }
 
+namespace {
+
+// The address a chain launch's last words name: its TPC image, else its MME image.
+uint64_t chain_launch_id(const PreparedChain& ch) noexcept {
+    return ch.tpc_exec_dev_va != 0ULL ? ch.tpc_exec_dev_va : ch.mme_exec_dev_va;
+}
+
+}  // namespace
+
 // One CCB a chain, never several barriers packed in one: the hardware completion group then moves by one a submit,
 // as `compute_.cg_target` does. No host SOB reset (enqueue_chain's fail-closed rule): chains in flight share the pool.
 bool DirectScalCard::launch_chain_async(const PreparedChain& ch, std::string* err_msg) {
+    note_card_launch("launch_chain_async", chain_launch_id(ch), ch.op_count, module_id_);
     if (!check_not_poisoned(err_msg)) return false;
     if (!is_open() || !has_async_chain()) {
         if (err_msg) {
@@ -9267,6 +10083,8 @@ bool DirectScalCard::launch_chains_batch_async(const PreparedChain* const* chain
                                                std::string* err_msg) {
     if (count == 0u) return true;
     if (count == 1u) return launch_chain_async(*chains[0], err_msg);
+    note_card_launch("launch_chains_batch_async", chain_launch_id(*chains[0]),
+                                        static_cast<uint32_t>(count), module_id_);
     if (!check_not_poisoned(err_msg)) return false;
     if (!is_open() || !has_async_chain()) {
         if (err_msg) {
@@ -9338,6 +10156,7 @@ bool DirectScalCard::launch_chain_sync(const PreparedChain& ch,
                                        LaunchTimingUs* timing,
                                        std::string* err_msg,
                                        double timeout_ms) {
+    note_card_launch("launch_chain_sync", chain_launch_id(ch), ch.op_count, module_id_);
     if (!check_not_poisoned(err_msg)) return false;
     if (!is_open()) {
         if (err_msg) *err_msg = "DirectScalCard is not open";
@@ -9374,6 +10193,8 @@ bool DirectScalCard::launch_temp_chain_sync(const std::vector<ChainOpSpec>& ops,
                                             const ChainBuildOptions& opts,
                                             std::string* err_msg,
                                             double timeout_ms) {
+    note_card_launch("launch_temp_chain_sync", 0u, static_cast<uint32_t>(ops.size()), module_id_);
+    const chain_record::Scope rec_scope(static_cast<int>(module_id_));  // chains name their card
     PendingTempChainPdmaWait pending_pdma = g_pending_temp_pdma_wait;
     g_pending_temp_pdma_wait = PendingTempChainPdmaWait{};
     auto flush_pending_pdma = [&]() -> bool {
@@ -9412,6 +10233,10 @@ bool DirectScalCard::launch_temp_chain_sync(const std::vector<ChainOpSpec>& ops,
     const bool fast_compile = temp_ecb_fast_compile_env();
     const CompileEnvFlags env_flags{chain_group_equal_waits_, chain_fold_box_};
     if (!compile_scratch_) compile_scratch_.reset(new ChainCompileScratch());
+#ifdef BANZ_DEVICE_TIMELINE
+    std::optional<DeviceTimelineArmScope> timeline_scope;
+    timeline_scope.emplace(*this, ops, /*temp=*/true);
+#endif
     if (!compile_chain_stage1(ops, sync_cfg, sopts, temp_compiled_, *compile_scratch_,
                               fast_compile && !sopts.enable_qman_delta_compaction, err_msg, &env_flags)) {
         return false;
@@ -9432,6 +10257,19 @@ bool DirectScalCard::launch_temp_chain_sync(const std::vector<ChainOpSpec>& ops,
         tpc_aligned = (tpc_sz + 255u) & ~static_cast<size_t>(255u);
         total_bytes = tpc_aligned + mme_sz;
     }
+#ifdef BANZ_DEVICE_TIMELINE
+    if (total_bytes > ecb_size_ && timeline_scope->armed()) {
+        // The probe packets pushed the chain past the ECB buffer: run this one untraced (counted as skipped).
+        timeline_scope->drop();
+        if (!compile_chain_stage1(ops, sync_cfg, sopts, temp_compiled_, *compile_scratch_, false, err_msg, &env_flags)) {
+            return false;
+        }
+        tpc_sz      = temp_compiled_.tpc_op_count > 0u ? compile_scratch_->plan_tpc_total_bytes : 0u;
+        mme_sz      = temp_compiled_.mme_op_count > 0u ? compile_scratch_->plan_mme_total_bytes : 0u;
+        tpc_aligned = (tpc_sz + 255u) & ~static_cast<size_t>(255u);
+        total_bytes = tpc_aligned + mme_sz;
+    }
+#endif
     if (total_bytes == 0u || total_bytes > ecb_size_) {
         if (err_msg) {
             *err_msg = "launch_temp_chain_sync: compiled chain (" + std::to_string(total_bytes) +
@@ -9439,6 +10277,9 @@ bool DirectScalCard::launch_temp_chain_sync(const std::vector<ChainOpSpec>& ops,
         }
         return false;
     }
+#ifdef BANZ_DEVICE_TIMELINE
+    timeline_scope->commit();
+#endif
     const CompiledChainImages& compiled = temp_compiled_;
 
     // Drain any in-flight compute0 CCBs before overwriting the shared ECB staging buffer.
@@ -9537,6 +10378,8 @@ bool DirectScalCard::launch_temp_chain_async(const std::vector<ChainOpSpec>& ops
                                              const ChainBuildOptions& opts,
                                              std::string* err_msg,
                                              double timeout_ms) {
+    note_card_launch("launch_temp_chain_async", 0u, static_cast<uint32_t>(ops.size()), module_id_);
+    const chain_record::Scope rec_scope(static_cast<int>(module_id_));  // chains name their card
     PendingTempChainPdmaWait pending_pdma = g_pending_temp_pdma_wait;
     g_pending_temp_pdma_wait = PendingTempChainPdmaWait{};
     auto flush_pending_pdma = [&]() -> bool {
@@ -9600,6 +10443,10 @@ bool DirectScalCard::launch_temp_chain_async(const std::vector<ChainOpSpec>& ops
     const bool fast_compile = temp_ecb_fast_compile_env();
     const CompileEnvFlags env_flags{chain_group_equal_waits_, chain_fold_box_};
     if (!compile_scratch_) compile_scratch_.reset(new ChainCompileScratch());
+#ifdef BANZ_DEVICE_TIMELINE
+    std::optional<DeviceTimelineArmScope> timeline_scope;
+    timeline_scope.emplace(*this, ops, /*temp=*/true);
+#endif
     if (!compile_chain_stage1(ops, sync_cfg, aopts, temp_compiled_, *compile_scratch_,
                               fast_compile && !aopts.enable_qman_delta_compaction, err_msg, &env_flags)) {
         return false;
@@ -9626,8 +10473,14 @@ bool DirectScalCard::launch_temp_chain_async(const std::vector<ChainOpSpec>& ops
     const uint32_t alloc_bytes = static_cast<uint32_t>((total_bytes + 255u) & ~static_cast<size_t>(255u));
     if (half_size == 0u || alloc_bytes > half_size) {
         g_pending_temp_pdma_wait = pending_pdma;
+#ifdef BANZ_DEVICE_TIMELINE
+        timeline_scope.reset(); // the sync launch traces its own compile
+#endif
         return launch_temp_chain_sync(ops, aopts, err_msg, timeout_ms);
     }
+#ifdef BANZ_DEVICE_TIMELINE
+    timeline_scope->commit();
+#endif
     const CompiledChainImages& compiled = temp_compiled_;
 
     // Variable 256B-aligned byte-offset ring allocation: zero fixed-slot waste (a 64 MiB ring
@@ -9789,6 +10642,119 @@ bool build_v5_tier_qman_blob(const MmeDescriptorTemplate& tmpl,
     out_eff_delta_a = tmpl.delta_a + ed->delta_a;
     out_eff_delta_c = tmpl.delta_c + ed->delta_c;
     return true;
+}
+
+bool encode_dual_slice_ccb(const DualSliceCcbParams& p,
+                           CommandStreamBuilder& cb,
+                           uint32_t& bars,
+                           std::string* err_msg) {
+    (void)bars;
+    constexpr uint32_t kForbiddenLongMonWaLbu = 0xFC107FE0u;
+    if (p.sm_dcore > 3u) {
+        if (err_msg) *err_msg = "encode_dual_slice_ccb: sm_dcore must be 0..3";
+        return false;
+    }
+    if (p.cmd_align == 0u || (p.cmd_align & (p.cmd_align - 1u)) != 0u || (p.cmd_align % kCcbAlignBytes) != 0u) {
+        if (err_msg) *err_msg = "encode_dual_slice_ccb: invalid command alignment";
+        return false;
+    }
+    cb.set_command_alignment(p.cmd_align);
+    switch (p.op) {
+        case DualSliceCcbOp::Wait: {
+            if (p.sob_id > 8191u || p.target == 0u) {
+                if (err_msg) *err_msg = "encode_dual_slice_ccb: invalid SOB wait id or target";
+                return false;
+            }
+            if (p.mon_id >= 2048u || p.fence_lbu32 == 0u || (p.fence_lbu32 & 0xF0000000u) != 0xF0000000u) {
+                if (err_msg) {
+                    *err_msg = "encode_dual_slice_ccb: monitor id or fence LBU address is not bound";
+                }
+                return false;
+            }
+            const uint64_t sm_base = kG2Dcore0SmObjsBase + static_cast<uint64_t>(p.sm_dcore) * kG2DcoreStride;
+            const uint32_t sm_lo   = static_cast<uint32_t>(sm_base & 0xFFFFFFFFULL);
+            const uint32_t sob_lbu = sm_lo + 4u * static_cast<uint32_t>(p.sob_id);
+            if (sob_lbu == kForbiddenLongMonWaLbu) {
+                if (err_msg) *err_msg = "encode_dual_slice_ccb: forbidden SCAL long-monitor WA SOB 8184";
+                return false;
+            }
+            const uint32_t mon_cfg = make_g2_mon_config(p.sob_id, /*wr_num=*/0u,
+                                                        /*cq_en=*/false, /*lbw_en=*/false, /*long_sob=*/false);
+            const uint32_t mon_arm = make_g2_mon_arm(p.sob_id, p.target, /*equal_mode=*/false);
+            const uint32_t m       = static_cast<uint32_t>(p.mon_id);
+            const uint64_t fence64 = 0x1000007F00000000ULL | static_cast<uint64_t>(p.fence_lbu32);
+            cb.emit_lbw_write(sm_lo + static_cast<uint32_t>(kG2SmMonPayAddrLOff) + 4u * m,
+                              static_cast<uint32_t>(fence64 & 0xFFFFFFFFULL));
+            cb.emit_lbw_write(sm_lo + static_cast<uint32_t>(kG2SmMonPayAddrHOff) + 4u * m,
+                              static_cast<uint32_t>(fence64 >> 32));
+            cb.emit_lbw_write(sm_lo + static_cast<uint32_t>(kG2SmMonPayDataOff) + 4u * m, 0x80000001u);
+            cb.emit_lbw_write(sm_lo + static_cast<uint32_t>(kG2SmMonConfigOff) + 4u * m, mon_cfg);
+            cb.emit_lbw_write(sm_lo + static_cast<uint32_t>(kG2SmMonArmOff) + 4u * m, mon_arm);
+            cb.emit_fence_wait(p.fence_id, 1u);
+            if (cb.has_error()) {
+                if (err_msg) *err_msg = "encode_dual_slice_ccb: command builder error on wait";
+                return false;
+            }
+            return true;
+        }
+        case DualSliceCcbOp::Work: {
+            if (p.slot_va == 0ULL || (p.slot_va % 256ULL) != 0ULL || p.slot_bytes == 0ULL) {
+                if (err_msg) *err_msg = "encode_dual_slice_ccb: invalid slice slot range";
+                return false;
+            }
+            if (p.ops == nullptr || p.num_ops == 0u) {
+                if (err_msg) *err_msg = "encode_dual_slice_ccb: no compiled half-bucket layer launches bound";
+                return false;
+            }
+            uint64_t last_tpc = 0ULL;
+            uint64_t last_mme = 0ULL;
+            uint64_t last_edma = 0ULL;
+            for (size_t i = 0u; i < p.num_ops; ++i) {
+                const PreparedLaunch* pl = p.ops[i];
+                if (pl == nullptr) continue;
+                if (pl->exec_dev_va == 0ULL ||
+                    (pl->engine_group != kScalGroupTpc && pl->engine_group != kScalGroupMme &&
+                     pl->engine_group != kScalGroupEdma)) {
+                    if (err_msg) *err_msg = "encode_dual_slice_ccb: invalid PreparedLaunch in slice segment";
+                    return false;
+                }
+                uint64_t& last = (pl->engine_group == kScalGroupTpc)    ? last_tpc
+                                 : (pl->engine_group == kScalGroupEdma) ? last_edma
+                                                                        : last_mme;
+                if (last != pl->exec_dev_va) {
+                    cb.emit_update_recipe_base0(pl->exec_dev_va, &pl->engine_group, 1u);
+                    last = pl->exec_dev_va;
+                }
+                cb.emit_dispatch_ecb_v3(pl->engine_group, pl->dyn_core_addr, pl->static_chunks,
+                                        pl->single_static, pl->single_dynamic, pl->eng_offset_chunks);
+            }
+            if (cb.has_error()) {
+                if (err_msg) *err_msg = "encode_dual_slice_ccb: command builder error on work";
+                return false;
+            }
+            return true;
+        }
+        case DualSliceCcbOp::AdvanceCg: {
+            if (p.barrier_target == 0u) {
+                if (err_msg) *err_msg = "encode_dual_slice_ccb: barrier_target is not bound";
+                return false;
+            }
+            static constexpr uint8_t kAllGrps[4] = {kScalGroupMme, kScalGroupTpc, kScalGroupEdma, kScalGroupRtr};
+            static constexpr uint8_t kTwoGrps[2] = {kScalGroupMme, kScalGroupTpc};
+            const uint8_t*           grps        = p.wait_all_groups ? kAllGrps : kTwoGrps;
+            const uint8_t            n_grps      = p.wait_all_groups ? 4u : 2u;
+            cb.emit_alloc_barrier_v2(p.cg_index, p.barrier_target, grps, n_grps,
+                                     /*alloc_so_set=*/true, /*rel_so_set=*/true, /*watch_dog_sig_value=*/1u);
+            cb.emit_dispatch_barrier(grps, n_grps);
+            if (cb.has_error()) {
+                if (err_msg) *err_msg = "encode_dual_slice_ccb: command builder error on advance_cg";
+                return false;
+            }
+            return true;
+        }
+    }
+    if (err_msg) *err_msg = "encode_dual_slice_ccb: unknown op";
+    return false;
 }
 
 } // namespace ge

@@ -34,12 +34,14 @@ void test_unread_keys_are_named(const std::string& base_text) {
 
 void test_provenance_and_lever_keys_are_not_gaps(const std::string& base_text) {
     const std::string text = insert_after_brace(base_text, "\"hf_reference\"", "\"zz_repo_note\": \"x\",");
+    check(text.find("\"thinking_efforts\"") != std::string::npos, "the spec tells the server its thinking efforts");
     ge::ModelGraphSpec spec{};
     std::string err;
     check(ge::ModelGraphSpec::parse_json(text, spec, &err), "spec parses " + err);
     check(!has(spec.unhandled_keys, "hf_reference.zz_repo_note"), "provenance under hf_reference is not a gap");
     check(!has(spec.unhandled_keys, "levers"), "levers belong to the engine lever merge, not a gap");
     check(has(spec.unhandled_keys, "runner_levers"), "runner_levers stays a gap (no engine module reads it)");
+    check(!has(spec.unhandled_keys, "thinking_efforts"), "a key the server reads is not a gap: a strict start takes the spec");
 }
 
 bool any_starts_with(const std::vector<std::string>& items, const std::string& prefix) {
@@ -67,6 +69,7 @@ void test_strict_compile_refuses_unread_keys(const std::string& base_text) {
     std::string err;
     check(ge::ModelGraphSpec::parse_json(text, spec, &err), "spec parses " + err);
     ge::CompileOptions opts = ge::CompileOptions::for_cpu_dry_run(1u, 0u);
+    opts.plan_only          = true;  // the unread keys, not the rope order
     ge::LayerGraph planning{};
     ge::CompileVerificationReport planning_rep{};
     const bool planning_ok = ge::LayerGraph::compile(spec, opts, planning, &planning_rep);
@@ -82,15 +85,21 @@ void test_strict_compile_refuses_unread_keys(const std::string& base_text) {
 
 void test_compile_report_json(const std::string& models_dir) {
     banz::CompileReportRequest req{};
-    req.spec_path = models_dir + "/qwen4_35b_a3b.json";
-    req.tp = 1u;
+    req.spec_path = models_dir + "/glm53_flash.json";
+    req.tp = 4u;
     const banz::CompileReportResult good = banz::build_compile_report(req);
-    check(good.exit_code == 0, "qwen4 TP1 report exits 0");
-    for (const char* field : {"\"schema\": \"banz.engine_compile.v1\"", "\"ok\": true", "\"tp\": 1",
+    check(good.exit_code == 0, "glm53 TP4 report exits 0");
+    for (const char* field : {"\"schema\": \"banz.engine_compile.v1\"", "\"ok\": true", "\"tp\": 4",
                               "\"unhandled_spec_keys\": [", "\"missing_kernels\": [", "\"required_mme_shapes\": [",
                               "\"hbm\": {", "\"by_kind\": {"}) {
         check(good.json.find(field) != std::string::npos, std::string("report has ") + field);
     }
+    banz::CompileReportRequest halves = req;
+    halves.spec_path = models_dir + "/qwen4_35b_a3b.json";
+    halves.tp = 1u;
+    const banz::CompileReportResult turned = banz::build_compile_report(halves);
+    check(turned.exit_code == 1 && turned.json.find("rope.rotary_dim") != std::string::npos,
+          "a rope the kernels cannot turn is a gate fail that names its key");
     banz::CompileReportRequest missing = req;
     missing.spec_path = models_dir + "/no_such_spec.json";
     const banz::CompileReportResult unreadable = banz::build_compile_report(missing);

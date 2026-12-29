@@ -30,6 +30,11 @@
       "type": "string",
       "description": "Short descriptive model family tag (e.g. hybrid_kda_mla_dsa_mhc_moe, mla_dsa_mhc_engram_moe, hybrid_gdn_gqa_engram_moe, block_diffusion_gemma, sparse_gqa_moe)."
     },
+    "thinking_efforts": {
+      "type": "array",
+      "items": { "enum": ["none", "low", "medium", "high", "xhigh", "max"] },
+      "description": "The thinking efforts that differ for this model, weakest first; told to clients in /v1/models."
+    },
     "hf_reference": {
       "type": "object",
       "properties": {
@@ -53,7 +58,9 @@
         "chat_prefix_token_ids": { "type": "array", "items": { "type": "integer" } },
         "eos_token_ids": { "type": "array", "items": { "type": "integer" } },
         "pad_token_id": { "type": "integer" },
-        "final_logit_softcap": { "type": "number", "minimum": 0 }
+        "final_logit_softcap": { "type": "number", "minimum": 0 },
+        "final_logit_multiplier": { "type": "number", "exclusiveMinimum": 0, "description": "Head output times this, before final_logit_softcap. Absent: 1." },
+        "step_lowering": { "type": "string", "enum": ["row_decoder"], "description": "How the step is lowered. Absent: the fused lowering. row_decoder: every op in model order, one GEMM a stored attention projection (core/decoder)." }
       }
     },
     "dimensions": {
@@ -68,7 +75,20 @@
             "eps": { "type": "number", "exclusiveMinimum": 0 },
             "placement": { "type": "string", "enum": ["pre", "pre_and_post"], "default": "pre" },
             "qk_norm": { "type": "boolean", "default": false },
-            "qk_norm_type": { "type": "string", "enum": ["none", "per_head", "per_dim"], "default": "none" }
+            "qk_norm_type": { "type": "string", "enum": ["none", "per_head", "per_dim", "per_head_no_weight"], "default": "none" },
+            "qk_norm_eps": { "type": "number", "exclusiveMinimum": 0, "description": "eps of the q and k norms. Absent: eps." },
+            "post_eps": { "type": "number", "exclusiveMinimum": 0, "description": "eps of the norms after each block (placement pre_and_post). Absent: eps." },
+            "weight_offset": { "type": "number", "description": "Layer norms multiply by (weight_offset + w). Absent: by the type." },
+            "final_weight_offset": { "type": "number", "description": "The final norm multiplies by (final_weight_offset + w). Absent: by the type." },
+            "embedding_norm": {
+              "type": "object",
+              "required": ["kind", "eps"],
+              "properties": {
+                "kind": { "type": "string", "enum": ["rms_no_weight"] },
+                "eps": { "type": "number", "exclusiveMinimum": 0 }
+              },
+              "description": "A norm on each token embedding row before layer 0. Absent: none."
+            }
           }
         },
         "attention": {
@@ -88,6 +108,8 @@
             "attention_bias": { "type": "boolean", "default": false },
             "attention_output_gate": { "type": "boolean", "default": false },
             "sliding_window_size": { "type": "integer", "minimum": 0 },
+            "query_scale": { "type": "number", "exclusiveMinimum": 0, "description": "q times this after its norm, before rope; 1 / sqrt(head_dim) on the scores stays. Absent: 1." },
+            "layer_rope_theta": { "type": "array", "items": { "type": "number", "minimum": 0 }, "description": "Rope theta a layer; 0 = no position encoding on that layer. Absent: every layer uses rope.theta." },
             "o_groups": { "type": "integer", "minimum": 1, "default": 1 },
             "o_lora_rank": { "type": "integer", "minimum": 0, "default": 0 },
             "o_act_quant": {
@@ -120,7 +142,10 @@
                 "theta": { "type": "number" },
                 "rotary_dim": { "type": "integer", "minimum": 0 },
                 "partial_rotary_factor": { "type": "number", "minimum": 0, "maximum": 1 },
-                "interleaved": { "type": "boolean", "default": false },
+                "interleaved": {
+                  "type": "boolean",
+                  "description": "Which two values of a head turn together: true value 2i with 2i + 1, false value i with the value half a turned part on. No default: the engine refuses a rope without it."
+                },
                 "output_inverse": { "type": "boolean", "default": false },
                 "sparse_layers": {
                   "type": "object",
@@ -406,7 +431,8 @@
       "type": "object",
       "required": ["dtype", "block_tokens", "tp8_lane_or_ownership", "host_ram_preempt_by_swap"],
       "properties": {
-        "dtype": { "type": "string", "enum": ["int4_symmetric_group32", "int4_symmetric_group256", "turboquant_fwht", "pure3bit", "fp8_e4m3", "bf16"] },
+        "dtype": { "type": "string", "enum": ["int4_symmetric_group32", "int4_symmetric_group256", "turboquant_fwht", "fp4_e2m1_group32", "pure3bit", "fp8_e4m3", "bf16"] },
+        "scale_dtype": { "type": "string", "enum": ["bf16", "fp32"], "default": "bf16" },
         "block_tokens": { "type": "integer", "const": 128 },
         "tp8_lane_or_ownership": { "type": "boolean", "const": true },
         "host_ram_preempt_by_swap": { "type": "boolean", "default": true },
@@ -437,7 +463,31 @@
             "drafter_block_sizes": { "type": "object", "additionalProperties": { "type": "integer", "minimum": 1 } },
             "cow_state_slots_formula": { "type": "string", "default": "1 + max_draft_k" },
             "draft_vocab_size": { "type": "integer", "minimum": 0 },
-            "adaptive_k_targets": { "type": "object", "additionalProperties": { "type": "integer" } }
+            "draft_walk_width": { "type": "integer", "minimum": 0, "maximum": 8192, "default": 64 },
+            "adaptive_k_targets": { "type": "object", "additionalProperties": { "type": "integer" } },
+            "block_drafter": {
+              "type": "object",
+              "description": "A drafter that fills a block of tokens in one pass (ge::BlockDrafterSpec). Written by tools/banz_forge_drafter.py.",
+              "required": ["num_layers", "num_attention_heads", "num_key_value_heads", "head_dim", "dense_intermediate_size", "norm_eps", "rope_theta", "sliding_window_size", "block_size", "mask_token_id", "target_layer_ids", "conv_taps", "conv_group", "selector_rank", "selector_top_k"],
+              "additionalProperties": false,
+              "properties": {
+                "num_layers": { "type": "integer", "minimum": 1 },
+                "num_attention_heads": { "type": "integer", "minimum": 1 },
+                "num_key_value_heads": { "type": "integer", "minimum": 1 },
+                "head_dim": { "type": "integer", "minimum": 1 },
+                "dense_intermediate_size": { "type": "integer", "minimum": 1 },
+                "norm_eps": { "type": "number", "exclusiveMinimum": 0 },
+                "rope_theta": { "type": "number", "exclusiveMinimum": 0 },
+                "sliding_window_size": { "type": "integer", "minimum": 1 },
+                "block_size": { "type": "integer", "minimum": 2, "maximum": 16 },
+                "mask_token_id": { "type": "integer", "minimum": 0 },
+                "target_layer_ids": { "type": "array", "minItems": 1, "items": { "type": "integer", "minimum": 0 } },
+                "conv_taps": { "type": "integer", "minimum": 1 },
+                "conv_group": { "type": "integer", "minimum": 1 },
+                "selector_rank": { "type": "integer", "minimum": 1 },
+                "selector_top_k": { "type": "integer", "minimum": 1 }
+              }
+            }
           }
         },
         "block_diffusion": {
@@ -459,7 +509,7 @@
     },
     "levers": {
       "type": "object",
-      "description": "Optional declarative per-model overrides for the canonical 64-lever Intel Gaudi 2 speed lever registry (see SPEED_LEVERS.md). Shipped specs should use only safe levers passing strict_production(); dynamic_edma_wd_ctxt is hardware-fault-gated (always false) and enforce_4bit_kv_policy cannot be disabled by a model spec.",
+      "description": "Optional declarative per-model overrides for the canonical 64-lever Intel Gaudi 2 speed lever registry (see levers/SPEED_LEVERS.md). Shipped specs should use only safe levers passing strict_production(); dynamic_edma_wd_ctxt is hardware-fault-gated (always false) and enforce_4bit_kv_policy cannot be disabled by a model spec.",
       "additionalProperties": false,
       "properties": {
         "async_cached_ccb": { "type": "boolean", "default": true },
@@ -530,7 +580,7 @@
     },
     "autotune": {
       "type": "object",
-      "description": "Optional load-time self-tuning (port plan V11-01, engine/include/banz/autotune_cache.hpp, SPEED_LEVERS.md section 11). Off unless BANZ_AUTOTUNE=cache|calibrate. Only lossless knobs: exact knobs (slots, pools, enqueue-ahead) and gated-shape knobs that pick only among gated_candidates that passed the C840 bit-exact gate. mode=fixed pins every knob at its value.",
+      "description": "Optional load-time self-tuning (port plan V11-01, engine/include/banz/autotune_cache.hpp, levers/SPEED_LEVERS.md, Autotune knobs). Off unless BANZ_AUTOTUNE=cache|calibrate. Only lossless knobs: exact knobs (slots, pools, enqueue-ahead) and gated-shape knobs that pick only among gated_candidates that passed the C840 bit-exact gate. mode=fixed pins every knob at its value.",
       "additionalProperties": false,
       "properties": {
         "mode": { "type": "string", "enum": ["auto", "fixed"], "default": "auto" },

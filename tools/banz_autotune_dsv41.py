@@ -26,7 +26,7 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any, Callable
 
-DEFAULT_TMP_DIR = "/mnt/data2/Deletable Test/banz_autotune"
+DEFAULT_TMP_DIR = "/opt/banz-work"
 DEFAULT_SCAL_MIB = (128, 192, 224, 256, 320, 384, 448)
 CARD6_NAME_GLOB = "ai-trading-*-hpu"
 CARD6_ACCEL_DEVICE = "/dev/accel/accel1"

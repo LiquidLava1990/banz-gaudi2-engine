@@ -1,6 +1,8 @@
 # Quickstart Guide: Fresh Intel Gaudi 2 Machine to Serving
 
-This guide takes you from a fresh Ubuntu 22.04/24.04 Intel Gaudi 2 Linux host to compiling all 85 LUT-free TPC-C kernels, packing HuggingFace weights, serving OpenAI + Anthropic streaming inference, and running the honest FP8 fidelity verification suite.
+This guide takes you from a fresh Ubuntu 22.04/24.04 Intel Gaudi 2 host to building the engine, compiling TPC-C kernels, packing weights, launching **DeepSeek-V4.1-Flash-1214 TP4** or **Muse-Glimmer-1.5-30B DP4**, and running benchmark/fidelity checks.
+
+> **Weight-agnostic note:** Banz F1 ships zero model weights and zero abliteration patches. Pass any compatible HuggingFace checkpoint (upstream base, fine-tuned, or with `--overlay <file.safetensors>`) to `tools/banz_pack.py`.
 
 ---
 
@@ -8,22 +10,16 @@ This guide takes you from a fresh Ubuntu 22.04/24.04 Intel Gaudi 2 Linux host to
 
 Install the Intel Gaudi 2 Linux kernel driver (`habanalabs`) and runtime libraries (`libscal.so`, `libhbl.so.1`, `libibverbshl.so.1`, and `tpc-clang` from the Intel Gaudi Software Suite).
 
-Verify your Gaudi 2 cards and runtime libraries are visible:
-
 ```bash
 ls -l /dev/accel/accel*
 hl-smi
 ls -l /usr/lib/habanalabs/libscal.so* /usr/lib/habanalabs/libhbl.so* /opt/habanalabs/bin/tpc-clang
-```
 
-Install host build prerequisites:
-
-```bash
 sudo apt-get update && sudo apt-get install -y \
   build-essential cmake ninja-build pkg-config libssl-dev \
-  python3 python3-pip binutils curl git
+  python3 python3-pip python3-pytest binutils curl git
 
-# Install Rust toolchain (edition 2024 / rustc >= 1.85)
+# Rust toolchain (edition 2024 / rustc >= 1.85)
 curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y
 source "$HOME/.cargo/env"
 ```
@@ -32,18 +28,32 @@ source "$HOME/.cargo/env"
 
 ## 2. Clone and Build
 
-Always cap parallel compile jobs to `<= 8` threads on high-core-count Gaudi hosts for memory/bus stability.
+Cap parallel compile jobs to `<= 8` threads on high-core-count Gaudi hosts if running alongside live services.
 
 ```bash
 git clone https://github.com/LiquidLava1990/banz-f1-engine.git
 cd banz-f1-engine
+export REPO="$PWD"
 ```
 
-### Step 2a: Compile All 85 LUT-Free TPC-C Kernels
+### Step 2a: Build C++20 Engine, Common Core, and CPU CTest Suite
+
+```bash
+cmake -S . -B build/linux-x86_64 -G Ninja -DCMAKE_BUILD_TYPE=Release
+cmake --build build/linux-x86_64 -j 8
+ctest --test-dir build/linux-x86_64 --output-on-failure -E "^test_weight_upload$"
+
+# Verify governance gates
+python3 tools/check_model_names.py
+python3 tools/lever_register.py check
+```
+
+### Step 2b: Compile LUT-Free TPC-C Kernels (on Gaudi host with `tpc-clang`)
 
 ```bash
 mkdir -p build/tpc_elfs
-for src in kernels/src/*.c tpc_kernels/*.c; do
+for src in kernels/src/*.c kernels/tpc/*.c tpc_kernels/*.c; do
+  [ -f "$src" ] || continue
   base="$(basename "$src" .c)"
   extra_flags=""
   if [[ "$base" == "banz_mxfp4_weight_unpack_sram" ]]; then
@@ -55,28 +65,6 @@ for src in kernels/src/*.c tpc_kernels/*.c; do
     -Wall -Wextra -Werror -Ikernels/src -Ikernels/common -Itpc_kernels \
     -c "$src" -o "build/tpc_elfs/${base}.o"
 done
-ls -1 build/tpc_elfs/*.o | wc -l   # Expected: 85
-```
-
-Or run the all-in-one CPU-only container build & verification script on a Gaudi host:
-
-```bash
-bash scripts/build_on_gaudi.sh
-```
-
-### Step 2b: Build C++20 Compiler Library, 13 CTest Suites, and Model Runners
-
-```bash
-cmake -S . -B build/linux-x86_64 -G Ninja -DCMAKE_BUILD_TYPE=Release
-cmake --build build/linux-x86_64 -j 8
-ctest --test-dir build/linux-x86_64 --output-on-failure
-
-# Build standalone model runners (Unified, Qwen4 TP1, GLM-5.3 TP4)
-mkdir -p build/bin
-CXX_FLAGS="-std=c++20 -O3 -march=native -Iengine/include -Itools -Lbuild/linux-x86_64 -Wl,-rpath,\$ORIGIN/../linux-x86_64 -lbanz_f1 -ldl -lpthread -lrt"
-g++ $CXX_FLAGS tools/banz_unified_runner.cpp -o build/bin/banz_unified_runner
-g++ $CXX_FLAGS tools/banz_qwen4_runner.cpp   -o build/bin/banz_qwen4_runner
-g++ $CXX_FLAGS tools/banz_glm53_runner.cpp   -o build/bin/banz_glm53_runner
 ```
 
 ### Step 2c: Build & Test the Rust OpenAI/Anthropic HTTP/SSE Server
@@ -91,111 +79,120 @@ cd ..
 
 ---
 
-## 3. Pack HuggingFace Weights with `banz_forge.py` and `banz_pack.py`
-
-Point `banz_forge.py` at any local HuggingFace safetensors directory (e.g. `/data/models/Qwen4-35B-A3B-FP8` or `/data/models/GLM-5.3-Flash-FP8`):
+## 3. Pack Weights (`.bnzw` v2)
 
 ```bash
-# 1. Auto-inspect checkpoint, detect architecture primitives, and emit a validated ModelSpec JSON
-python3 tools/banz_forge.py inspect /data/models/Qwen4-35B-A3B-FP8 \
-  --out models/qwen4_custom.json
+# Optional: inspect an unknown checkpoint and generate a validated ModelSpec JSON
+python3 tools/banz_forge.py inspect /data/models/My-Model --out models/my_model.json
 
-# 2. Run Day-1 safetensors diagnostics (RMSNorm +1 check, FP8 exponent range, fusable weights)
-python3 tools/banz_forge.py oracle /data/models/Qwen4-35B-A3B-FP8
-
-# 3. Generate architecture-driven speed lever plan (85-ELF catalog)
-python3 tools/banz_forge.py lever-plan models/qwen4_custom.json --tp 1
-
-# 4. Pack weights into fast mmap-ready .bnzw shards (capped at 8 threads)
+# Pack a checkpoint into 256-byte-aligned .bnzw shards (add --overlay patch.safetensors if needed)
 python3 tools/banz_pack.py \
-  --model /data/models/Qwen4-35B-A3B-FP8 \
-  --spec models/qwen4_custom.json \
-  --tp 1 --pack --out /data/packs/qwen4_tp1 --jobs 8
+  --model /data/models/Muse-Glimmer-1.5-30B \
+  --tp 1 --pack --out /data/packs/muse_glimmer_fp8_tp1 --jobs 8
 
-# 5. Verify pack checksums and alignment
-python3 tools/banz_pack.py --verify /data/packs/qwen4_tp1
+# Verify pack checksums and alignment
+python3 tools/banz_pack.py --verify /data/packs/muse_glimmer_fp8_tp1
 ```
-
-For 4-card TP4 models (such as GLM-5.3-Flash), pass `--tp 4` to both `lever-plan` and `banz_pack.py`.
 
 ---
 
-## 4. Launch the OpenAI / Anthropic Server
+## 4. Launch Production Topologies
 
-### Option A: Single-Card (TP1) or Multi-Card (TP4) Server
+### Option A: DeepSeek-V4.1-Flash-1214 TP4 (`262K` ctx, `64 GiB` host KV offload, Vision)
 
-Select target Gaudi 2 modules cleanly via `BANZ_ALLOWED_MODULES` (and optionally reserve cards via `BANZ_DENIED_MODULES`):
+Use the portable production switch files `deploy/dsv41/best_config.env` + `deploy/dsv41/ds51_tp4.env` + `deploy/dsv41/holders_r14.txt`:
 
 ```bash
-export LD_LIBRARY_PATH="$PWD/build/linux-x86_64:/usr/lib/habanalabs:${LD_LIBRARY_PATH:-}"
-export BANZ_ALLOWED_MODULES="0"        # or "0,1,2,3" for TP4
-export BANZ_DENIED_MODULES=""          # optional comma-separated reserved module IDs
+export REPO="$PWD"
+export BANZ_ALLOWED_MODULES="0,1,2,3"
+export HABANA_VISIBLE_MODULES="0,1,2,3"
+export LD_LIBRARY_PATH="$REPO/build/linux-x86_64:/usr/lib/habanalabs:${LD_LIBRARY_PATH:-}"
+source "$REPO/deploy/dsv41/best_config.env"
+source "$REPO/deploy/dsv41/ds51_tp4.env"
 
 ./server/target/release/banz-f1-server \
-  --listen 0.0.0.0:8000 \
-  --model-spec models/qwen4_35b_a3b.json \
-  --runner-cmd "$PWD/build/bin/banz_qwen4_runner --pack /data/packs/qwen4_tp1 --tpc-dir $PWD/build/tpc_elfs --serve" \
-  --radix-prefix-max-mib 32768 \
-  --api-key "replace-with-your-secret-key"
-# Optional: add --host-kv-gib <N> to enable tiered host RAM KV swap offload (defaults to 0 / off).
+  --serve --live --backend runner \
+  --bind 0.0.0.0:18275 \
+  --model deepseek_v4.1_flash_1214 \
+  --spec "$REPO/models/deepseek_v4_1_flash_1214.json" \
+  --tokenizer /data/models/DeepSeek-V4.1-Flash-1214/tokenizer.json \
+  --weights /data/packs/deepseek_v4_1_flash_1214_tp4 \
+  --tp 4 --rank 0 \
+  --runner-bin "$REPO/deploy/dsv41_runner_wrap.sh" \
+  --max-context-tokens 262144 \
+  --host-kv-gib 64 \
+  --prefill-budget-tokens 8192 \
+  --enable-prefix-prefill-skip \
+  --preserve-thinking \
+  --reasoning-effort high \
+  --max-repeat-window 512 \
+  --default-max-output-tokens 16384
 ```
 
-### Option B: Scale Across Multiple Cards with Prefix-Sticky DP4 Routing
+### Option B: Muse-Glimmer-1.5-30B DP4 (`262K` ctx, `G4` promoted config, Vision)
 
-Launch independent TP1 `banz-f1-server` workers on ports `8010..8013` (one per Gaudi 2 module), then front them with `tools/banz_dp4_router.py`:
+Use the portable `G4` switch file `deploy/muse_glimmer/mg9_dp4.env`, `deploy/muse_glimmer/scal-mg-1024-224.json`, `models/card_ready/muse_glimmer.spec.json` (includes 5-layer `block_drafter`), and `deploy/muse_glimmer/router_settings.json`.
 
-```bash
-python3 tools/banz_dp4_router.py \
-  --listen 0.0.0.0:8000 \
-  --backends http://127.0.0.1:8010,http://127.0.0.1:8011,http://127.0.0.1:8012,http://127.0.0.1:8013 \
-  --api-key "replace-with-your-secret-key"
-```
-
-### Optional: Read-Only VUART Hardware Health Monitor
+Start one TP1 worker per card on ports `18264..18267` (`mod=4..7` shown as an example):
 
 ```bash
-python3 tools/banz_vuart_watch.py --interval 5 --out ./vuart_status.json
+export REPO="$PWD"
+export LD_LIBRARY_PATH="$REPO/build/linux-x86_64:/usr/lib/habanalabs:${LD_LIBRARY_PATH:-}"
+source "$REPO/deploy/muse_glimmer/mg9_dp4.env"
+
+for i in 0 1 2 3; do
+  MOD=$((4 + i))
+  PORT=$((18264 + i))
+  BANZ_ALLOWED_MODULES="$MOD" HABANA_VISIBLE_MODULES="$MOD" \
+  ./server/target/release/banz-f1-server \
+    --serve --live --backend runner \
+    --bind "127.0.0.1:${PORT}" \
+    --model muse_glimmer_1.5_30b \
+    --spec "$REPO/models/card_ready/muse_glimmer.spec.json" \
+    --tokenizer /data/models/Muse-Glimmer-1.5-30B/tokenizer.json \
+    --runner-bin "$REPO/build/linux-x86_64/banz_decoder_serve" \
+    --tp 1 \
+    --runner-args "--strict-spec,--spec,$REPO/models/card_ready/muse_glimmer.spec.json,--pack,/data/packs/muse_glimmer_fp8_tp1,--elfs,$REPO/build/tpc_elfs,--tp,1,--context,262144,--rows,2049,--chats,16,--draft-pack,/data/packs/muse_glimmer_dflash2,--prompt-rows,512,--keep-rows,16384,--vision-dir,/data/packs/muse_glimmer_fp8_tp1/vision" \
+    --max-context-tokens 262144 \
+    --max-batch 16 \
+    --reasoning-effort xhigh \
+    --default-top-p 0.95 \
+    --default-top-k 64 \
+    --default-max-output-tokens 32768 &
+done
+
+# Front all 4 workers with the prefix-sticky self-healing DP4 router
+python3 -B "$REPO/tools/banz_dp4_router.py" \
+  --host 0.0.0.0 --port 18276 \
+  --backends http://127.0.0.1:18264,http://127.0.0.1:18265,http://127.0.0.1:18266,http://127.0.0.1:18267 \
+  --settings "$REPO/deploy/muse_glimmer/router_settings.json" \
+  --read-timeout 1800 \
+  --health-interval 2.0 \
+  --sticky-allow-colocate-over-idle-for-full-hit \
+  --sticky-large-slack 3 \
+  --read-bucket-kib 16 \
+  --prefix-max-entries 8192
 ```
 
 ---
 
-## 5. Verify Endpoints & Honest FP8 Fidelity
-
-### OpenAI Chat Completions (`/v1/chat/completions`)
+## 5. Verify Endpoints, Vision & Graded Benchmarks
 
 ```bash
-curl -sS http://127.0.0.1:8000/v1/chat/completions \
+# Health checks
+curl -sf http://127.0.0.1:18275/health
+curl -sf http://127.0.0.1:18276/health
+
+# Honest FP8 fidelity suite (AST coding, math, JSON, tools, 4K-64K NIAH)
+python3 tools/banz_fidelity_eval.py --url http://127.0.0.1:18276 --suite all
+
+# OpenAI Chat Completions smoke test
+curl -sS http://127.0.0.1:18275/v1/chat/completions \
   -H "Content-Type: application/json" \
-  -H "Authorization: Bearer replace-with-your-secret-key" \
   -d '{
-    "model": "qwen4-35b-a3b",
-    "messages": [{"role": "user", "content": "Write an iterative Python function fib(n) returning the nth Fibonacci number."}],
+    "model": "deepseek_v4.1_flash_1214",
+    "messages": [{"role": "user", "content": "Write an iterative Python function fib(n)."}],
     "temperature": 0.0,
     "max_tokens": 256
   }'
-```
-
-### Anthropic Messages (`/v1/messages`)
-
-```bash
-curl -sS http://127.0.0.1:8000/v1/messages \
-  -H "Content-Type: application/json" \
-  -H "x-api-key: replace-with-your-secret-key" \
-  -H "anthropic-version: 2023-06-01" \
-  -d '{
-    "model": "qwen4-35b-a3b",
-    "max_tokens": 256,
-    "messages": [{"role": "user", "content": "Explain how Gaudi 2 SOB and MON synchronization works in 3 concise bullets."}]
-  }'
-```
-
-### Honest End-to-End FP8 Fidelity Suite (`tools/banz_fidelity_eval.py`)
-
-Verify coding AST execution, exact math, JSON schema adherence, tool calls, and 4K/16K/32K/64K NIAH retrieval on your live server:
-
-```bash
-python3 tools/banz_fidelity_eval.py \
-  --url http://127.0.0.1:8000 \
-  --api-key "replace-with-your-secret-key" \
-  --suite all
 ```

@@ -17,6 +17,7 @@
 #pragma once
 
 #include <algorithm>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
@@ -56,6 +57,8 @@ enum class HugePagePolicy : uint8_t {
     ForceFallback2M = 2u, // Deterministic fail-closed test mode: 2 MiB aligned posix_memalign
     ForceFallback4K = 3u, // Deterministic fail-closed test mode: 4 KiB aligned posix_memalign
 };
+
+enum class ReservePages : uint8_t { Huge, Base };
 
 struct PinnedPoolConfig {
     size_t         slab_bytes            = kDefaultSlabBytes; // Rounded up to 2 MiB multiple
@@ -608,6 +611,37 @@ public:
         PinnedBuffer buf = allocate(bytes, alignment);
         if (!buf.valid()) return PinnedBufferGuard{};
         return PinnedBufferGuard(this, buf);
+    }
+
+    // Fills the pool with up to `count` free slabs of `bytes`, stopping early once `max_ms` has passed. Call before
+    // serving. Later growth then uses base pages: a huge page fault on a fragmented host compacts memory inside the
+    // faulting thread, which has cost up to 4.5 s for one 74 MiB slab. Returns the number of slabs reserved.
+    // ReservePages::Base takes base pages for the reserve too: far quicker on a fragmented host.
+    uint32_t reserve(uint32_t count, size_t bytes, double max_ms, ReservePages pages = ReservePages::Huge) noexcept {
+        const auto t0 = std::chrono::steady_clock::now();
+        if (pages == ReservePages::Base) use_base_pages();
+        std::vector<PinnedBuffer> held;
+        try {
+            held.reserve(count);
+        } catch (...) {
+            return 0u;
+        }
+        while (held.size() < count) {
+            const std::chrono::duration<double, std::milli> spent = std::chrono::steady_clock::now() - t0;
+            if (spent.count() > max_ms) break;
+            const PinnedBuffer b = allocate(bytes);
+            if (!b.valid()) break;
+            held.push_back(b);
+        }
+        for (const PinnedBuffer& b : held) (void)release(b);
+        use_base_pages();
+        return static_cast<uint32_t>(held.size());
+    }
+
+    // Slabs mapped from now on use base pages; existing slabs stay as they are.
+    void use_base_pages() noexcept {
+        std::lock_guard<std::mutex> lk(mu_);
+        cfg_.policy = HugePagePolicy::ForceFallback2M;
     }
 
     bool release(const PinnedBuffer& buf) noexcept {

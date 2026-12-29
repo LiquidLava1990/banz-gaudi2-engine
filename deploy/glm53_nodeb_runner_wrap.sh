@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # Production wrapper for promoted Wave-14 banz_glm53_runner on Node B (modules 0,1,2,3, NUMA 0, strict mode).
 set -euo pipefail
-export LD_LIBRARY_PATH="/mnt/fastmodels/banz-f1/build/cmake:/usr/lib/habanalabs:${LD_LIBRARY_PATH:-}"
+export LD_LIBRARY_PATH="/opt/banz-f1/build/cmake:/usr/lib/habanalabs:${LD_LIBRARY_PATH:-}"
 export BANZ_ALLOW_NODE_B=1
 export BANZ_ALLOWED_MODULES="0,1,2,3"
 export HABANA_VISIBLE_MODULES="0,1,2,3"
@@ -15,7 +15,7 @@ export BANZ_OP9_DEQ_SRAM_PROMOTE="${BANZ_OP9_DEQ_SRAM_PROMOTE:-1}"
 export BANZ_OP9_EVEN_ODD_2MME="${BANZ_OP9_EVEN_ODD_2MME:-1}"
 export BANZ_INLINE_FIRST_BOX="${BANZ_INLINE_FIRST_BOX:-1}"
 # The container image always sets HABANA_SCAL_BIN_PATH to the stock firmware, so a plain default never applies.
-export HABANA_SCAL_BIN_PATH="${BANZ_GLM_FW_DIR:-/mnt/fastmodels/banz-f1/build/arc_fw/fw_v17_full}"
+export HABANA_SCAL_BIN_PATH="${BANZ_GLM_FW_DIR:-/opt/banz-f1/build/arc_fw/fw_v17_full}"
 export BANZ_GLM_DSA_UNION_LONG_GROUPS=4
 export BANZ_GLM_DSA_UNION_LONG_ASYNC=1
 export BANZ_GLM_DSA_UNION_LONG=1
@@ -74,16 +74,16 @@ export BANZ_QMAN_MME_TPC_OVERLAP="${QMAN_MME_TPC_OVERLAP}"
 # Wave-9 strict mode restored (no --allow-experimental): direct_scaleup_nic, prefix_prefill_skip, and
 # mme_prefill_flash_attn are Safe in W9-04 speed_levers.{cpp,rs}. Wave-9 opt-in compiler/AR levers
 # (pchain_dep_waits, ar_deq_overlap, roce_skip_redundant_votes, moe_verify_pin_tpc) remain code-default off.
-exec /mnt/fastmodels/banz-f1/build/bin/banz_glm53_runner \
+exec /opt/banz-f1/build/bin/banz_glm53_runner \
   --allow-experimental \
   --tp 4 \
   --modules 0,1,2,3 \
   --pack-dir /mnt/data2/banz-packs/glm53_flash_tp4_c2 \
-  --mme-cache /mnt/fastmodels/banz-f1/build/mme_caches/glm53_mme_tp4_p7.bzf1 \
-  --tpc-dir /mnt/fastmodels/banz-f1/build/tpc_elfs \
-  --roce-reduce-elf /mnt/fastmodels/banz-f1/build/tpc_elfs/banz_roce_reduce_bf16.o \
-  --dflash2-dir /mnt/fastmodels/GLM-5.3-Flash-DFlash2-bf582e4 \
-  --model-spec /mnt/fastmodels/banz-f1/models/glm53_flash.json \
+  --mme-cache /opt/banz-f1/build/mme_caches/glm53_mme_tp4_p7.bzf1 \
+  --tpc-dir /opt/banz-f1/build/tpc_elfs \
+  --roce-reduce-elf /opt/banz-f1/build/tpc_elfs/banz_roce_reduce_bf16.o \
+  --dflash2-dir /data/models/GLM-5.3-Flash-DFlash2-bf582e4 \
+  --model-spec /opt/banz-f1/models/glm53_flash.json \
   --kv-tokens "${KV_TOKS}" \
   --max-seqs "${MAX_SEQS}" \
   --max-spec-seqs "${MAX_SPEC_SEQS}" \

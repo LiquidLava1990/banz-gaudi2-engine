@@ -8,14 +8,17 @@
 // row and a kv source layer its compressed row before the attention, into the dense KV in B12's view rules (C3e6a).
 // A window layer attends its ring list in mode 3, so any position reads its newest 128 rows (C3e8a). Past the window
 // the read split's 160 (and 144) row rings give every row its newest 128 positions through the kernel's slot to ring
-// row mapping, chunks crossing positions 128 and 160 included (Wave 8 long2k). No card.
+// row mapping, chunks crossing positions 128 and 160 included (Wave 8 long2k). BANZ_DSV41_SINK_LEAN moves a planned
+// 6 row step's sink launch to the lean image and nothing else, and refuses the step without the image. No card.
 #include "banz/dsv41_driver.hpp"
+#include "banz/dsv41_sink_lean.hpp"
 #include "banz/dsv41_views.hpp"
 #include "banz/record_passes.hpp"
 #include "recording_port.hpp"
 
 #include <algorithm>
 #include <cstdio>
+#include <cstdlib>
 #include <string>
 #include <tuple>
 #include <vector>
@@ -748,6 +751,64 @@ void check_spans(const std::string& repo) {
           "a full op name window ends at that record: " + err);
 }
 
+// The sink launch of `attn` bound as Direct Decode binds it (cs::bind_tpc_op): the record's slot image first, then the
+// rank's binder callback with the switch as the environment sets it now.
+bool bind_sink(const dw::RankDriver& d, const ge::TpcKernelRegistry& reg, const banz::OpDispatchRecord& attn,
+               ge::TpcLaunchParams& p, std::string& err) {
+    const ge::TpcKernelSlot* slot = reg.find(attn.tpc_kernel_name);
+    if (slot == nullptr || !slot->loaded) return (err = "no loaded slot for " + attn.tpc_kernel_name, false);
+    p                    = {};
+    p.kernel_text_hbm_va = slot->hbm_va;
+    p.code_hash          = slot->code_hash;
+    p.small_vlm          = slot->image.small_vlm;
+    p.grid_size[0]       = attn.tpc_grid_x;
+    return d.buffers(kArenaVa).tpc_params_cb(attn, p, &err);
+}
+
+// BANZ_DSV41_SINK_LEAN (dsv41_sink_lean.hpp) on a planned 6 row step of layers 2 and 3 under the read split: requested
+// without the lean image the step is refused at its first sink launch; with the image in the rank's registry the
+// binder callback moves layer 3's sink launch to it and changes nothing else, and the whole step runs through the live
+// dispatch on the recording port; unrequested the launch keeps the full build.
+void check_sink_lean_switch(const std::string& repo) {
+    constexpr uint64_t kLeanVa = 0x0000001900000000ull;
+    dw::DriverOptions  o       = options(repo, 4u, 0u);
+    o.layers                   = {2u, 3u};
+    o.window                   = {};
+    o.rows                     = 6u;
+    dw::RankDriver d;
+    std::string    err;
+    if (!d.compile(o, &err)) return check(false, "layers 2 and 3 compile at 6 rows: " + err);
+    const dw::StepViews v = fake_views(d.graph(), true);
+    if (!d.plan(fake_addrs(d.graph()), dw::external_views(v), &err)) return check(false, "6 rows plan: " + err);
+    const banz::OpDispatchRecord* attn = find_op(d.trace(), 3, "attn_mla_dsa_sparse/mla_dsa_attn_decode_sink_bf16");
+    if (attn == nullptr) return check(false, "layer 3 launches the sink kernel");
+    std::vector<std::string> colls;
+    setenv(dw::kSinkLeanEnv, "1", 1);
+    const bool refused = !run_on_port(d, colls, err);
+    check(refused && err.find("not on the card") != std::string::npos,
+          "requested without the lean image: the step is refused at its sink launch: " + err);
+    ge::TpcKernelImage img{};
+    img.name     = ge::kAttnDecodeSinkLeanKernel;
+    img.raw_size = 256u;
+    img.text_bytes.assign(256u, 0x91u);
+    const bool registered = d.registry().register_image(img, kLeanVa, &err);
+    check(registered, "the lean image registers: " + err);
+    ge::TpcLaunchParams lean, full;
+    const bool on  = bind_sink(d, d.registry(), *attn, lean, err);
+    const bool ran = run_on_port(d, colls, err);
+    unsetenv(dw::kSinkLeanEnv);
+    const bool off = bind_sink(d, d.registry(), *attn, full, err);
+    check(on && lean.kernel_text_hbm_va == kLeanVa && lean.box_size[0] == 4u && lean.box_size[1] == 1u,
+          "requested: layer 3's 6 row sink launch (members of 4 heads) takes the lean image: " + err);
+    check(ran, "requested with the image: the step runs through the live dispatch: " + err);
+    check(off && full.kernel_text_hbm_va != kLeanVa, "unrequested: the launch keeps the full build: " + err);
+    lean.kernel_text_hbm_va = full.kernel_text_hbm_va;
+    lean.code_hash          = full.code_hash;
+    lean.small_vlm          = full.small_vlm;
+    check(banz::binders::packed_blob(lean) == banz::binders::packed_blob(full),
+          "the switch moves the kernel image and nothing else");
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -771,6 +832,7 @@ int main(int argc, char** argv) {
     check_ratio1_source(argv[1]);
     check_read_split(argv[1]);
     check_window_list(argv[1]);
+    check_sink_lean_switch(argv[1]);
     std::printf("test_dsv41_views: %d checks, %d failures\n", g_checks, g_failures);
     return g_failures == 0 ? 0 : 1;
 }

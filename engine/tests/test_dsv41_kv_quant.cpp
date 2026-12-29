@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // FP4 KV pages (banz/dsv41_kv_quant.hpp): the byte layout packed and read back on the CPU against the graph's own fake
 // quant, the page's size and offsets, the tables and views over the pages, and the binders' refusals.
+#include "banz/core/attention/kv_page_check.hpp"
 #include "banz/dsv41_kv_quant.hpp"
 #include "banz/dsv41_views.hpp"
 
@@ -18,6 +19,8 @@
 namespace {
 
 namespace dw = banz::dsv41;
+namespace pc = banz::core::attention::page_check;
+namespace sc = banz::core::scalar;
 
 constexpr std::array<float, 8> kCode{0.0f, 0.5f, 1.0f, 1.5f, 2.0f, 3.0f, 4.0f, 6.0f};
 
@@ -175,6 +178,54 @@ void check_every_scale() {
     }
 }
 
+// One part of the start check through the host packer; `flip` plants a wrong code byte in the page.
+void host_round_trip(const pc::Part& part, const std::vector<uint16_t>& in, std::vector<uint16_t>& back, bool flip) {
+    std::vector<uint8_t> page(part.lines() * 256u);
+    std::vector<float>   row(part.width());
+    for (uint32_t r = 0u; r < part.rows(); ++r) {
+        const uint16_t* from = in.data() + size_t(part.width()) * ((r + 1u) * part.source.ratio - 1u);
+        std::transform(from, from + part.width(), row.begin(), sc::bf16_to_f32);
+        (part.keys ? pack_key : pack_latent)(row, page.data(), r, part.rows());
+    }
+    if (flip) page[37] ^= 0x11u;
+    for (uint32_t r = 0u; r < part.rows(); ++r) {
+        row = (part.keys ? unpack_key : unpack_latent)(page.data(), r, part.rows());
+        std::transform(row.begin(), row.end(), back.begin() + size_t(part.width()) * r, sc::f32_to_bf16_rne);
+    }
+}
+
+// The start check's rows, every rank's: the graph's own rounding must leave each of them as it is (else no graph could have
+// written them), some of their scales lie on the grid's coarse end, and a right page gives them back; a wrong byte shows.
+void check_start_rows() {
+    const std::vector<pc::Source> sources{{2, 2u}, {8, 2u}, {14, 2u}, {20, 1u}};
+    for (uint32_t rank = 0u; rank < 8u; ++rank) {
+        pc::Tally right, wrong;
+        size_t    off_grid = 0u, coarse = 0u;
+        check(pc::run(rank, sources, [&](const pc::Part& part, const auto& in, auto& back) {
+                  std::vector<float> x(in.size());
+                  std::transform(in.begin(), in.end(), x.begin(), sc::bf16_to_f32);
+                  const std::vector<float> y = fake_quant(x, part.block());
+                  for (size_t i = 0u; i < x.size(); ++i) off_grid += x[i] != y[i] ? 1u : 0u;
+                  for (size_t b = 0u; b < x.size() && !part.keys; b += 16u) {
+                      coarse += peak(std::span(x).subspan(b, 16u)) < 6.0f * 0x1p-6f ? 1u : 0u;
+                  }
+                  host_round_trip(part, in, back, false);
+                  return true;
+              }, right), "the start check runs");
+        const std::string who = "rank " + std::to_string(rank) + ": ";
+        check(off_grid == 0u, who + std::to_string(off_grid) + " values of the start check are not on the graph's grid");
+        check(coarse > 0u, who + "no scale under 2^-6");
+        check(right.total == 204800u && right.wrong == 0u && right.parts.empty(),
+              who + std::to_string(right.wrong) + " of " + std::to_string(right.total) + " values differ" +
+                  (right.parts.empty() ? "" : "; " + right.parts.front()));
+        pc::run(rank, sources, [](const pc::Part& part, const auto& in, auto& back) {
+            host_round_trip(part, in, back, true);
+            return true;
+        }, wrong);
+        check(wrong.wrong > right.wrong && !wrong.parts.empty(), who + "a wrong page byte is not seen");
+    }
+}
+
 // The 1214's four kv sources (2, 8, 14 at ratio 2 and 20 at ratio 1) and a window layer, over FP4 pages.
 void check_pages() {
     std::vector<dw::DenseKvVa> layers;
@@ -194,7 +245,7 @@ void check_pages() {
     dw::KvPageLayout page;
     dw::KvPoolLayout pool;
     std::string      err;
-    check(dw::kv_page_layout(layers, page, &err) && page.bytes == 113920u, "a page is 890 bytes a token: " + err);
+    check(dw::kv_page_layout(layers, page, &err) && page.bytes == dw::kFp4PageBytes && page.bytes == 113920u, "a page is 890 bytes a token: " + err);
     check(page.sources.size() == 4u && page.find(20) != nullptr && page.find(20)->latent == 68352u && page.find(0) == nullptr,
           "the sources follow each other");
     check(dw::kv_pool_layout(layers, 0u, false, pool, &err, dw::KvRoom::Tokens) && pool.rows == 5u * 128u,
@@ -227,6 +278,7 @@ int main() {
     check_round_trip(128u);
     check_round_trip(64u);
     check_every_scale();
+    check_start_rows();
     check_pages();
     std::printf("%s\n", g_failed == 0 ? "PASS: dsv41 kv quant" : "FAILED");
     return g_failed == 0 ? 0 : 1;

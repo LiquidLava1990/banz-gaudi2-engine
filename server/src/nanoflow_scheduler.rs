@@ -2667,7 +2667,7 @@ mod tests {
 
     #[test]
     fn continuous_batch_scheduler_enforces_tp_tiers_mixed_step_join_leave_and_aging() {
-        for (ws, nom, burst) in [(1u32, 4usize, 32usize), (2, 6, 12), (4, 9, 32), (8, 16, 32)] {
+        for (ws, nom, burst) in [(1u32, 4usize, 32usize), (2, 6, 16), (4, 9, 32), (8, 16, 32)] {
             let cfg = ContinuousBatchConfig::for_world_size(ws);
             let p = cfg.tier_preset();
             assert_eq!((p.nominal_max_c, p.burst_max_c), (nom, burst));

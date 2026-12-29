@@ -49,7 +49,7 @@ pub fn forced_tool_choice_system_directive(
         } => {
             let quoted = serde_json::to_string(name).unwrap_or_else(|_| format!("{name:?}"));
             Some(format!(
-                "Tool choice policy: after closing </think>, you MUST invoke the tool {quoted} with a <tool_call> block instead of replying with plain text."
+                "Tool choice policy: after thinking, you MUST call the tool {quoted} in this reply instead of answering with plain text."
             ))
         }
         StructuredOutputConstraint::StrictToolCall {
@@ -57,7 +57,7 @@ pub fn forced_tool_choice_system_directive(
             forced_name: None,
             ..
         } => Some(
-            "Tool choice policy: after closing </think>, you MUST invoke at least one declared tool with a <tool_call> block instead of replying with plain text."
+            "Tool choice policy: after thinking, you MUST call at least one declared tool in this reply instead of answering with plain text."
                 .to_owned(),
         ),
         _ => None,

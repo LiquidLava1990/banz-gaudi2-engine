@@ -22,9 +22,18 @@ struct TpcKernelImage {
     bool                 has_unsupported_rodata = false; // Flagged & warned if `.rodata` is non-empty
 };
 
+// Largest TPC .text a load takes is under this: the core's code cache and one bulk code load (TPC_CMD bit 4) hold
+// 64 KB and every loader gives a text one 64 KB region, so a longer text is never held or loaded whole and its tail is
+// fetched at every cold launch (tpc_code_load.hpp; web GW_HW_TPC_LUTFREE and its 64 KB kernel text row).
+inline constexpr uint32_t kTpcMaxTextBytes = 64u * 1024u;
+
+// Empty when a text of raw_size bytes fits under kTpcMaxTextBytes; else the refusal naming the kernel and its size.
+std::string tpc_text_size_refusal(const std::string& kernel_name, uint32_t raw_size);
+
 // Pure C++20 ELF32/ELF64 `.text` + `.tpc_metadata` extractor for `tpc-clang -march=gaudi2` `.o` files.
 // Zero libelf dependency; validates ELF magic, class, exact bounded section names, and bounds.
-// Set `reject_rodata = true` to fail closed if the object contains non-empty `.rodata`.
+// Set `reject_rodata = true` to fail closed if the object contains non-empty `.rodata`. A `.text` of kTpcMaxTextBytes
+// or more is refused with an [ERROR] line naming the kernel and its size.
 std::optional<TpcKernelImage> load_tpc_elf_text(const std::string& obj_path,
                                                 const std::string& kernel_name = "",
                                                 bool reject_rodata = false);

@@ -1,0 +1,46 @@
+{
+  "preset_id": "dense_window_gqa",
+  "display_name": "Dense windowed GQA with sandwich norms and output gate (made up, small)",
+  "description": "Shape of a dense decoder: GQA with 2 key/value heads, weightless q/k norm and a query pre-scale, separate sigmoid output gate, three local window layers with RoPE then one global layer without position encoding, sandwich RMSNorms (1 + w), SwiGLU FFN, logit multiplier and softcap. Small sizes, real head size 128 so 128 blocks and the 4 card split line up like the full model; vocab 520 so the head's 4 card rows (130) end in a short block like the full model's 50,512.",
+  "quant_mode": "bf16",
+  "full_model_checked_config": {
+    "status": "checked 12-25 12:3x AM ET against config.json of the downloaded model (text_config)",
+    "num_hidden_layers": 52, "hidden_size": 6656, "intermediate_size": 19968,
+    "num_attention_heads": 32, "num_key_value_heads": 2, "head_dim": 128,
+    "sliding_window": 2048, "layer_rope_theta": "500000 x3 then 0, repeated", "final_logit_softcapping": 20.0,
+    "vocab_size": 202048, "qk_scale_factor": 3.87, "output_multiplier": 0.19611613513818404,
+    "rms_norm_eps": 1e-05, "post_norm_eps": 1e-08, "tie_word_embeddings": false
+  },
+  "config": {
+    "model_type": "dense_window_gqa",
+    "architectures": ["DenseWindowGqaForCausalLM"],
+    "hidden_size": 256,
+    "num_hidden_layers": 8,
+    "num_attention_heads": 8,
+    "num_key_value_heads": 2,
+    "head_dim": 128,
+    "intermediate_size": 1024,
+    "hidden_activation": "silu",
+    "layer_types": ["sliding_attention", "sliding_attention", "sliding_attention", "full_attention",
+                    "sliding_attention", "sliding_attention", "sliding_attention", "full_attention"],
+    "layer_rope_theta": [500000.0, 500000.0, 500000.0, 0, 500000.0, 500000.0, 500000.0, 0],
+    "sliding_window": 16,
+    "qk_scale_factor": 3.87,
+    "output_multiplier": 0.5,
+    "final_logit_softcapping": 20.0,
+    "rms_norm_eps": 1e-05,
+    "post_norm_eps": 1e-08,
+    "vocab_size": 520,
+    "tie_word_embeddings": false,
+    "max_position_embeddings": 4096
+  },
+  "synth": {
+    "seed": 1224,
+    "prefix": "model.language_model.",
+    "weight_std": 0.02,
+    "embed_std": 1.0,
+    "norm_jitter": 0.1,
+    "offset_norms": true,
+    "prompt_len": 40
+  }
+}
