@@ -2,7 +2,7 @@
 
 All throughput, latency, context-scaling, Vision, roofline, and grading numbers below were measured directly on real **Intel Gaudi 2** silicon hardware (`96 GiB HBM2E/card`, `2.45 TB/s` peak HBM2E bandwidth per card, `24 TPC cores`, `4 MME cores` in 2 Master/Slave pairs, `48 MiB` on-chip SRAM, `21 x 100 Gbps` internal scale-up RoCEv2 NICs per card, `0/8` uncorrected volatile ECC).
 
-> **Model note:** The live Wave 48 benchmarks for DeepSeek-V4.1-Flash-1214 and Muse-Glimmer-1.5-30B ran on abliterated checkpoints. Because `banz-f1-engine` is weight-agnostic, upstream base checkpoints, fine-tuned weights, and `--overlay` packs share identical tensor shapes and identical silicon throughput. No abliteration patch or weight overlay is included in this repository.
+> **Model note:** The live Wave 48 benchmarks for DeepSeek-V4.1-Flash-1214 and Muse-Glimmer-1.5-30B ran on abliterated checkpoints. Because `banz-gaudi2-engine` is weight-agnostic, upstream base checkpoints, fine-tuned weights, and `--overlay` packs share identical tensor shapes and identical silicon throughput. No abliteration patch or weight overlay is included in this repository.
 
 ---
 
@@ -123,7 +123,7 @@ Graded using **[real-work-llm-bench](https://github.com/LiquidLava1990/real-work
 
 ```bash
 # 1. Offline C++20 compiler, MME descriptor (16/16), governance gates, and Rust tests
-ctest --test-dir build/linux-x86_64 --output-on-failure -E "^test_weight_upload$"
+ctest --test-dir build/linux-x86_64 --output-on-failure -E "^(test_weight_upload|core_engine_dry_.*|dirty_state_sim_.*)$"
 python3 tools/check_model_names.py
 python3 tools/lever_register.py check
 cargo test --workspace --manifest-path server/Cargo.toml

@@ -4,7 +4,7 @@ Copyright (c) 2026 LiquidLava1990 / Banz F1 Project Contributors. All rights res
 
 ## Dual-Licensing Model
 
-This software (`banz-gaudi-compiler` and `banz-f1-engine`, collectively the "Banz F1 Software") is distributed under a dual-licensing model:
+This software (`banz-gaudi2-core`, formerly `banz-gaudi-compiler`, and `banz-gaudi2-engine`, formerly `banz-f1-engine`, collectively the "Banz F1 Software") is distributed under a dual-licensing model:
 
 1. **Open-Source License (GNU AGPLv3):**
    Open-source use, modification, and redistribution are governed by the **GNU Affero General Public License, Version 3 or later (`AGPL-3.0-or-later`)**. See the full verbatim license text in [LICENSE](./LICENSE).
@@ -32,5 +32,5 @@ Portions of this repository incorporate or derive from permissive third-party op
 ## Patent, Trademark, and Warranty Notice
 
 - **Patents:** Under the open-source `AGPL-3.0-or-later` license, patent rights are governed by AGPL-3.0 Section 11. Commercial license agreements specify explicit patent grants for licensed deployments.
-- **Trademarks:** "Banz F1", "banz-gaudi-compiler", and "banz-f1-engine" identify this project. Neither the AGPL-3.0 license nor this summary grants permission to use project names or trademarks for endorsement without written consent. Intel, Habana, and Gaudi are trademarks of Intel Corporation or its subsidiaries; their mention identifies compatible hardware and external runtime libraries only and implies no affiliation, sponsorship, or endorsement.
+- **Trademarks:** "Banz F1", "banz-gaudi2-core" (formerly "banz-gaudi-compiler"), and "banz-gaudi2-engine" (formerly "banz-f1-engine") identify this project. Neither the AGPL-3.0 license nor this summary grants permission to use project names or trademarks for endorsement without written consent. Intel, Habana, and Gaudi are trademarks of Intel Corporation or its subsidiaries; their mention identifies compatible hardware and external runtime libraries only and implies no affiliation, sponsorship, or endorsement.
 - **Disclaimer of Warranty:** Unless explicitly agreed in a signed Commercial License and Support Agreement, this software is provided "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE, AND NON-INFRINGEMENT.

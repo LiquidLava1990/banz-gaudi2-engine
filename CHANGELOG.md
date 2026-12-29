@@ -1,6 +1,6 @@
 # Changelog
 
-All notable changes to `banz-f1-engine` are documented in this file.
+All notable changes to `banz-gaudi2-engine` *(formerly `banz-f1-engine`)* are documented in this file.
 
 ## [v1.4.0] - Common Core Architecture, Muse-Glimmer-1.5-30B DP4 (`G4`), DeepSeek-V4.1-Flash TP4 (`ds51`), Vision & Clean Code v12 Hardening
 
@@ -24,7 +24,7 @@ All notable changes to `banz-f1-engine` are documented in this file.
   - Regenerated `engine/src/kernel_arg_layouts.inc` (`test_kernel_binders`).
   - Updated `.github/workflows/ci.yml` with governance gates, portable temp paths, and current CPU CTest coverage.
 - **Public Release Hygiene & Clean Code v12:**
-  - Removed internal scratch notes from the repository root, relocated `MOE_ONCARD_ROUTE_ABI.md` to `docs/MOE_ONCARD_ROUTE_ABI.md`, scrubbed private host paths/IPs/internal references, and verified Clean Code v12 (`0` blockers, `0` required findings).
+  - Removed internal scratch notes from the repository root, scrubbed private host paths/IPs/internal references, and fixed all `13` Python subprocess timeout/stdin Clean Code v12 findings (`0` remaining; pre-existing legacy function-size/complexity items deferred).
 
 ---
 

@@ -15,7 +15,7 @@ Please **do not** report security vulnerabilities through public GitHub issues.
 
 Instead, report vulnerabilities privately through one of the following channels:
 
-1. **GitHub Security Advisories** (preferred): open a private security advisory under the repository's **Security -> Advisories -> Report a vulnerability** tab (`https://github.com/LiquidLava1990/banz-f1-engine/security/advisories/new`).
+1. **GitHub Security Advisories** (preferred): open a private security advisory under the repository's **Security -> Advisories -> Report a vulnerability** tab (`https://github.com/LiquidLava1990/banz-gaudi2-engine/security/advisories/new`).
 2. **Direct Maintainer Contact**: contact `@LiquidLava1990` via GitHub with `[SECURITY]` in the subject line.
 
 Please include:

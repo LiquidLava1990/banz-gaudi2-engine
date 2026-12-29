@@ -1,6 +1,6 @@
-# banz-f1-engine Full-Stack Architecture
+# banz-gaudi2-engine Full-Stack Architecture
 
-`banz-f1-engine` is a vertically integrated, clean-room inference stack built specifically for Intel Gaudi 2 hardware, eliminating PyTorch, vLLM, and SynapseAI runtime overhead from HTTP ingress down to hardware QMAN/MME/ARC/TPC/RoCE command queues.
+`banz-gaudi2-engine` *(formerly `banz-f1-engine`)* is a vertically integrated, clean-room inference stack built specifically for Intel Gaudi 2 hardware, eliminating PyTorch, vLLM, and SynapseAI runtime overhead from HTTP ingress down to hardware QMAN/MME/ARC/TPC/RoCE command queues.
 
 ---
 
@@ -56,7 +56,7 @@ All shared execution primitives live under `engine/include/banz/core/` and `engi
 - **`core/attention/`**: Matrix attention, piece attention, split-KV, ring KV, and MME attention dispatch.
 - **`core/decoder/`**: Unified row-decoder graph builder, fused norm/gate/post-norm row-quant joins, chain compiler, and on-card argmax sampling (`banz_decoder_serve`).
 - **`core/drafts/`**: Speculative decoding accept/verify logic, suffix drafting (`BANZ_CORE_SUFFIX_INDEX`), block drafters (DFlash2), and gated `DSpine2-b8` staging (`BANZ_CORE_DSPINE2=1`, off by default pending MME + direct-RoCE lowering).
-- **`core/experts/`**: Compact MoE loops, hot-expert second-copy placement, on-card route contract (`docs/MOE_ONCARD_ROUTE_ABI.md`), and MME dispatch.
+- **`core/experts/`**: Compact MoE loops, hot-expert second-copy placement, on-card route planning, and MME dispatch.
 - **`core/serve/`**: Shared serve loop, `read_spec_switches()`, radix/prefix reuse hooks, and seat scheduling.
 - **Static governance gates (run in CI):**
   - `tools/check_model_names.py` enforces zero hardcoded model names inside core folders.
@@ -90,5 +90,5 @@ On Intel Gaudi 2, the device management/boot subsystem runs signed Linux + Zephy
 
 ## 6. Repository Split
 
-- **`banz-f1-engine`** (this repository): Full serving stack (Common Core + compiler + kernels + runners + Rust HTTP/SSE server + DP4 router + portable deploy configs + docs).
-- **`banz-gaudi-compiler`**: Standalone compiler, Common Core headers, kernels, ARC tooling, model specs, and CPU test suite without `server/` or `deploy/`.
+- **`banz-gaudi2-engine`** (this repository, formerly `banz-f1-engine`): Full serving stack (Common Core + compiler + kernels + runners + Rust HTTP/SSE server + DP4 router + portable deploy configs + docs).
+- **`banz-gaudi2-core`** (formerly `banz-gaudi-compiler`): Standalone Common Core, compiler, kernels, ARC tooling, model specs, and CPU test suite without `server/` or `deploy/`.

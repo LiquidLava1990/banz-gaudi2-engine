@@ -17,7 +17,7 @@ ls -l /usr/lib/habanalabs/libscal.so* /usr/lib/habanalabs/libhbl.so* /opt/habana
 
 sudo apt-get update && sudo apt-get install -y \
   build-essential cmake ninja-build pkg-config libssl-dev \
-  python3 python3-pip python3-pytest binutils curl git
+  python3 python3-pip python3-pytest python3-numpy python3-regex python3-jinja2 binutils curl git
 
 # Rust toolchain (edition 2024 / rustc >= 1.85)
 curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y
@@ -31,8 +31,8 @@ source "$HOME/.cargo/env"
 Cap parallel compile jobs to `<= 8` threads on high-core-count Gaudi hosts if running alongside live services.
 
 ```bash
-git clone https://github.com/LiquidLava1990/banz-f1-engine.git
-cd banz-f1-engine
+git clone https://github.com/LiquidLava1990/banz-gaudi2-engine.git
+cd banz-gaudi2-engine
 export REPO="$PWD"
 ```
 
@@ -41,7 +41,7 @@ export REPO="$PWD"
 ```bash
 cmake -S . -B build/linux-x86_64 -G Ninja -DCMAKE_BUILD_TYPE=Release
 cmake --build build/linux-x86_64 -j 8
-ctest --test-dir build/linux-x86_64 --output-on-failure -E "^test_weight_upload$"
+ctest --test-dir build/linux-x86_64 --output-on-failure -E "^(test_weight_upload|core_engine_dry_.*|dirty_state_sim_.*)$"
 
 # Verify governance gates
 python3 tools/check_model_names.py

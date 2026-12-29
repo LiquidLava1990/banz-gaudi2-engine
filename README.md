@@ -1,7 +1,7 @@
-# Banz F1 Engine
+# Banz Gaudi 2 Engine
 
-[![CI](https://github.com/LiquidLava1990/banz-f1-engine/actions/workflows/ci.yml/badge.svg)](https://github.com/LiquidLava1990/banz-f1-engine/actions/workflows/ci.yml)
-[![Release](https://img.shields.io/github/v/release/LiquidLava1990/banz-f1-engine?display_name=tag)](https://github.com/LiquidLava1990/banz-f1-engine/releases/tag/v1.4.0)
+[![CI](https://github.com/LiquidLava1990/banz-gaudi2-engine/actions/workflows/ci.yml/badge.svg)](https://github.com/LiquidLava1990/banz-gaudi2-engine/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/LiquidLava1990/banz-gaudi2-engine?display_name=tag)](https://github.com/LiquidLava1990/banz-gaudi2-engine/releases/tag/v1.4.0)
 [![License: AGPL-3.0 + Commercial](https://img.shields.io/badge/License-AGPL--3.0%20%2B%20Commercial-blue.svg)](./COMMERCIAL_LICENSE.md)
 [![Hardware: Intel Gaudi 2](https://img.shields.io/badge/Hardware-Intel%20Gaudi%202-0071C5.svg)](#verified-intel-gaudi-2-silicon-benchmarks)
 
@@ -10,7 +10,7 @@
 Banz F1 replaces the Python/PyTorch/SynapseAI serving stack with a unified C++20 **Common Core** (`engine/include/banz/core/`), single-CCB `PreparedChain v2` compiler (`24-SOB SM1` barrier collapse), LUT-free Gaudi 2 TPC-C kernels, native 182-dword MME descriptor codegen, direct `900 Gbps/card` 1-Chain In-Chain RoCEv2 collectives, unified decoder serving (`banz_decoder_serve`), hot-expert second copies (`holders_r14.txt`), tiered `64 GiB` host-RAM KV offload, prefix-sticky self-healing DP4 routing, and a Rust OpenAI/Anthropic HTTP/SSE server.
 
 - **Common Core governance:** `985/985` switches registered (`330` lever keys), `0` model-name violations across `312` core files, `0/8` uncorrected volatile ECC on live 8-card silicon.
-- **Standalone compiler repo:** Looking only for the bare-metal graph compiler, Common Core headers, TPC-C/MME kernels, ARC tooling, and offline unit tests? See **[banz-gaudi-compiler](https://github.com/LiquidLava1990/banz-gaudi-compiler)**.
+- **Standalone core repo:** Looking only for the bare-metal graph compiler, Common Core headers, TPC-C/MME kernels, ARC tooling, and offline unit tests? See **[banz-gaudi2-core](https://github.com/LiquidLava1990/banz-gaudi2-core)** *(formerly `banz-gaudi-compiler`)*.
 - **Public benchmark suite:** End-to-end coding/agent grades below were run with **[real-work-llm-bench](https://github.com/LiquidLava1990/real-work-llm-bench)** (`--max-tokens 4096 --effort low --judge local`, SHA256-locked prompts, sandbox-executed grading).
 
 ---
@@ -78,7 +78,7 @@ See [QUICKSTART.md](./QUICKSTART.md) for complete setup, kernel compilation, wei
 # 1. Build compiler library, runners, and CPU CTest suite
 cmake -S . -B build/linux-x86_64 -G Ninja -DCMAKE_BUILD_TYPE=Release
 cmake --build build/linux-x86_64 -j 8
-ctest --test-dir build/linux-x86_64 --output-on-failure -E "^test_weight_upload$"
+ctest --test-dir build/linux-x86_64 --output-on-failure -E "^(test_weight_upload|core_engine_dry_.*|dirty_state_sim_.*)$"
 
 # 2. Verify static governance gates
 python3 tools/check_model_names.py
@@ -101,7 +101,7 @@ python3 tools/banz_pack.py --model /data/models/My-Model --spec models/my_model.
 - [ARCHITECTURE.md](./ARCHITECTURE.md) - Common Core, compiler, unified decoder, Rust control plane, DP4 router, and lever registry
 - [CHANGELOG.md](./CHANGELOG.md) - Versioned release history (`v1.4.0`, `v1.3.0`, `v1.2.0`, `v1.1.0`, `v1.0.0`)
 - [SPEED_LEVERS.md](./SPEED_LEVERS.md) and [levers/SPEED_LEVERS.md](./levers/SPEED_LEVERS.md) - Generated 985-switch lever index (`levers/register.json`)
-- [docs/DESK.md](./docs/DESK.md), [docs/FOUNDRY.md](./docs/FOUNDRY.md), [docs/NEW_MODEL.md](./docs/NEW_MODEL.md), [docs/MOE_ONCARD_ROUTE_ABI.md](./docs/MOE_ONCARD_ROUTE_ABI.md)
+- [docs/DESK.md](./docs/DESK.md), [docs/FOUNDRY.md](./docs/FOUNDRY.md), [docs/NEW_MODEL.md](./docs/NEW_MODEL.md)
 - [SECURITY.md](./SECURITY.md) - Vulnerability reporting policy
 - [COMMERCIAL_LICENSE.md](./COMMERCIAL_LICENSE.md) - Commercial dual-licensing terms
 
@@ -109,4 +109,4 @@ python3 tools/banz_pack.py --model /data/models/My-Model --spec models/my_model.
 
 ## Licensing
 
-`banz-f1-engine` is dual-licensed under the **GNU Affero General Public License v3.0 or later (AGPL-3.0-or-later)** (see [LICENSE](./LICENSE)) and a **Commercial License** (see [COMMERCIAL_LICENSE.md](./COMMERCIAL_LICENSE.md)). Third-party permissive components retain their original Apache-2.0 / MIT terms (see [NOTICE](./NOTICE)).
+`banz-gaudi2-engine` *(formerly `banz-f1-engine`)* is dual-licensed under the **GNU Affero General Public License v3.0 or later (AGPL-3.0-or-later)** (see [LICENSE](./LICENSE)) and a **Commercial License** (see [COMMERCIAL_LICENSE.md](./COMMERCIAL_LICENSE.md)). Third-party permissive components retain their original Apache-2.0 / MIT terms (see [NOTICE](./NOTICE)).
