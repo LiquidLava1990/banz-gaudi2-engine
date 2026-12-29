@@ -149,6 +149,11 @@ struct Side {
         const cs::TakeFn take = [&](uint64_t n) { return r.card.alloc(n, err); };
         check(cs::bucket_views(r.views, r.list_slice, 4u, take, 16u, b, err), "bucket views: " + err);
     }
+    ~Side() {
+        if constexpr (requires { r.meta_prep; }) {
+            if (r.meta_prep != nullptr) r.meta_prep->cancel();
+        }
+    }
     std::vector<int32_t> step(const std::vector<int32_t>& positions, bool defer = false, const std::vector<uint32_t>* tree = nullptr) {
         check(cs::write_batch_meta(r, b, positions, true, Rules{}, err, defer, tree), "tables: " + err);
         if (defer) check(cs::put_deferred_meta(r, b, true, positions.data(), positions.size(), err), "sent: " + err);
@@ -181,7 +186,9 @@ void session_tables() {
     check(same, "the card holds the same tables with and without");
     check(still, "the slab the running step reads is never written");
     check(ahead.r.meta_prep != nullptr && ahead.r.meta_prep->hits() > 100u, "steps were ready");
-    std::printf("[INFO] session: %llu of 400 steps had their tables ready\n", static_cast<unsigned long long>(ahead.r.meta_prep->hits()));
+    if (ahead.r.meta_prep != nullptr) {
+        std::printf("[INFO] session: %llu of 400 steps had their tables ready\n", static_cast<unsigned long long>(ahead.r.meta_prep->hits()));
+    }
 }
 
 // ---- parts run in a process of their own ----

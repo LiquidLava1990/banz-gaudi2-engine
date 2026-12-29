@@ -931,7 +931,7 @@ impl ModelSpec {
                     let max_draft_k = if drafter == DrafterKind::Mtp && native_mtp > 0 {
                         native_mtp
                     } else {
-                        max_target_k.unwrap_or_else(|| native_mtp.max(1))
+                        max_target_k.unwrap_or(native_mtp.max(1))
                     };
                     (
                         DecodeLoopMode::Speculative {

@@ -2009,7 +2009,7 @@ impl<P: Clone> EngineCore<P> {
                 return Err(error);
             }
             let cancelled = failure.is_none();
-            let result = failure.map_or_else(|| Ok(request.generated), Err);
+            let result = failure.map_or(Ok(request.generated), Err);
             complete_request_lease(&request.lease, result, cancelled);
             let idle = !self.has_work();
             if let Some(metrics) = &mut self.metrics {

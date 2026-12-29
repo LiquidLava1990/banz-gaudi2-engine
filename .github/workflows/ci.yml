@@ -21,7 +21,7 @@ jobs:
       - name: Install build toolchain
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends cmake ninja-build g++ python3 python3-pytest
+          sudo apt-get install -y --no-install-recommends cmake ninja-build g++ python3 python3-pytest python3-numpy python3-regex python3-jinja2
 
       - name: Run Common Core governance gates
         run: |
