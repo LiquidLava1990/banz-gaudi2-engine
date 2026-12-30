@@ -26,6 +26,7 @@
 // post-MME rescales into ONE 24-TPC batched Mode-2 launch per phase, and dispatches ONE batched async
 // temp-chain with 4-slot quad-SRAM Dual-MME overlap across tightly packed rows.
 
+#include "banz/core/experts/compact_ecb_patch.hpp"
 #include "banz/core/experts/hot_set.hpp"
 #include "banz/core/experts/unpack_kernel.hpp"
 #include "banz/core/experts/route_observer.hpp"
@@ -49,6 +50,118 @@ using ::banz::core::chain::ScopedTempChainPdmaWait;
 
 inline constexpr const char* kCompactMoeGatherFile = "banz_moe_mme_ops_bf16.o";
 
+// BANZ_CORE_MOE_ONCARD_ROUTE on 24 engines: the one launch of the contract (route_bucket.hpp) goes out as one chain of two
+// kernels, because one kernel with every stage has more code than a TPC launch may (64 KB). Contract, tables and stages:
+// kernels/tpc/core_moe_route_24tpc.h.
+inline constexpr const char* kRoute24CountFile = "core_moe_route_24tpc_part1.o";
+inline constexpr const char* kRoute24PackFile  = "core_moe_route_24tpc_part2.o";
+enum Route24Stage : uint32_t { kRoute24Hist = 0u, kRoute24Prefix = 1u, kRoute24Fused = 2u, kRoute24Pack = 3u };
+inline constexpr uint32_t kRoute24Members   = 24u;
+inline constexpr uint32_t kRoute24TopK      = 6u;
+inline constexpr uint32_t kRoute24WorkLines = 51u;
+// Buckets below it count and add up in one stage; from it on two stages are faster (24.8 against 25.7 us at 16 rows).
+inline constexpr uint32_t kRoute24SplitRows = 16u;
+inline constexpr uint64_t kRoute24WorkBytes = uint64_t(chain::kRouteBucketMaxExpert) * kRoute24WorkLines * 4u;
+
+struct Route24Parts {
+    chain::RouteBucketCode count{};         // part 1: counts and layout
+    chain::RouteBucketCode pack{};          // part 2: head, rows and pads
+    uint64_t               work_va = 0ULL;  // kRoute24WorkBytes between them
+};
+
+// Why the pair cannot run the contract's launch `one`; nullptr: it can.
+inline const char* route24_refusal(const ::ge::TpcLaunchParams& one, const Route24Parts& parts) noexcept {
+    if (parts.count.va == 0ULL || parts.pack.va == 0ULL) return "a kernel is not loaded";
+    if (parts.work_va == 0ULL || (parts.work_va & 0xFFULL) != 0ULL) return "no table between the kernels on a 256 byte boundary";
+    if (one.tensors.size() != 8u || one.srfs.size() != 8u) return "another contract";
+    const uint32_t top_k = one.srfs[1], experts = one.srfs[2], world = one.srfs[4];
+    if (top_k != kRoute24TopK) return "picks a row";
+    const bool known = (world == 1u && experts == 384u) || (world == 4u && experts == 96u);
+    return known ? nullptr : "experts a card";
+}
+
+// The chain for `one`: count and add up, then pack, each stage behind the one before. False (`ops` empty): refused.
+inline bool route24_chain(const ::ge::TpcLaunchParams& one, const Route24Parts& parts, std::vector<::ge::ChainOpSpec>& ops) {
+    ops.clear();
+    if (route24_refusal(one, parts) != nullptr) return false;
+    const uint32_t bucket_rows = one.tensors[0].dim_1_size;
+    const uint32_t line        = chain::route_bucket_line(one.srfs[2]);
+    const auto     add         = [&](const chain::RouteBucketCode& code, Route24Stage stage) {
+        ::ge::ChainOpSpec op{};
+        op.engine_group           = ::ge::kScalGroupTpc;
+        op.wait_before            = ops.empty() ? ::ge::ChainBarrierMode::kNone : ::ge::ChainBarrierMode::kWaitTpc;
+        op.tpc                    = one;
+        op.tpc.kernel_text_hbm_va = code.va;
+        op.tpc.code_hash          = code.hash;
+        op.tpc.small_vlm          = code.small_vlm;
+        ::banz::core::chain::put_grid(op.tpc, {kRoute24Members, 1u}, {1u, 1u});
+        // The weights move as bits: integer descriptors, as in this code's card runs.
+        op.tpc.tensors[1].tensor_config = one.tensors[0].tensor_config;
+        op.tpc.tensors[5].tensor_config = one.tensors[4].tensor_config;
+        op.tpc.tensors.push_back(::ge::make_tpc_tensor_2d(parts.work_va, ::ge::kTpcDtInt32, line, kRoute24WorkLines));
+        op.tpc.srfs.push_back(stage);
+        ops.push_back(std::move(op));
+    };
+    if (bucket_rows < kRoute24SplitRows) {
+        add(parts.count, kRoute24Fused);
+    } else {
+        add(parts.count, kRoute24Hist);
+        add(parts.count, kRoute24Prefix);
+    }
+    add(parts.pack, kRoute24Pack);
+    return true;
+}
+
+// The card as OncardRoute sees it: every call goes to `Card`, the route's launch as the chain above. A launch the pair
+// cannot take is not sent, and the host places the layer's rows.
+template <class Card>
+class Route24Card {
+public:
+    Route24Card& on(Card& dev) noexcept {
+        dev_ = &dev;
+        return *this;
+    }
+    // The memory between the kernels. False: without it, and nothing is launched.
+    bool open(const chain::RouteBucketCode& count, const chain::RouteBucketCode& pack, std::string& err) {
+        close();
+        work_  = dev_->alloc_hbm(kRoute24WorkBytes, &err);
+        parts_ = {count, pack, work_.valid() && work_.bytes >= kRoute24WorkBytes ? work_.dev_va : 0ULL};
+        if (count.va != 0ULL && pack.va != 0ULL && parts_.work_va != 0ULL && (parts_.work_va & 0xFFULL) == 0ULL) return true;
+        if (err.empty()) err = "no memory between its two kernels";
+        close();
+        return false;
+    }
+    void close() noexcept {
+        if (work_.valid() && dev_ != nullptr && dev_->is_open()) dev_->free_hbm(work_);
+        work_  = {};
+        parts_ = {};
+    }
+
+    bool launch_temp_chain_async(const std::vector<::ge::ChainOpSpec>& one, const ::ge::ChainBuildOptions& opts,
+                                 std::string* err, double timeout_ms) {
+        if (one.size() != 1u || !route24_chain(one[0].tpc, parts_, ops_)) return false;
+        return dev_->launch_temp_chain_async(ops_, opts, err, timeout_ms);
+    }
+    bool           is_open() const noexcept { return dev_->is_open(); }
+    ::ge::HbmAlloc alloc_hbm(uint64_t bytes, std::string* err) { return dev_->alloc_hbm(bytes, err); }
+    void           free_hbm(::ge::HbmAlloc& alloc) noexcept { dev_->free_hbm(alloc); }
+    void*          scratch_host_ptr() const noexcept { return dev_->scratch_host_ptr(); }
+    uint64_t       scratch_dev_va() const noexcept { return dev_->scratch_dev_va(); }
+    uint64_t       scratch_bytes() const noexcept { return dev_->scratch_bytes(); }
+    bool submit_pdma_async(::ge::SchedPdmaDir dir, uint64_t dst, uint64_t src, uint64_t bytes, uint64_t* at, std::string* err) {
+        return dev_->submit_pdma_async(dir, dst, src, bytes, at, err);
+    }
+    bool wait_pdma_cg(::ge::SchedPdmaDir dir, uint64_t at, double timeout_ms, std::string* err) {
+        return dev_->wait_pdma_cg(dir, at, timeout_ms, err);
+    }
+
+private:
+    Card*                          dev_ = nullptr;
+    ::ge::HbmAlloc                 work_{};
+    Route24Parts                   parts_{};
+    std::vector<::ge::ChainOpSpec> ops_;
+};
+
 struct CompactMoeCache {
     // The step's first layer whose real rows' router weights were not finite (BANZ_CORE_FINITE_GUARD); the
     // session resets it before a step and refuses the step at its end when it tripped.
@@ -68,7 +181,8 @@ struct CompactMoeCache {
     bool                                               gather_is_kperm = false;  // BANZ_DSV41_CM_SLUT_LU
     RoceFp32Kernel                                     mid_kernel{};
     CmMidKernelRef                                     mid_ref{};
-    RoceFp32Kernel                                     oncard_route_kernel{};
+    RoceFp32Kernel                                     oncard_count_kernel{};  // kRoute24CountFile
+    RoceFp32Kernel                                     oncard_pack_kernel{};   // kRoute24PackFile
     bool                                               mid_tried       = false;
     bool                                               mid_is_kperm    = false;  // BANZ_DSV41_CM_SLUT_LU
     bool                                               logged_active   = false;
@@ -84,7 +198,9 @@ struct CompactMoeCache {
     EplbRouter                                         eplb_router{};
     bool                                               holder_said = false;  // BANZ_CORE_HOLDER_LIST start line given
     Stage1Images<::ge::DirectScalCard>                 stage1_images{};  // BANZ_CORE_PATCHED_STAGE1
-    OncardRoute<::ge::DirectScalCard>                  oncard_route{};   // BANZ_CORE_MOE_ONCARD_ROUTE
+    CmEcbPatch<::ge::DirectScalCard>                   ecb_patch{};      // BANZ_CORE_CM_ECB_PATCH
+    Route24Card<::ge::DirectScalCard>                  oncard_card{};    // what oncard_route launches through
+    OncardRoute<Route24Card<::ge::DirectScalCard>>     oncard_route{};   // BANZ_CORE_MOE_ONCARD_ROUTE
     std::vector<uint8_t>                               h_stage1_resident;
     SlotPlanScratch                                    h_stage1_order{};
 
@@ -614,16 +730,31 @@ struct CompactMoeCache {
         if (rank == 0u) std::fprintf(stderr, "[INFO] cm_mid_ahead: fused mid runs %s\n", file);
     }
 
-    // BANZ_CORE_MOE_ONCARD_ROUTE=1: the kernel that places the routed rows on the card, once; with it the hot set keeps
-    // what the steps reuse (hot_decode.hpp). Without its file nothing changes but the one warning.
+    static chain::RouteBucketCode code_of(const RoceFp32Kernel& k) noexcept { return {k.dev_va(), k.code_hash, k.small_vlm}; }
+
+    // BANZ_CORE_MOE_ONCARD_ROUTE=1: the two kernels that place the routed rows on the card, once; with them the hot set
+    // keeps what the steps reuse (hot_decode.hpp). Without one of their files or the memory between them nothing changes
+    // but the one warning.
     void ensure_oncard_route(::ge::DirectScalCard& dev, const std::string& elfs_dir) {
         if (!moe_oncard_route_on()) return;
-        oncard_route.ensure(dev, [&](chain::RouteBucketCode& code, std::string& why) {
-            if (!load_roce_kernel_file(dev, elfs_dir, chain::kRouteBucketFile, oncard_route_kernel, why)) return false;
-            code = {oncard_route_kernel.dev_va(), oncard_route_kernel.code_hash, oncard_route_kernel.small_vlm};
+        oncard_route.ensure(oncard_card.on(dev), [&](chain::RouteBucketCode& code, std::string& why) {
+            const bool loaded = load_roce_kernel_file(dev, elfs_dir, kRoute24CountFile, oncard_count_kernel, why) &&
+                                load_roce_kernel_file(dev, elfs_dir, kRoute24PackFile, oncard_pack_kernel, why) &&
+                                oncard_card.open(code_of(oncard_count_kernel), code_of(oncard_pack_kernel), why);
+            if (!loaded) return free_oncard_kernels(dev), false;
+            code = code_of(oncard_count_kernel);
+            std::fprintf(stderr, "[INFO] moe_oncard_route: card %u runs %s (%zu B) and %s (%zu B)\n", dev.module_id(),
+                         kRoute24CountFile, static_cast<size_t>(oncard_count_kernel.raw_size), kRoute24PackFile,
+                         static_cast<size_t>(oncard_pack_kernel.raw_size));
             return true;
         });
         hot_fp8_cache.set_retention(oncard_route.ready());
+    }
+    void free_oncard_kernels(::ge::DirectScalCard& dev) noexcept {
+        for (RoceFp32Kernel* k : {&oncard_count_kernel, &oncard_pack_kernel}) {
+            if (k->text_alloc.valid() && dev.is_open()) dev.free_hbm(k->text_alloc);
+            *k = RoceFp32Kernel{};
+        }
     }
 
     // Heights of a layer's rows: 4 row runs only where the bucket is small.
@@ -674,7 +805,7 @@ struct CompactMoeCache {
         a.world       = pi.owner.world;
         a.cap         = lp.cap;
         a.heights     = tight_heights(pi, small_heights(lp, lp.rows, false));
-        (void)oncard_route.launch(dev, lid, a, default_chain_opts());
+        (void)oncard_route.launch(oncard_card.on(dev), lid, a, default_chain_opts());
     }
 
     // BANZ_DSV41_CM_SLUT_LU=1, at start: the first piece of this instance that is not the K-permuted set, as a
@@ -956,9 +1087,10 @@ struct CompactMoeCache {
 
     void clear(::ge::DirectScalCard& dev) noexcept {
         stage1_images.clear();
-        oncard_route.clear(dev);
-        if (oncard_route_kernel.text_alloc.valid() && dev.is_open()) dev.free_hbm(oncard_route_kernel.text_alloc);
-        oncard_route_kernel = RoceFp32Kernel{};
+        ecb_patch.clear();
+        oncard_route.clear(oncard_card.on(dev));
+        oncard_card.close();
+        free_oncard_kernels(dev);
         eplb_bank.clear();
         eplb_router.reset();
         holder_said = false;
@@ -1154,6 +1286,7 @@ struct CompactMoeCache {
             return pi.usable ? &pi : nullptr;
         }
         free_plan_chains(dev, pi);
+        ecb_patch.renew_plans();  // new matrix templates may stand where old ones stood
         pi.attempted = true;
         pi.epoch     = cur_epoch;
         fresh_notes.clear();
@@ -2141,6 +2274,7 @@ struct CompactMoeCache {
 
         const bool eplb_active_cfg = eplb_bank.is_registered() && !own.tp_sharded && own.world > 1u;
         if (eplb_active_cfg && lid == pi.first_layer_idx) note_holder_step(dev, rank, pi.layers.size());
+        if (lid == pi.first_layer_idx) ecb_patch.renew_plans();
 
         const CompactMoeLayerPlan* lp_ptr =
             (lid >= 0 && static_cast<size_t>(lid) < pi.layer_lut.size())
@@ -2289,9 +2423,10 @@ struct CompactMoeCache {
         bool card_tables = false;
         if (mc == nullptr && oncard_route.pending(lid)) {
             reset_host_buffers();
-            const auto got = oncard_route.take(dev, lid, h_tm_counts.data(), h_tm_plan, err);
-            if (got == OncardRoute<::ge::DirectScalCard>::Take::kFailed) return false;
-            card_tables = got == OncardRoute<::ge::DirectScalCard>::Take::kCard;
+            using Taken     = decltype(oncard_route)::Take;
+            const Taken got = oncard_route.take(oncard_card.on(dev), lid, h_tm_counts.data(), h_tm_plan, err);
+            if (got == Taken::kFailed) return false;
+            card_tables = got == Taken::kCard;
         } else if (mc == nullptr) {
             oncard_route.note_host();
         }
@@ -4258,6 +4393,18 @@ struct CompactMoeCache {
                     return stage1_images.launch(dev, key, h_tm_ops, tm_opts, can_async_h2d ? h2d_tgt : no_copy);
                 };
 
+                // The list just built from the template of its structure; false: compile it.
+                const bool use_ecb_patch =
+                    mc == nullptr && can_async_main && fast_temp_compile && cm_ecb_patch_on();
+                auto launch_from_template = [&](TightMChainPhase phase, uint32_t experts,
+                                                const ::ge::ChainBuildOptions& tm_opts) -> bool {
+                    const CmEcbSignature sig{cm_rows_bucket(total_rows, banz::kG2DefaultTpcCores), experts,
+                                             static_cast<uint8_t>(phase),
+                                             static_cast<uint8_t>((pi.use_fp8 ? 1u : 0u) | (can_rmw3op_layer ? 2u : 0u))};
+                    uint64_t no_copy = 0u;
+                    return ecb_patch.launch(dev, sig, h_tm_ops, tm_opts, can_async_h2d ? h2d_tgt : no_copy);
+                };
+
                 auto launch_built_range = [&](uint32_t r_beg, uint32_t r_end, TightMChainPhase phase,
                                               std::string& tm_err) -> bool {
                     auto tm_opts = default_chain_opts();
@@ -4267,7 +4414,8 @@ struct CompactMoeCache {
                     const auto t_launch = stage1_kept ? std::chrono::steady_clock::now()
                                                       : std::chrono::steady_clock::time_point{};
                     const bool from_image = stage1_kept && launch_stage1_image(phase, r_end, tm_opts);
-                    bool ok = from_image || submit_current_tm_ops(tm_opts, tm_err);
+                    bool ok = from_image || (use_ecb_patch && launch_from_template(phase, r_end - r_beg, tm_opts)) ||
+                              submit_current_tm_ops(tm_opts, tm_err);
                     if (stage1_kept && phase == TightMChainPhase::kGatherAndUpHead && ok && !from_image) {
                         stage1_images.note_compiled(dev, 1000.0 * pms(t_launch, std::chrono::steady_clock::now()));
                     }
@@ -4417,6 +4565,9 @@ struct CompactMoeCache {
 
                 auto pt4 = prof_on && rank == 0u ? std::chrono::steady_clock::now() : pt3;
                 if (prof_on && rank == 0u) p_chain += pms(pt3, pt4);
+                // The layer's chains are out: a structure asked for often enough gets its template while they run (its
+                // own time, not in chain=; the [STATS] line of the templates tells it).
+                if (use_ecb_patch) ecb_patch.prepare(dev);
                 finish_layer_epilogue();
                 return true;
             }

@@ -19,9 +19,32 @@ struct OwnedVA {
     }
 };
 
+// Window keys with the drafter's residual on them. A row stays until the window has moved 128 rows past it.
+class AdjustedWindow {
+    std::array<int32_t, 128> positions{};  // position + 1 of the row each place holds, 0 for none
+    std::vector<uint16_t> keys;            // 3 stages, 128 places, 512 channels, made with the first row
+
+public:
+    static constexpr size_t width = 512, stages = 3, row_keys = stages * width;
+    bool holds(int32_t p) const { return p >= 0 && positions[size_t(p) % 128] == p + 1; }
+    const uint16_t* at(unsigned stage, int32_t p) const {
+        return keys.data() + (stage * size_t(128) + size_t(p) % 128) * width;
+    }
+    void put(int32_t p, std::span<const uint16_t, row_keys> row) {
+        keys.resize(128 * row_keys);
+        for (size_t stage = 0; stage < stages; ++stage)
+            std::copy_n(row.data() + stage * width, width,
+                        keys.data() + (stage * 128 + size_t(p) % 128) * width);
+        positions[size_t(p) % 128] = p + 1;
+    }
+};
+
 template<class Device>
 class CommittedStore {
     static constexpr Bytes hidden = 5120 * 2, ring = 128 * 1024, list = 512 * 4;
+    static constexpr int32_t window = 128;
+    // A prompt may stage its whole last window, a verify step nine rows more.
+    static constexpr size_t most_staged = size_t(window) + 9;
     static constexpr Bytes limit_at = 5 * hidden + 2 * list;
     static constexpr Bytes phase_at = limit_at + 256, tokens_at = phase_at + 256;
     struct Row {
@@ -29,9 +52,16 @@ class CommittedStore {
         int32_t end;
         OwnedVA data, global, pages;
     };
+    // A kept row whose window keys still lack the residual, with the target's own keys as the last pin read them.
+    struct Unadjusted {
+        producer::Capture capture;
+        std::vector<uint16_t> raw;
+    };
     struct Slot {
         std::shared_ptr<const Row> live;
         std::map<int32_t, producer::Capture> staged;
+        std::map<int32_t, Unadjusted> owed;
+        AdjustedWindow adjusted;
     };
     struct Lease {
         OwnedVA slab;
@@ -42,7 +72,35 @@ class CommittedStore {
     const Bytes embed, head;
     const unsigned vocab;
 
+    // The captures of the kept rows move on to `owed`, those of refused rows are dropped.
+    static void keep_captures(Slot& s, int32_t end) {
+        for (auto& [p, capture] : s.staged)
+            if (p < end) s.owed.insert_or_assign(p, Unadjusted{std::move(capture), {}});
+        s.staged.clear();
+        s.owed.erase(s.owed.begin(), s.owed.lower_bound(end - window));
+    }
+    // `rows` holds one stage's window as the target wrote it. Rows before the newest one take their adjusted keys. One
+    // that is still owed them stays raw, with a copy for the residual. The graph itself adjusts the newest row.
+    static void adjust(Slot& s, unsigned stage, int32_t newest, std::vector<unsigned char>& rows) {
+        for (int32_t p = std::max(0, newest - window + 1); p < newest; ++p) {
+            auto* row = rows.data() + size_t(p % window) * 1024;
+            if (s.adjusted.holds(p)) {
+                std::memcpy(row, s.adjusted.at(stage, p), 1024);
+            } else if (const auto it = s.owed.find(p); it != s.owed.end()) {
+                it->second.raw.resize(AdjustedWindow::row_keys);
+                std::memcpy(it->second.raw.data() + stage * AdjustedWindow::width, row, 1024);
+            }
+        }
+    }
+
 public:
+    // One row the last pin of a chat left raw: what its residual is made from, and the keys to add it to.
+    struct Owed {
+        int32_t position{};
+        const producer::Capture* capture{};
+        const std::vector<uint16_t>* raw{};
+    };
+
     CommittedStore(Device& d, unsigned n, Bytes e, Bytes h, unsigned v)
         : dev(d), slots(n), embed(e), head(h), vocab(v) {}
 
@@ -51,8 +109,7 @@ public:
             return detail::fail(err, "invalid four-tap launch row");
         auto& pending = slots[slot].staged;
         pending.insert_or_assign(p, std::move(row));
-        // Only the last prefill row, or any of nine verify rows, can win.
-        while (pending.size() > 9) pending.erase(pending.begin());
+        while (pending.size() > most_staged) pending.erase(pending.begin());
         return true;
     }
     void reset(unsigned slot) {
@@ -110,13 +167,35 @@ public:
         OwnedVA global{dst.va+global_at,pages_at-global_at,dst.owner};
         OwnedVA pages{dst.va+pages_at,data.size()-pages_at,dst.owner};
         s.live = std::make_shared<Row>(Row{generation,end,std::move(dst),std::move(global),std::move(pages)});
-        s.staged.clear();
+        keep_captures(s, end);
+        return true;
+    }
+
+    // Rows of a pinned chat before its newest one that the gather still shows without the residual, oldest first.
+    std::vector<Owed> owed(const sp::Chat& c) const {
+        std::vector<Owed> out;
+        if (c.slot >= slots.size()) return out;
+        for (const auto& [p, row] : slots[c.slot].owed)
+            if (p < c.position - 1 && p >= c.position - window && row.raw.size() == AdjustedWindow::row_keys)
+                out.push_back({p, &row.capture, &row.raw});
+        return out;
+    }
+    // Takes the adjusted keys of one owed row, stage by stage. Later gathers show them.
+    bool settle(const sp::Chat& c, int32_t p, std::span<const uint16_t, AdjustedWindow::row_keys> keys,
+                std::string& err) {
+        if (c.slot >= slots.size()) return detail::fail(err, "invalid adjusted slot");
+        auto& s = slots[c.slot];
+        const auto row = s.owed.find(p);
+        if (row == s.owed.end() || p >= c.position - 1 || !s.live || s.live->generation != c.generation)
+            return detail::fail(err, "adjusted keys for a row that is not owed them");
+        s.adjusted.put(p, keys);
+        s.owed.erase(row);
         return true;
     }
 
     template<class Rank>
     bool pin(const Rank& r, std::span<const sp::Chat> chats, CommittedInputs& out,
-             std::shared_ptr<void>& lease, std::string& err) const {
+             std::shared_ptr<void>& lease, std::string& err) {
         if (lease || !embed || !head || (embed | head) % 2 || !vocab || vocab % 4 ||
             chats.empty() || chats.size() > 16)
             return detail::fail(err, "invalid committed pin");
@@ -170,9 +249,9 @@ public:
                 bool found = false;
                 for (const auto& kv : r.views.kv) {
                     if (kv.layer != int(37+j)) continue;
-                    if (found || kv.kv_row != 512 || kv.window != 128 || kv.ring < 136 ||
+                    if (found || kv.kv_row != 512 || kv.window != 128 || (kv.ring < 136) ||
                         c.slot >= kv.slots || !kv.cache_va || kv.cache_va % 2 ||
-                        kv.cache_va < r.pool_va || !r.slot_bytes || r.pool_bytes > UINT64_MAX-r.pool_va ||
+                        (kv.cache_va < r.pool_va) || !r.slot_bytes || r.pool_bytes > UINT64_MAX-r.pool_va ||
                         kv.cache_va-r.pool_va > r.slot_bytes ||
                         Bytes(kv.ring)*1024 > r.slot_bytes-(kv.cache_va-r.pool_va) ||
                         r.pool_bytes/r.slot_bytes <= c.slot)
@@ -189,6 +268,7 @@ public:
                     }
                 }
                 if (!found) return detail::fail(err, "missing live window");
+                adjust(slots[c.slot], j, c.position - 1, buf);
                 if (!dev.write(v.windows[j] + i*ring, buf.data(), ring, err)) return false;
             }
         }

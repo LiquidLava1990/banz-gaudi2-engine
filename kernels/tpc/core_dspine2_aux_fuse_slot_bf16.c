@@ -47,7 +47,7 @@ void main(tensor a,tensor b,tensor c,tensor d,tensor e,tensor out,DS_ARGS) {
             float64 y=DS_VEC(b,j,mode==4 ? 0 : r);
             if (mode==0) x=x*ds_sig(x)*ds_sig(y+DS_VEC(c,j,0));
             else if (mode==1) x=v_f32_add_b(x,y);
-            else if (mode==2) x+=y*ds_sig(DS_VEC(c,j,0));
+            else if (mode==2) x+=y*DS_VEC(c,j,0); // the trained gate is already linear
             else x=x*gain*y;
             DS_WRITE(out,j,r,x);
         }

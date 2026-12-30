@@ -12,7 +12,7 @@ DECL = re.compile(r"banz::spec::SuffixConfig\s+(\w+)\s*\{\s*\}"
                   r"|([\w.]+)\s*=\s*(?:S|SpecSwitches|::banz::core::serve::SpecSwitches)::parse_suffix_cfg\(")
 WANT = "{name}.child_index = banz::spec::suffix_child_index_from_env();"
 SHARED = re.compile(r"SpecSwitches spec_switches\(\) \{.*?\n\}", re.S)  # where the shared switches are read
-CALL = re.compile(r"spec\.emplace\([^;]*\bsv::spec_switches\(\)\)")
+CALL = re.compile(r"spec\.emplace\([^;]*\bsv::spec_switches\([^)]*\)\)")
 MODELS = {"banz_dsv41_": "DeepSeek", "banz_qwen4_": "Qwen4"}
 
 

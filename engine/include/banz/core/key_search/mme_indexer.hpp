@@ -1323,7 +1323,7 @@ struct MmeIndexerCache {
         cand_check::PickReport rep;
         for (const std::string& line : cand_check::layer_lines(lid, p.step, p.s_d, p.s_act, p.rows, want.data(),
                                                                got.data(), p.positions_va ? pos.data() : nullptr,
-                                                               p.reach, cand_check::kTopK, &rep)) {
+                                                               p.reach, cand_check::dsa_topk(), &rep)) {
             say_check(line, rank);
         }
         cand_check::dump_picks(lid, p.step, rank, rep);

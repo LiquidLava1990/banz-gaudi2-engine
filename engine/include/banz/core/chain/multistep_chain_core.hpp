@@ -134,11 +134,12 @@ public:
         return true;
     }
 
-    // Grants exactly one launch attempt. One flattened chain adds one CG unit.
-    [[nodiscard]] bool arm(Ticket t, std::uint64_t previous_target) noexcept {
-        if (t != ticket_ || phase_ != Phase::building || cursor_ != count_ ||
-            previous_target == std::numeric_limits<std::uint64_t>::max()) return false;
-        target_ = previous_target + 1;
+    // Grants exactly one launch attempt. One flattened chain adds one CG unit; chains
+    // batched under one doorbell keep a barrier each and add one unit each (`units`).
+    [[nodiscard]] bool arm(Ticket t, std::uint64_t previous_target, std::uint64_t units = 1) noexcept {
+        if (t != ticket_ || phase_ != Phase::building || cursor_ != count_ || !units ||
+            previous_target > std::numeric_limits<std::uint64_t>::max() - units) return false;
+        target_ = previous_target + units;
         phase_ = Phase::armed;
         return true;
     }

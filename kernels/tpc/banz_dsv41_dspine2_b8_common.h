@@ -99,7 +99,7 @@ static inline float scale_at(tensor t,int x,int y,int cols){
 
 #define LD(t,x,y) convert_bfloat128_to_float128(v_bf16_ld_tnsr_b((int5){x,y},t),SW_LINEAR)
 #define PACK(x) convert_float128_to_bfloat128((x),SW_LINEAR|SW_RHNE)
-#if GROUP==1 || GROUP==2 || GROUP==5
+#if GROUP!=3 && GROUP!=4
 static inline float64 exp64(float64 a){
     float64 safe=v_f32_max_b(a,-87.0f);
     int64 n=v_convert_f32_to_i32_b(safe*1.44269504089f-0.5f,SW_RZ);
@@ -113,6 +113,12 @@ static inline float64 inv64(float64 d){
     float64 y=as_float64((uint64)0x7ef127eaU-as_uint64(d));
     LOOP(v,4) y+=y*(1.0f-d*y);
     return y;
+}
+#endif
+#if PART(0)
+static inline float64 silu64(float64 x){
+    float64 u=exp64(v_f32_sel_grt_f32_b(x,0.0f,-x,x));
+    return x*v_f32_sel_less_f32_b(x,0.0f,u,(float64)1.0f)*inv64(1.0f+u);
 }
 #endif
 #if GROUP!=4
@@ -178,7 +184,9 @@ static inline void dot_box(tensor src,tensor mat,tensor dst,int box){
     float64 acc=ordered((float64)0,lo+hi);
     v_f32_st_tnsr_partial((int5){z,r},dst,acc,0,0);
 }
-static inline void hc_pre(tensor x,tensor base,tensor dots,tensor scale,tensor out,tensor hc,int r){
+// A sublayer reads the streams through the mix of the sublayer before it (`carried`) and leaves its own mix in `own`
+// for the next one. Its own mix only shapes the state handed to the bridge, in hc_post.
+static inline void hc_pre(tensor x,tensor base,tensor dots,tensor scale,tensor out,tensor hc,tensor carried,tensor own,int r){
     float ms=F(dots,24,r);
     float rms=rsq(ms*(1.0f/20480.0f)+1.e-20f);
     LOOP(z,24){
@@ -202,6 +210,7 @@ static inline void hc_pre(tensor x,tensor base,tensor dots,tensor scale,tensor o
         LOOP(z,4) coeff[q+z*step]*=div;
     }
     LOOP(z,24) PI(hc,z,r,(int)raw32(coeff[z]));
+    LOOP(z,4){PF(own,z,r,coeff[z]);coeff[z]=F(carried,z,r);}
     // Cache the rounded mix once. The next launch consumes it only after
     // this row's ordered norm is complete. Reuse the dead first HC dot.
     float64 sum=0;
@@ -258,7 +267,7 @@ static inline void hc_post(tensor x,tensor hc,tensor part,tensor out,tensor stat
     if(attn) v_bf16_st_tnsr((int5){u,r},state,PACK(v));
 }
 #endif
-#if GROUP==5
+#if GROUP==5 || PART(1)
 static LOCAL float scratch[512];
 // Angle reduction by doubling avoids a loss of precision at long positions.
 static inline void rotate(int pos,int inverse,int offset){
@@ -302,6 +311,108 @@ static inline void insert_score(int id,float score,int cap){
         scores[at]=scores[at-1];ids[at]=ids[at-1];--at;
     }
     scores[at]=score;ids[at]=id;
+}
+// The best scores of a row of matrix engine logits, in two launches. Phase 45 finds the cut, the highest score that at
+// least `want` ids reach, and marks every id that reaches it. Phase 46 writes the marked ids, lowest id first, and at the
+// cut itself only as many as still fit: an exact tie goes to the smaller id, as in insert_score. The TP merge sorts.
+//
+// Marks: 16 ids a word. A store covers 1024 ids, word 16*q+v holding quarter q of its vector v. Two words follow
+// the last store of a row: the cut, and how many ids may be taken at the cut.
+#define MARKS(span) ((((span)+1023)>>10)<<6)
+
+// Order of the finite scores as unsigned words from 1 up, both zeros equal. Everything else is 0.
+static inline uint64 score_key(float64 x){
+    uint64 bits=as_uint64(x+(float64)0.0f);
+    uint64 flip=as_uint64(as_int64(bits)>>31)|0x80000000u;
+    return v_u32_sel_less_u32_b(bits&0x7fffffffu,0x7f800000u,bits^flip,(uint64)0u);
+}
+// Ids outside the prefix list hold all ones in `keep`: their score becomes a NaN, which has no order.
+static inline uint64 key_at(tensor logits,tensor keep,int prefix,int u,int source){
+    float64 x=v_f32_ld_tnsr_b((int5){u,source},logits);
+    if(prefix) x=as_float64(as_uint64(x)|as_uint64(v_i32_ld_tnsr_b((int5){u,0},keep)));
+    return score_key(x);
+}
+// Each lane gets the sum of its 16 lanes.
+static inline float64 sum_quarter(float64 x){
+    float64 part[4];
+    #pragma clang loop unroll(full)
+    for(int v=0;v<4;++v)
+        part[v]=v_f32_shuffle_b(x,(uchar256)(128+2*v),0,x)+v_f32_shuffle_b(x,(uchar256)(129+2*v),0,x);
+    float64 sum=(part[0]+part[1])+(part[2]+part[3]);
+    return sum+v_f32_mov_group_b(sum,0xffffffffu,SWAP_PAIR,sum);
+}
+// Each lane gets the sum of all 64. Exact for the counts here, which stay below 2^24.
+static inline uint64 total(uint64 count){
+    float64 sum=sum_quarter(v_convert_i32_to_f32_b(as_int64(count)));
+    sum+=v_f32_mov_dual_group_all_b(sum,0xffffffffu,1,0,3,2,MkWrA(3,3,3,3),sum);
+    sum+=v_f32_mov_dual_group_all_b(sum,0xffffffffu,2,3,0,1,MkWrA(3,3,3,3),sum);
+    return as_uint64(v_convert_f32_to_i32_b(sum,SW_RZ));
+}
+// The highest key that at least `want` ids reach, two bits a pass, or 1 where the row has fewer finite scores.
+static inline uint64 find_cut(tensor logits,tensor keep,int prefix,int source,int want,int span){
+    uint64 cut=0u,one=1u,none=0u,need=(U)want;
+    ROLL for(int shift=30;shift>=0;shift-=2){
+        uint64 c1=cut+(1u<<shift),c2=cut+(2u<<shift),c3=cut+(3u<<shift);
+        uint64 n1=0u,n2=0u,n3=0u;
+        // Four vectors an iteration fill the latency gaps of one another.
+        #pragma clang loop unroll_count(4)
+        for(int u=0;u<span;u+=64){
+            uint64 key=key_at(logits,keep,prefix,u,source);
+            n1+=v_u32_sel_less_u32_b(key,c1,none,one);
+            n2+=v_u32_sel_less_u32_b(key,c2,none,one);
+            n3+=v_u32_sel_less_u32_b(key,c3,none,one);
+        }
+        cut=v_u32_sel_less_u32_b(total(n1),need,cut,c1);
+        cut=v_u32_sel_less_u32_b(total(n2),need,cut,c2);
+        cut=v_u32_sel_less_u32_b(total(n3),need,cut,c3);
+    }
+    return v_u32_sel_less_u32_b(cut,one,one,cut);
+}
+static inline void head_scan(tensor logits,tensor marks,tensor keep,int prefix,int source,int row,int want,int span){
+    // A constant flag in each copy keeps the branch out of the counting loop.
+    uint64 cut=prefix?find_cut(logits,keep,1,source,want,span):find_cut(logits,keep,0,source,want,span);
+    uint64 lane=read_lane_id_4b_b(),above=0u,one=1u,none=0u;
+    int64 slot=as_int64(lane&15u);
+    float64 bit=as_float64(((lane&15u)+127u)<<23);
+    ROLL for(int base=0;base<span;base+=1024){
+        int64 words=0;
+        ROLL for(int v=0;v<16;++v){
+            int u=base+64*v;
+            if(u>=span) break;
+            uint64 key=key_at(logits,keep,prefix,u,source);
+            above+=v_u32_sel_less_u32_b(cut,key,one,none);
+            int64 marked=v_convert_f32_to_i32_b(sum_quarter(v_f32_sel_geq_u32_b(key,cut,bit,(float64)0.0f)),SW_RZ);
+            words=v_i32_sel_eq_i32_b(slot,(int64)v,marked,words);
+        }
+        v_i32_st_tnsr((int5){base>>4,row},marks,words);
+    }
+    uint64 tail=v_u32_sel_eq_u32_b(lane,none,cut,(uint64)(U)want-total(above));
+    v_i32_st_tnsr_partial((int5){MARKS(span),row},marks,as_int64(tail),1,0);
+}
+static inline U scalar_key(float x){
+    U bits=raw32(x);
+    if((bits&0x7fffffffU)==0) bits=0;
+    return !valid(x)?0U:(bits>>31)?~bits:bits|0x80000000U;
+}
+static inline void head_pick(tensor logits,tensor marks,tensor out,int source,int row,int want,int span,int first){
+    U cut=(U)I(marks,MARKS(span),row);
+    int ties=I(marks,MARKS(span)+1,row),used=0;
+    ROLL for(int base=0;base<span;base+=16){
+        U left=(U)I(marks,((base>>10)<<6)+(((base>>4)&3)<<4)+((base>>6)&15),row);
+        while(left && used<want){
+            U low=left&(0U-left);
+            int z=base+(int)(raw32((float)(int)low)>>23)-127;
+            left^=low;
+            float score=F(logits,z,source);
+            if(scalar_key(score)==cut){
+                if(ties<=0) continue;
+                --ties;
+            }
+            PI(out,2*used,row,first+z);PI(out,2*used+1,row,(int)raw32(score));
+            ++used;
+        }
+    }
+    ROLL for(int z=used;z<want;++z){PI(out,2*z,row,-1);PI(out,2*z+1,row,(int)raw32(EMPTY));}
 }
 #endif
 #if GROUP<=3
@@ -363,6 +474,8 @@ void W44_MAIN(ROWARGS,SRFS){
                 bfloat128 v=v_bf16_ld_tnsr_b((int5){u,r},a);
                 LOOP(z,4) v_bf16_st_tnsr((int5){z*H+u,r},c,v);
             }
+            // The first sublayer has none before it: it reads stream 0 as it is.
+            LOOP(z,4) PF(d,z,r,z?0.0f:1.0f);
         }
         if(phase==4){
             int pos=I(b,0,r);
@@ -374,6 +487,14 @@ void W44_MAIN(ROWARGS,SRFS){
         }
         if(phase==5 && I(b,0,r)>0) copy_b(a,r,c,(r*3+stage)*128+((I(b,0,r)-1)&127),512);
         if(phase==11){LOOP(u,128){float v=B(a,u,r);PB(b,u,r,v*sig(v)*B(b,u,r));}}
+        if(phase==43){
+            // The slot contexts' low rank half is 7 slots by 128 channels, activated in place.
+            ROLL for(int u=0;u<896;u+=128){
+                float128 v=LD(a,u,r);
+                v.v1=silu64(v.v1);v.v2=silu64(v.v2);
+                v_bf16_st_tnsr((int5){u,r},a,PACK(v));
+            }
+        }
         if(phase==12){
             float gain=F(b,hop,0);
             ROLL for(int u=0;u<H;u+=128){
@@ -405,10 +526,11 @@ void W44_MAIN(ROWARGS,SRFS){
             }
         }
         if(phase==21){
+            float mix[4];
+            LOOP(z,4) mix[z]=F(c,z,r);
             ROLL for(int u=0;u<H;u+=128){
                 float128 v;v.v1=0;v.v2=0;
-                LOOP(z,4){float128 x=LD(a,z*H+u,r);v.v1+=x.v1;v.v2+=x.v2;}
-                v.v1*=.25f;v.v2*=.25f;
+                LOOP(z,4){float128 x=LD(a,z*H+u,r);v.v1+=mix[z]*x.v1;v.v2+=mix[z]*x.v2;}
                 v_bf16_st_tnsr((int5){u,r},b,PACK(v));
             }
         }
@@ -445,7 +567,7 @@ void W44_MAIN(ROWARGS,SRFS){
 
 #if PART(1) || PART(2)
         if(phase==29) dot_box(a,b,c,r);
-        if(phase==30) hc_pre(a,b,c,d,e,f,r);
+        if(phase==30) hc_pre(a,b,c,d,e,f,g,h,r);
         if(phase==41) hc_scale(a,b,c,r);
 #endif
 #if PART(1)
@@ -524,6 +646,33 @@ void W44_MAIN(ROWARGS,SRFS){
             LOOP(v,8) v_f32_st_tnsr((int5){512*q+64*v,row},f,num[v]*gain);
         }
         if(phase==10) hc_post(a,b,c,d,e,f,r,1);
+        if(phase==44){
+            // Positions for 16 query heads and the KV row. A query head keeps the scale its up projection gave it: the
+            // published attention normalizes the low rank query and the KV, never the heads.
+            int row=0,q=r;
+            while(q>=17){q-=17;++row;}
+            if(q<16){LOOP(u,64) scratch[448+u]=B(a,q*512+448+u,row);}
+            else{
+                float sum=0;
+                LOOP(u,512){
+                    float v=B(b,u,row);
+                    if(u>=448) scratch[u]=v;
+                    sum+=v*v;
+                }
+                float gain=rsq(sum*.001953125f+1.e-20f);
+                ROLL for(int u=0;u<448;u+=128){
+                    float128 v=LD(b,u,row),weight=LD(d,u,0);
+                    v.v1=v.v1*gain*weight.v1;v.v2=v.v2*gain*weight.v2;
+                    if(u==384) v_bf16_st_tnsr_partial((int5){u,row},b,PACK(v),63,0);
+                    else v_bf16_st_tnsr((int5){u,row},b,PACK(v));
+                }
+                ROLL for(int u=448;u<512;++u) scratch[u]=RN(scratch[u]*gain*B(d,u,0));
+            }
+            rotate(I(c,row&7,row>>3),0,0);
+            ROLL for(int u=448;u<512;++u){
+                if(q<16) PB(a,q*512+u,row,scratch[u]);else PB(b,u,row,scratch[u]);
+            }
+        }
 #endif
 #if PART(2)
         if(phase==40){
@@ -594,6 +743,13 @@ void W44_MAIN(ROWARGS,SRFS){
                 lane+=5;if(lane>=24) lane-=24;
             }
             point(save,256);
+        }
+        if(phase==45||phase==46){
+            // Matrix engine logits. The prefix rows of a chat are its first seven slots, the head rows all eight.
+            int want=extra&0xffff,prefix=extra>>16,source=r,span=vocab>>2;
+            if(prefix){int z=r;while(z>=7){z-=7;++source;}}
+            if(phase==45) head_scan(a,b,c,prefix,source,r,want,span);
+            else head_pick(a,b,c,source,r,want,span,rank*span);
         }
         if(phase==37){
             int prefix=extra==13,tail=extra==26;

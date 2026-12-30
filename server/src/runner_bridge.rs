@@ -6428,11 +6428,11 @@ for raw in sys.stdin:
         let script = r#"
 import json, sys
 print(json.dumps({"event": "ready", "model": "mock"}), flush=True)
-print(json.dumps({"event": "step_rerun", "reruns": 2, "refused_twice": 0}), flush=True)
-print(json.dumps({"event": "step_rerun", "reruns": 1, "refused_twice": 1}), flush=True)
 for raw in sys.stdin:
     msg = json.loads(raw.strip() or "{}")
     if msg.get("cmd") == "ping":
+        print(json.dumps({"event": "step_rerun", "reruns": 2, "refused_twice": 0}), flush=True)
+        print(json.dumps({"event": "step_rerun", "reruns": 1, "refused_twice": 1}), flush=True)
         print(json.dumps({"event": "pong", "seq": msg.get("seq", 0)}), flush=True)
     elif msg.get("cmd") == "shutdown":
         sys.exit(0)

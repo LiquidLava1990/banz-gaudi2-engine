@@ -205,6 +205,22 @@ inline std::string report(int32_t lid, uint64_t step, uint32_t s_d, uint32_t s_a
 constexpr uint16_t kNegInfBf16 = 0xFF80u;
 constexpr uint32_t kTopK       = 512u;
 
+// The keys a switch's text asks the indexer to keep a row, exactly "256" or "384". Unset or any other text: kTopK, the
+// model's own count, and nothing changes.
+inline uint32_t dsa_topk_of(const char* text) noexcept {
+    if (text != nullptr && std::strcmp(text, "256") == 0) return 256u;
+    if (text != nullptr && std::strcmp(text, "384") == 0) return 384u;
+    return kTopK;
+}
+// The keys the indexer of this program keeps a row. The session that makes its graphs for fewer keys says so with
+// use_dsa_topk, once, while the program starts; a program without one keeps kTopK.
+inline uint32_t& dsa_topk_slot() noexcept {
+    static uint32_t keys = kTopK;
+    return keys;
+}
+inline uint32_t dsa_topk() noexcept { return dsa_topk_slot(); }
+inline uint32_t use_dsa_topk(const char* text) noexcept { return dsa_topk_slot() = dsa_topk_of(text); }
+
 // Rank key of the select order: NaN above +inf, then value (ordered() puts -0 and +0 both at 0x8000).
 inline uint32_t select_key(uint16_t b) noexcept { return is_nan(b) ? 0x10000u : ordered(b); }
 

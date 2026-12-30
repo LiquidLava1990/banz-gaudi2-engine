@@ -393,6 +393,158 @@ inline uint64_t hot_fp8_slot_bytes(uint32_t hidden, uint32_t inter) noexcept {
     return 3ULL * detail::align_up_256(uint64_t(hidden) * uint64_t(inter));
 }
 
+// ---- Skewed slots (BANZ_CORE_HOT_SKEW_ALLOC=1, the choice in hot_decode.hpp) ----
+
+// What the skewed set leaves free: the chat guard, which counts the free floor (hot_budget::card), or without one the
+// reserve of even slots plus that floor. Never under the floor.
+inline uint64_t hot_skew_reserve_bytes(bool is_auto, uint64_t chat_guard) noexcept {
+    if (chat_guard == 0u) return hot_fp8_reserve_bytes(false, is_auto, 0u) + hot_budget::kSkewFreeFloor;
+    return std::max(chat_guard, hot_budget::kSkewFreeFloor);
+}
+
+// Slots the budget pays for (auto: no budget but the reserve), at most kHotSkewMaxPerLayer in every layer.
+inline uint32_t hot_skew_most_slots(uint32_t budget_mib, uint64_t slot_bytes, size_t n_layers, uint32_t n_local) noexcept {
+    if (slot_bytes == 0u) return 0u;
+    const uint64_t cap = static_cast<uint64_t>(n_layers) * std::min(kHotSkewMaxPerLayer, n_local);
+    if (budget_mib == kHotExpertFp8BudgetAuto) return static_cast<uint32_t>(cap);
+    return static_cast<uint32_t>(std::min(cap, uint64_t(budget_mib) * hot_budget::kMiB / slot_bytes));
+}
+
+// Places at most `most` slots in one slab while `reserve` bytes are held, so the card had that much left beside them.
+// Returns the slots placed; 0 with the reason in `why` and nothing held.
+template <class Dev>
+inline uint32_t hot_skew_place(Dev& dev, uint64_t reserve, uint64_t slot_bytes, uint32_t most, ::ge::HbmAlloc& slab,
+                               std::string& why) {
+    if (slot_bytes == 0u || most == 0u) return (why = "the budget is under one slot", 0u);
+    ::ge::HbmAlloc guard = dev.alloc_hbm(reserve, nullptr);
+    if (!guard.valid()) return (why = "insufficient HBM headroom: " + hot_budget::gib(reserve) + " must stay free", 0u);
+    uint32_t lo = 0u;
+    uint32_t hi = most;
+    while (lo < hi) {
+        const uint32_t mid   = lo + (hi - lo + 1u) / 2u;
+        ::ge::HbmAlloc probe = dev.alloc_hbm(mid * slot_bytes, nullptr);
+        if (probe.valid()) {
+            dev.free_hbm(probe);
+            lo = mid;
+        } else {
+            hi = mid - 1u;
+        }
+    }
+    if (lo > 0u) slab = dev.alloc_hbm(lo * slot_bytes, nullptr);
+    dev.free_hbm(guard);
+    if (slab.valid()) return lo;
+    return (why = "no slot fits beside the " + hot_budget::gib(reserve) + " that must stay free", 0u);
+}
+
+// The list of busy experts (BANZ_CORE_HOLDER_LIST, hottest first in a layer) as this card's order: [layer][local expert],
+// larger is busier, 0 for an expert the list does not name.
+inline std::vector<std::vector<uint32_t>> hot_skew_prior(const HolderTable& t, const std::vector<HotFp8LayerState>& layers,
+                                                         uint32_t rank, uint32_t n_local) {
+    const HolderList&                  hl = t.list;
+    std::vector<std::vector<uint32_t>> prior(layers.size(), std::vector<uint32_t>(n_local, 0u));
+    if (hl.cards == 0u || rank >= hl.cards || t.n_local != n_local) return prior;
+    for (size_t li = 0u; li < layers.size(); ++li) {
+        const int32_t lid = layers[li].layer_idx;
+        if (lid < 0 || static_cast<uint32_t>(lid) >= hl.layers) continue;
+        const uint32_t end = hl.layer_begin[static_cast<size_t>(lid) + 1u];
+        for (uint32_t i = hl.layer_begin[static_cast<size_t>(lid)]; i < end; ++i) {
+            const uint32_t expert = hl.entries[i].expert;
+            if (expert % hl.cards == rank && expert / hl.cards < n_local) prior[li][expert / hl.cards] = end - i;
+        }
+    }
+    return prior;
+}
+
+struct HotSkewPool {
+    uint32_t                           total = 0u;
+    std::vector<HotFp8ExpertSlot>      free;   // slots no layer holds
+    std::vector<std::vector<uint32_t>> prior;  // hot_skew_prior, empty without a list
+};
+
+// Cuts the slab into free slots, the lowest address given out first.
+inline void hot_skew_cut(HotSkewPool& pool, uint64_t slab_va, uint32_t slots, uint64_t mat_bytes) {
+    pool.total = slots;
+    pool.free.clear();
+    for (uint32_t s = slots; s-- > 0u;) {
+        const uint64_t base = slab_va + uint64_t(s) * 3ULL * mat_bytes;
+        pool.free.push_back(HotFp8ExpertSlot{-1, base, base + mat_bytes, base + 2ULL * mat_bytes});
+    }
+}
+
+// Takes slot `slot` out of the layer. The layer's last slot moves to its place, so this runs before any copy is queued.
+inline HotFp8ExpertSlot hot_skew_take(HotFp8LayerState& st, uint32_t slot) noexcept {
+    hot_fp8_unmap_slot(st, slot);
+    const HotFp8ExpertSlot out  = st.slots[slot];
+    const HotFp8ExpertSlot last = st.slots.back();
+    st.slots.pop_back();
+    if (slot < st.slots.size()) {
+        st.slots[slot] = last;
+        if (last.local_e >= 0) st.slot_of_expert[static_cast<size_t>(last.local_e)] = static_cast<int16_t>(slot);
+    }
+    return out;
+}
+
+// Slots a failed copy left empty go back to the pool.
+inline void hot_skew_reclaim(std::vector<HotFp8LayerState>& layers, HotSkewPool& pool) {
+    for (HotFp8LayerState& st : layers) {
+        for (uint32_t s = static_cast<uint32_t>(st.slots.size()); s-- > 0u;) {
+            if (st.slots[s].local_e < 0) pool.free.push_back(hot_skew_take(st, s));
+        }
+    }
+}
+
+// hot_fp8_refill_layers for skewed slots: every slot that changes hands leaves its old layer first, then joins the new
+// one empty and is copied and published by HotFp8Refill. After a failed chain the rest stays empty (cold path).
+template <class Launch>
+inline HotFp8RefillResult hot_skew_refill_layers(std::vector<HotFp8LayerState>& layers, HotSkewPool& pool,
+                                                 const CompactMoePlanIndex& pi, uint32_t n_local, bool decode,
+                                                 Launch& launch) {
+    hot_skew_reclaim(layers, pool);
+    std::vector<HotSkewLayer> views(layers.size());
+    for (size_t li = 0u; li < layers.size(); ++li) {
+        const HotFp8LayerState& st = layers[li];
+        if (pi.layers.find(st.layer_idx) == pi.layers.end() || st.hit_counts.size() < n_local ||
+            st.slot_of_expert.size() < n_local) {
+            continue;
+        }
+        const uint32_t* prior = li < pool.prior.size() ? pool.prior[li].data() : nullptr;
+        views[li]             = HotSkewLayer{hot_fp8_scores(st, decode), prior, st.slot_of_expert.data()};
+    }
+    const std::vector<HotSkewMove> moves =
+        hot_skew_moves(views, n_local, pool.total, static_cast<uint32_t>(pool.free.size()));
+    for (const HotSkewMove& m : moves) {
+        if (!m.evicts) continue;
+        HotFp8LayerState& st = layers[m.from.layer];
+        pool.free.push_back(hot_skew_take(st, static_cast<uint32_t>(st.slot_of_expert[m.from.expert])));
+    }
+    std::vector<uint32_t> slot_at;
+    for (const HotSkewMove& m : moves) {
+        std::vector<HotFp8ExpertSlot>& slots = layers[m.to.layer].slots;
+        slot_at.push_back(static_cast<uint32_t>(slots.size()));
+        slots.push_back(pool.free.back());
+        pool.free.pop_back();
+    }
+    HotFp8Refill<Launch> refill(launch);
+    bool                 ok = true;
+    for (size_t i = 0u; ok && i < moves.size(); ++i) {
+        HotFp8LayerState& st = layers[moves[i].to.layer];
+        ok = refill.add(st, pi.layers.find(st.layer_idx)->second, slot_at[i], moves[i].to.expert);
+    }
+    if (ok) (void)refill.flush();
+    HotFp8RefillResult r = refill.result();
+    if (!r.ok) r.dropped = static_cast<uint32_t>(moves.size()) - r.published;
+    return r;
+}
+
+// "0:3 1:5 2:9 ...": how many layers hold how many slots.
+inline std::string hot_skew_spread(const std::vector<HotFp8LayerState>& layers) {
+    std::array<uint32_t, kHotSkewMaxPerLayer + 1u> n{};
+    for (const HotFp8LayerState& st : layers) ++n[std::min<size_t>(st.slots.size(), kHotSkewMaxPerLayer)];
+    std::string out;
+    for (size_t k = 0u; k < n.size(); ++k) out += (k > 0u ? " " : "") + std::to_string(k) + ":" + std::to_string(n[k]);
+    return out;
+}
+
 class HotExpertFp8Cache {
 public:
     static constexpr uint64_t kRefreshIntervalSteps = 4096ULL;
@@ -517,7 +669,9 @@ public:
         chat_floor_tokens_ = floor_tokens;
     }
     // What the auto hot set leaves free under it (the chat guard, else auto's 4 GiB): what later parts must keep too.
-    uint64_t kept_free() const noexcept { return hot_fp8_reserve_bytes(false, true, chat_guard_); }
+    uint64_t kept_free() const noexcept {
+        return skewed_ ? hot_skew_reserve_bytes(true, chat_guard_) : hot_fp8_reserve_bytes(false, true, chat_guard_);
+    }
     uint64_t chat_floor_tokens() const noexcept { return chat_floor_tokens_; }
 
     // Why this card runs without the hot slots it was asked for, once it has tried to place them; empty: it has them, was
@@ -545,8 +699,16 @@ public:
         last_refresh_    = 0ULL;
         populated_slots_ = 0ULL;
         refill_stats_    = HotFp8RefillStats{};
+        skewed_          = false;
+        skew_pool_       = HotSkewPool{};
         layers_.clear();
         layer_idx_lut_.fill(-1);
+    }
+
+    // Slots shared between the layers by use (BANZ_CORE_HOT_SKEW_ALLOC=1); k_per_layer() is then their mean.
+    bool     skewed() const noexcept { return skewed_; }
+    uint32_t total_slots() const noexcept {
+        return skewed_ ? skew_pool_.total : static_cast<uint32_t>(layers_.size()) * k_per_layer_;
     }
 
     bool ensure_initialized(::ge::DirectScalCard& dev,
@@ -687,6 +849,7 @@ public:
         const bool     is_auto   = (budget_mib == kHotExpertFp8BudgetAuto);
         const uint64_t per_k_b   = exp_bytes * static_cast<uint64_t>(n_layers);
         if (per_k_b == 0ULL) return false;
+        if (!is_mtp && skew_asked(rank)) return ensure_skewed(dev, pi, hidden, inter, rank, world, budget_mib, err);
 
         uint32_t eff_budget_mib = 0u;
         uint32_t k_max          = 0u;
@@ -848,6 +1011,48 @@ public:
         return true;
     }
 
+    // ensure_initialized with skewed slots, once a call: `Dev` is the card, or a stand in for host tests.
+    template <class Dev>
+    bool ensure_skewed(Dev& dev, const CompactMoePlanIndex& pi, uint32_t hidden, uint32_t inter, uint32_t rank,
+                       uint32_t world, uint32_t budget_mib, std::string* err) {
+        if (initialized_ || pi.layers.empty() || pi.n_local == 0u || hidden == 0u || inter == 0u) return active();
+        init_attempted_           = true;
+        const bool     is_auto    = budget_mib == kHotExpertFp8BudgetAuto;
+        const uint64_t slot_bytes = hot_fp8_slot_bytes(hidden, inter);
+        const uint64_t reserve    = hot_skew_reserve_bytes(is_auto, chat_guard_);
+        const uint32_t most       = hot_skew_most_slots(budget_mib, slot_bytes, pi.layers.size(), pi.n_local);
+        const uint32_t slots      = hot_skew_place(dev, reserve, slot_bytes, most, slab_, refused_);
+        if (slots == 0u) {
+            if (rank == 0u) std::fprintf(stderr, "[WARN] hot_expert_fp8_cache: skewed slots off: %s\n", refused_.c_str());
+            if (err != nullptr) *err = refused_;
+            return false;
+        }
+        slab_bytes_  = slots * slot_bytes;
+        n_local_     = pi.n_local;
+        hidden_      = hidden;
+        inter_       = inter;
+        k_per_layer_ = std::max<uint32_t>(1u, slots / static_cast<uint32_t>(pi.layers.size()));
+        skewed_      = true;
+        index_layers(pi);
+        hot_skew_cut(skew_pool_, slab_.dev_va, slots, slot_bytes / 3ULL);
+        load_skew_prior(rank, world);
+        initialized_ = true;
+        if (rank == 0u) {
+            std::fprintf(stderr,
+                         "[INFO] hot_expert_fp8_cache: enabled (skewed, budget=%s, alloc=%.1f MiB, reserve=%.2f GiB, %u "
+                         "slots over %zu layers, 0 to %u a layer, list order %s, warmup=%u steps)\n",
+                         is_auto ? "auto" : (std::to_string(budget_mib) + " MiB").c_str(),
+                         static_cast<double>(slab_bytes_) / (1024.0 * 1024.0),
+                         static_cast<double>(reserve) / (1024.0 * 1024.0 * 1024.0), slots, layers_.size(),
+                         kHotSkewMaxPerLayer, skew_pool_.prior.empty() ? "off" : "on", hot_expert_fp8_warmup_steps());
+        }
+        std::string perr;
+        if (hot_expert_fp8_warmup_steps() == 0u && !refresh_all_layers(dev, pi, true, rank, &perr) && rank == 0u) {
+            std::fprintf(stderr, "[WARN] compact_moe: hot_fp8 boot prefill failed (%s)\n", perr.c_str());
+        }
+        return true;
+    }
+
     inline const HotFp8LayerState* layer_state(int32_t lid) const noexcept {
         if (!active() || lid < 0 || static_cast<size_t>(lid) >= layer_idx_lut_.size()) {
             return nullptr;
@@ -866,7 +1071,9 @@ public:
         }
         if (local_e >= st->slot_of_expert.size()) return nullptr;
         const int16_t slot_idx = st->slot_of_expert[local_e];
-        return (slot_idx >= 0) ? &st->slots[static_cast<size_t>(slot_idx)] : nullptr;
+        return (slot_idx >= 0 && static_cast<size_t>(slot_idx) < st->slots.size())
+                   ? &st->slots[static_cast<size_t>(slot_idx)]
+                   : nullptr;
     }
 
     inline const HotFp8ExpertSlot* lookup(int32_t lid, uint32_t local_e) const noexcept {
@@ -891,7 +1098,7 @@ public:
             if (!using_external_) {
                 if (local_e >= st->slot_of_expert.size()) return false;
                 const int16_t slot_idx = st->slot_of_expert[local_e];
-                if (slot_idx >= 0) {
+                if (slot_idx >= 0 && static_cast<size_t>(slot_idx) < st->slots.size()) {
                     out = st->slots[static_cast<size_t>(slot_idx)];
                     return true;
                 }
@@ -955,6 +1162,13 @@ public:
             }
             return true;
         }
+        return refresh_if_due(dev, pi, rank, err);
+    }
+
+    // The refresh of this cache's own slots where one is due.
+    template <class Dev>
+    bool refresh_if_due(Dev& dev, const CompactMoePlanIndex& pi, uint32_t rank, std::string* err) {
+        if (!initialized_ || using_external_) return true;
         const uint32_t warmup = hot_expert_fp8_warmup_steps();
         if (warmup == 0u && populated_slots_ > 0ULL &&
             (steps_recorded_ < last_refresh_ + refresh_interval())) {
@@ -977,6 +1191,48 @@ public:
     uint32_t decode_interval() const noexcept { return retain_ ? retain_interval_ : cm_hot_decode_interval(); }
 
 private:
+    // Skewed slots need the per layer choice: with one choice for all layers their mean is what counts.
+    static bool skew_asked(uint32_t rank) {
+        if (!hot_budget::skew_on()) return false;
+        if (compact_moe_hot_per_layer_on()) return true;
+        if (rank == 0u) {
+            std::fprintf(stderr, "[WARN] %s=1 needs the hot choice a layer (COMPACT_MOE_HOT_PER_LAYER=1); even slots stay\n",
+                         hot_budget::kEnvSkew);
+        }
+        return false;
+    }
+
+    // Every layer of the plan in order, with no slots yet.
+    void index_layers(const CompactMoePlanIndex& pi) {
+        std::vector<int32_t> lids;
+        lids.reserve(pi.layers.size());
+        for (const auto& kv : pi.layers) lids.push_back(kv.first);
+        std::sort(lids.begin(), lids.end());
+        layer_idx_lut_.fill(-1);
+        layers_.clear();
+        layers_.resize(lids.size());
+        for (size_t li = 0u; li < lids.size(); ++li) {
+            HotFp8LayerState& st = layers_[li];
+            st.layer_idx         = lids[li];
+            st.slot_of_expert.assign(n_local_, static_cast<int16_t>(-1));
+            st.hit_counts.assign(n_local_, 0ULL);
+            st.decode_score.assign(n_local_, 0ULL);
+            if (st.layer_idx >= 0 && static_cast<size_t>(st.layer_idx) < layer_idx_lut_.size()) {
+                layer_idx_lut_[static_cast<size_t>(st.layer_idx)] = static_cast<int32_t>(li);
+            }
+        }
+    }
+
+    // The order of BANZ_CORE_HOLDER_LIST where it is loaded for this expert set.
+    void load_skew_prior(uint32_t rank, uint32_t world) {
+        HolderState state = HolderState::kOff;
+        std::string why;
+        const auto  table = world > 1u ? shared_holder_table(static_cast<uint32_t>(layers_.size()), n_local_ * world,
+                                                             world, state, why)
+                                       : nullptr;
+        if (table != nullptr) skew_pool_.prior = hot_skew_prior(*table, layers_, rank, n_local_);
+    }
+
     uint64_t refresh_interval() const noexcept { return hot_refresh_interval(decode_interval(), kRefreshIntervalSteps); }
 
     void halve_decode_scores() noexcept {
@@ -988,7 +1244,8 @@ private:
 
     // Copies the chosen experts into their slots (hot_fp8_refill_layers): a slot is published only after the chain
     // copying it completed; a failed chain leaves its slots empty, is counted and fails the refresh.
-    bool refresh_all_layers(::ge::DirectScalCard& dev,
+    template <class Dev>
+    bool refresh_all_layers(Dev& dev,
                             const CompactMoePlanIndex& pi,
                             bool force_fill_empty,
                             uint32_t rank,
@@ -1007,7 +1264,8 @@ private:
         // Step presence when BANZ_DSV41_CM_HOT_DECODE is on; the initial fill keeps the warmup's token counts.
         const bool decode = decode_interval() != 0u && !force_fill_empty;
         const HotFp8RefillResult r =
-            hot_fp8_refill_layers(layers_, pi, n_local_, k_per_layer_, force_fill_empty, decode, launch);
+            skewed_ ? hot_skew_refill_layers(layers_, skew_pool_, pi, n_local_, decode, launch)
+                    : hot_fp8_refill_layers(layers_, pi, n_local_, k_per_layer_, force_fill_empty, decode, launch);
         populated_slots_ = hot_fp8_populated(layers_);
         refill_stats_.note(r);
         if (!r.ok) {
@@ -1025,9 +1283,9 @@ private:
             const double ms =
                 std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
             std::fprintf(stderr,
-                         "[INFO] hot_expert_fp8_cache: populated %u expert slots (%llu/%u active) in %.1f ms\n",
-                         r.published, static_cast<unsigned long long>(populated_slots_),
-                         static_cast<unsigned>(layers_.size() * k_per_layer_), ms);
+                         "[INFO] hot_expert_fp8_cache: populated %u expert slots (%llu/%u active) in %.1f ms%s\n",
+                         r.published, static_cast<unsigned long long>(populated_slots_), total_slots(), ms,
+                         skewed_ ? (", layers by slots " + hot_skew_spread(layers_)).c_str() : "");
         }
         return true;
     }
@@ -1051,6 +1309,8 @@ private:
     uint64_t                      chat_floor_tokens_ = 0ULL;
     bool                          retain_          = false;
     uint32_t                      retain_interval_ = 0u;
+    bool                          skewed_          = false;
+    HotSkewPool                   skew_pool_;
     std::vector<HotFp8LayerState> layers_;
     std::array<int32_t, 128>      layer_idx_lut_{};
 };

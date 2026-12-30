@@ -462,13 +462,27 @@ inline bool mme_attn_fp8_pv_on() noexcept {
     return on;
 }
 
-// Column-scaled V_f8 defaults on with FP8 PV. Set "0" for legacy per-token k_scale absorption.
-// Accuracy depends on the data and kernel build. Verify against the reference on device.
+// Column scaled FP8 PV (V_f8 with one scale a head dimension) needs three things of the kernels: merge mode 4, which
+// makes V_f8 and v_gscale from the K tile, the softmax flag kDsaSmFlagFp8PvCols and the merge flag kPfFlagColScale. The
+// kernels in kernels/src have none of them. Mode 4 returns at once, and the softmax refuses the unknown flag and leaves P
+// and ml unwritten, so PV multiplies what the last chain left in SRAM. Set this to true together with such kernels only.
+inline constexpr bool kMmeAttnColScaleKernels = false;
+
+// The column scale choice for a switch value: opt in with exactly "1", and only where the kernels have it. Without it
+// FP8 PV takes the K tile's row scales into P, which the live softmax does.
+inline constexpr bool mme_attn_colscale_choice(bool fp8_pv, const char* env, bool kernels_have_it) noexcept {
+    return fp8_pv && kernels_have_it && env != nullptr && env[0] == '1' && env[1] == '\0';
+}
+
 inline bool mme_attn_fp8_pv_colscale_on() noexcept {
     static const bool on = []() noexcept {
-        if (!mme_attn_fp8_pv_on()) return false;
-        const char* v = std::getenv("BANZ_DSV41_MME_ATTN_FP8_PV_COLSCALE");
-        return v == nullptr || v[0] != '0';
+        const char* v  = std::getenv("BANZ_DSV41_MME_ATTN_FP8_PV_COLSCALE");
+        const bool  pv = mme_attn_fp8_pv_on();
+        if (mme_attn_colscale_choice(pv, v, true) && !kMmeAttnColScaleKernels) {
+            std::fprintf(stderr, "[WARN] MME_ATTN_FP8_PV_COLSCALE=1 refused: the merge kernel has no mode 4 and the "
+                                 "softmax kernel no column scale flag; FP8 PV uses the row scales of the key tile\n");
+        }
+        return mme_attn_colscale_choice(pv, v, kMmeAttnColScaleKernels);
     }();
     return on;
 }
@@ -1269,9 +1283,9 @@ struct MmeAttnCache {
     //   Quad-bank KS4 paired-wave (avail >= 30.1 MiB, BANZ_DSV41_MME_ATTN_KS4=1): +5.0 MiB (K[3] + S[3], halves I-cache flushes)
     //   Per bank b in {0, 1}: K (1.0 MiB), S (4.0 MiB), P (2.0 MiB), O (2.0 MiB), ml (16 KiB)
     //   Shared accumulators:  O_acc (2.0 MiB), ml_acc (8 KiB)
-    //   Optional fused FP8 extension (BANZ_DSV41_MME_ATTN_FP8=1; direct FP32 MME outputs, P_f8 aliases sram_p_va):
-    //     3-bank KS FP8 (+3.02 MiB): Q_f8[3] (1.5 MiB), q_sc[3] (12 KiB), K_f8[3] (1.5 MiB), k_sc[3] (12 KiB)
-    //     2-bank fallback (+2.02 MiB): Q_f8[2] (1.0 MiB), q_sc[2] (8 KiB), K_f8[2] (1.0 MiB), k_sc[2] (8 KiB)
+    //   Optional fused FP8 chains (BANZ_DSV41_MME_ATTN_FP8=1; direct FP32 MME outputs) use none of these banks: they have
+    //   whole layouts of their own (MmeAttnFp8SramPlan, P_f8 in its own region) from the same base. A layer runs one chain
+    //   kind or the other, so the two never hold live data at once.
     uint64_t sram_k_va[4]     = {0ULL, 0ULL, 0ULL, 0ULL};
     uint64_t sram_s_va[4]     = {0ULL, 0ULL, 0ULL, 0ULL};
     uint64_t sram_p_va[2]     = {0ULL, 0ULL};
@@ -2098,8 +2112,7 @@ struct MmeAttnCache {
         return true;
     }
 
-    // Opt-in fused FP8 E4M3 layouts (BANZ_DSV41_MME_ATTN_FP8=1), aliasing the first slot so the BF16 banks stay
-    // intact, for bq<=64 and bq=128 with dual-bank O[0..1]. Off when the BF16 to FP8 kernel does not load.
+    // Opt-in fused FP8 E4M3 layouts (BANZ_DSV41_MME_ATTN_FP8=1). Off when the BF16 to FP8 kernel does not load.
     template <class Driver>
     void lay_out_fp8(::ge::DirectScalCard& dev, Driver& d, const std::string& elfs_dir, const SramSpan& sp) {
         std::string fp8_err;
@@ -2108,6 +2121,12 @@ struct MmeAttnCache {
             std::fprintf(stderr, "[WARN] mme_attn: FP8 Q converter unavailable, using BF16: %s\n", fp8_err.c_str());
             return;
         }
+        plan_fp8_layouts(sp);
+    }
+
+    // The FP8 layouts the switches ask for, in the window the BF16 banks also use (never both in one chain), for bq<=64
+    // and bq=128 with dual-bank O[0..1]. Needs no card, so a test can plan and build what a server would.
+    void plan_fp8_layouts(const SramSpan& sp) noexcept {
         const bool want_ks3 = mme_attn_ks3_on();
         const bool want_pv  = mme_attn_fp8_pv_on();
         const bool want_col = mme_attn_fp8_pv_colscale_on();
@@ -5995,7 +6014,7 @@ struct MmeAttnCache {
             if (!needs_bt || first_bt_q >= eff_rows) all_comp_dense = false;
         }
         // Dynamic deep-context query chunking: when rows >= 256 and max_kv_len >= deep_kv_min (default 3072),
-        // switch from bq=128 (M=2048, 2-bank) to deep_bq=64 (M=1024, 4-bank KS4) — or explicit deep_bq —
+        // switch from bq=128 (M=2048, 2-bank) to deep_bq=64 (M=1024, 4-bank KS4) - or explicit deep_bq -
         // to shrink sparse KV query-union bloat by ~36% while engaging 4-bank KS4 paired waves.
         if (pi.deep_usable && lp.rows >= 256u && mme_attn_bq_override() == 0u &&
             max_kv_len >= static_cast<int32_t>(mme_attn_deep_kv_min())) {

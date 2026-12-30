@@ -1,12 +1,13 @@
 // SPDX-License-Identifier: Apache-2.0
 // The start of a drafter whose stages guess the next tokens (MTP), any model: how its switches read, the walk policy they
 // give, the refusal of a step tree its compressor cannot follow, and the tokens a draft block is fed. The model names its
-// switches (PolicySwitches) and gives its noise token. Host logic only. Header only, no switch.
+// switches (PolicySwitches) and gives its noise token. Host logic only. Header only, no switch of its own.
 #pragma once
 
 #include "banz/core/drafts/direct_chain_tree.hpp"
 #include "banz/core/drafts/dspine2_sidecar.hpp"
 #include "banz/core/drafts/draft_policy.hpp"
+#include "banz/core/drafts/dspark_branch_tree.hpp"
 #include "banz/core/drafts/pair_walk.hpp"
 #include "banz/core/switch_rows.hpp"
 
@@ -127,6 +128,22 @@ inline std::optional<direct_chain::Tree> direct_chain_plan(const Proposal& propo
     for (unsigned i = 0; i < n; ++i)
         if (proposal.nodes[i].depth != tree->depth(i)) return {};
     return tree;
+}
+
+// BANZ_CORE_DIRECT_CHAIN_TREE=1: a batch's drafter rows as proposals for verify_direct_chain, a tree where the budget and
+// the rows' chances pay for one, else a chain as long as the step's rows are worth (dspark_branch_tree.hpp). Empty with
+// the switch off: the caller keeps its linear proposals. A chat with none (sampled, or a plan the direct chain's own check
+// refuses) keeps its own.
+inline std::vector<std::optional<DraftTree>> dspark_proposals(std::span<const dspark::ChatRows> chats, const dspark::Load& load,
+                                                              bool on = direct_chain::enabled()) {
+    std::vector<std::optional<DraftTree>> out;
+    for (const std::optional<dspark::BranchPlan>& plan : dspark::plan_batch(chats, load, on)) {
+        std::optional<DraftTree> tree;
+        if (plan) tree = dspark::to_proposal(*plan);
+        if (tree && !direct_chain_plan(*tree)) tree.reset();
+        out.push_back(std::move(tree));
+    }
+    return out;
 }
 
 // A step tree feeds physical row slots to a compressor pool and moves only window rows after the accept, so a kept branch

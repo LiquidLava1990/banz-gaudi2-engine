@@ -44,6 +44,7 @@
 #include "banz_dsv41_dense_fp8.hpp"
 #include "banz/core/key_search/wide_rank.hpp"
 #include "banz_dsv41_direct_decode.hpp"
+#include "banz_dsv41_multistep.hpp"
 #include "banz/core/direct/overflow_latch.hpp"
 #include "banz/core/direct/step_hooks.hpp"
 #include "banz/core/attention/dd_mme_attn.hpp"
@@ -130,6 +131,8 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <bit>
+#include <charconv>
 #include <chrono>
 #include <concepts>
 #include <condition_variable>
@@ -139,7 +142,9 @@
 #include <cstring>
 #include <deque>
 #include <filesystem>
+#include <fstream>
 #include <functional>
+#include <iterator>
 #include <limits>
 #include <map>
 #include <memory>
@@ -148,6 +153,7 @@
 #include <thread>
 #if defined(__linux__)
 #include <sys/mman.h>
+#include <unistd.h>
 #endif
 #if defined(__x86_64__) || defined(_M_X64) || defined(__i386__) || defined(_M_IX86)
 #include <immintrin.h>
@@ -269,7 +275,8 @@ using namespace ::banz::core::session;  // the core's session parts (runtime_ses
 constexpr uint32_t kWindow   = 128u; // window list entries of every sink layer (the 1214's window)
 constexpr uint32_t kTailRows = 18u;  // compressor tail rows a chat slot at least (B12 INTERFACE.md section 3)
 constexpr uint32_t kTailAlign = 4u;  // tail rows round up to the largest pooling ratio of the 1214 family
-constexpr uint32_t kTopK     = 512u; // the indexer's top-k: a list past it needs the indexer
+// The indexer's top-k (512 unless BANZ_DSV41_DSA_TOPK says 256 or 384): a list past it needs the indexer.
+inline const uint32_t kTopK  = ::banz::core::key_search::cand_check::use_dsa_topk(std::getenv("BANZ_DSV41_DSA_TOPK"));
 constexpr uint32_t kPrefillChunk    = 32u;                             // default prefill chunk rows when unset
 constexpr uint32_t kMaxPrefillChunk = banz::kPaddedRowBuckets.back();  // largest padded row bucket (128)
 constexpr size_t   kSeqMetaBytes     = 16u;    // a sink layer's seq_meta (dw::compressed_seq_meta: 4 int32)
@@ -282,6 +289,114 @@ constexpr size_t   kSeqMetaBytes     = 16u;    // a sink layer's seq_meta (dw::c
 //               buckets (2,544 records each instead of 37,024 and 52,384) and on 24 and 32 when
 //               BANZ_DSV41_MAX_BATCH_BUCKET allows them.
 enum class Kernels : uint8_t { UnpackSram, Rgemv, Hybrid };
+
+// ---- BANZ_DSV41_DSA_TOPK=256 or 384: the spec the graphs compile from ----
+// The select launches, the short lists and the list widths all follow topk_tokens of the spec file, so a smaller top-k is
+// a copy of that file in memory with this one number changed. At 512 the graphs read the model's own file, as before.
+namespace dsa_spec {
+
+// Sets topk_tokens of a spec's text to `keys`; refused unless the text names it once, with the model's own count.
+inline bool set_topk(std::string& text, uint32_t keys, std::string& err) {
+    static constexpr std::string_view kKey = "\"topk_tokens\"";
+    const std::string own = std::to_string(::banz::core::key_search::cand_check::kTopK);
+    const size_t      at  = text.find(kKey);
+    if (at == std::string::npos || text.find(kKey, at + 1u) != std::string::npos) {
+        return (err = "the spec does not name topk_tokens exactly once", false);
+    }
+    const size_t from = text.find_first_not_of(" \t\r\n:", at + kKey.size());
+    const size_t to   = from == std::string::npos ? from : text.find_first_not_of("0123456789", from);
+    if (to == std::string::npos || text.compare(from, to - from, own) != 0) {
+        return (err = "the spec's topk_tokens is not " + own, false);
+    }
+    text.replace(from, to - from, std::to_string(keys));
+    return true;
+}
+
+// `text` as a file of this process alone, there until the process ends; "" when the system gives none.
+inline std::string memory_file(const std::string& text) {
+    const int fd = ::memfd_create("banz_dsa_spec", MFD_CLOEXEC);
+    if (fd < 0) return {};
+    for (size_t done = 0u; done < text.size();) {
+        const ssize_t n = ::write(fd, text.data() + done, text.size() - done);
+        if (n <= 0) return (::close(fd), std::string{});
+        done += static_cast<size_t>(n);
+    }
+    return "/proc/self/fd/" + std::to_string(fd);
+}
+
+struct File {
+    std::string path;  // empty: refused, `err` says why
+    std::string err;
+};
+
+inline File make_file(const std::string& spec_path, uint32_t keys) {
+    std::ifstream in(spec_path, std::ios::binary);
+    std::string   text((std::istreambuf_iterator<char>(in)), {}), err;
+    if (!in.is_open() || text.empty()) return {{}, "BANZ_DSV41_DSA_TOPK: cannot read " + spec_path};
+    if (!set_topk(text, keys, err)) return {{}, "BANZ_DSV41_DSA_TOPK: " + err};
+    File out{memory_file(text), {}};
+    if (out.path.empty()) out.err = "BANZ_DSV41_DSA_TOPK: no memory file for the spec";
+    return out;
+}
+
+// The file the graphs of the spec at `spec_path` compile from: itself at the model's own top-k, else its one copy,
+// made at the first call.
+inline File file_of(const std::string& spec_path) {
+    if (kTopK == ::banz::core::key_search::cand_check::kTopK) return {spec_path, {}};
+    static std::mutex                  lock;
+    static std::map<std::string, File> made;
+    const std::lock_guard<std::mutex>  hold(lock);
+    const auto                         it = made.find(spec_path);
+    return it != made.end() ? it->second : made.emplace(spec_path, make_file(spec_path, kTopK)).first->second;
+}
+
+}  // namespace dsa_spec
+
+// ---- BANZ_DSV41_MOE_TAIL_PRUNE_CUMPROB, BANZ_DSV41_MOE_MIN_TOPK: tail pruning of the expert router's picks ----
+// Off by default. On, banz_dsv4_router_prune_f32 runs behind the router of every layer the compact expert loop takes: a
+// row's trailing picks go (id -1, weight 0) once the ones before them hold `cumprob` of its weight, never below
+// `min_topk` picks, and the rest are scaled up to the row's routed scale. The loop skips negative ids.
+namespace tail_prune {
+
+inline constexpr const char* kFile = "banz_dsv4_router_prune_f32.o";
+
+struct Rule {
+    float    cumprob  = 0.0f;  // 0: off
+    uint32_t min_topk = 4u;
+    bool     on() const noexcept { return cumprob > 0.0f; }
+};
+
+// cumprob: a plain decimal from 0.85 to 0.99, else off. min_topk: one digit from 2 to 6, else 4.
+inline Rule rule_of(const char* cumprob, const char* min_topk) noexcept {
+    Rule rule;
+    if (min_topk != nullptr && min_topk[0] >= '2' && min_topk[0] <= '6' && min_topk[1] == '\0') {
+        rule.min_topk = static_cast<uint32_t>(min_topk[0] - '0');
+    }
+    if (cumprob == nullptr) return rule;
+    const char* const end = cumprob + std::strlen(cumprob);
+    double            v   = 0.0;
+    const auto        got = std::from_chars(cumprob, end, v, std::chars_format::fixed);
+    if (got.ec == std::errc{} && got.ptr == end && v >= 0.85 && v <= 0.99) rule.cumprob = static_cast<float>(v);
+    return rule;
+}
+inline const Rule& rule() noexcept {
+    static const Rule r = rule_of(std::getenv("BANZ_DSV41_MOE_TAIL_PRUNE_CUMPROB"), std::getenv("BANZ_DSV41_MOE_MIN_TOPK"));
+    return r;
+}
+
+// The launch over a layer's picks, ids I32 and weights FP32 [top_k, rows], in place.
+inline ::ge::TpcLaunchParams launch_of(const dw::RoceFp32Kernel& kernel, uint64_t ids_va, uint64_t w_va, uint32_t top_k,
+                                       uint32_t rows, const Rule& rule) {
+    ::ge::TpcLaunchParams p{};
+    ::banz::core::chain::put_kernel(p, kernel);
+    ::banz::core::chain::put_grid(p, {rows, 1u}, {std::max(1u, (rows + banz::kG2DefaultTpcCores - 1u) / banz::kG2DefaultTpcCores), 1u});
+    p.tensors = {::ge::make_tpc_tensor_2d(ids_va, ::ge::kTpcDtInt32, top_k, rows),
+                 ::ge::make_tpc_tensor_2d(w_va, ::ge::kTpcDtFp32, top_k, rows)};
+    p.srfs    = {std::bit_cast<uint32_t>(rule.cumprob), rule.min_topk};
+    return p;
+}
+
+}  // namespace tail_prune
 
 inline const char* kernels_name(Kernels k) {
     return k == Kernels::Rgemv ? "rgemv" : k == Kernels::Hybrid ? "hybrid" : "unpack_sram";
@@ -846,8 +961,8 @@ struct EngramRows {
 using EngramCrew = cs::RowCrew<EngramRows>;
 
 struct Rank {
-    static constexpr cs::ChatSpec kChat{kWindow, ge::kDsv41KvBlockTokens, kTailRows, kTailAlign, kTopK, kSeqMetaBytes,
-                                        prefix_stops::kDenseOnly};
+    static inline const cs::ChatSpec kChat{kWindow, ge::kDsv41KvBlockTokens, kTailRows, kTailAlign, kTopK, kSeqMetaBytes,
+                                           prefix_stops::kDenseOnly};
     using TableWrite = dw::TableWrite;
     static constexpr cs::FeedSpec   kFeed{kPrefillChunk, {1u, 14u}, "ffn_allreduce"};  // the two engram layers
     static constexpr cs::HeadSpec   kHead{-2, "final_norm", "lm_head_sram_shortlist"};
@@ -973,6 +1088,7 @@ struct Rank {
     dw::ActiveIdxCache                    active_idx;   // cached active-slot indexer prepared launches
     std::shared_ptr<const ::banz::core::experts::GuestRecords> guests;  // this card's second copies (find_guests)
     dw::CompactMoeCache                   compact_moe;  // cached bucketed compact MoE MME chains (prefill)
+    multistep::LiveLane<::ge::DirectScalCard, dw::Dsv41KsobAllReduce> flat;  // BANZ_CORE_MULTISTEP_CHAIN: a step's kept chains under one doorbell
     dw::DirectDecodeEngine                direct_decode;      // opt-in unbroken-chain Direct-SCAL decode (BANZ_DSV41_DIRECT_DECODE=1)
     cs::DdShortMlaDispatch*               short_mla = nullptr; // scoped to a synchronous, opted-in step
     DirectDecodeLiveRuntime               direct_decode_live; // Gaudi 2 live Direct-Decode kernels, workspace & PCIe mailbox
@@ -1002,6 +1118,7 @@ struct Rank {
     dw::RoceFp32Kernel                    steer_kern;
     dw::RoceFp32Kernel                    steer_stage_kern;       // direct decode: the stage kernel's steered build
     ::ge::HbmAlloc                        steer_buf;
+    dw::RoceFp32Kernel                    tail_prune_kern;        // BANZ_DSV41_MOE_TAIL_PRUNE_CUMPROB; off: not loaded
     TapWbBuf                              tap_wb{kTapMean};                 // NUMA-local WB-cached THP host D2H tap staging
     Inputs                                cached_batch_in;        // persistent StepIn buffers (zero mmap/munmap churn)
     Inputs                                cached_leg_in;          // the same of a launch's later legs (BANZ_CORE_LADDER_ROWS)
@@ -1030,7 +1147,7 @@ inline banz::StepExecutor::RecordPass suffix_pass(int32_t first) {
 // The driver options of the rank's plan of `rows` launch rows (its kernels by bucket_kernels).
 inline dw::DriverOptions options(const Rank& r, const ge::SramWindow& sram, uint32_t rows = 1u) {
     dw::DriverOptions o;
-    o.spec_path  = r.cfg->spec_path;
+    o.spec_path  = dsa_spec::file_of(r.cfg->spec_path).path;  // launch_shape refused an empty one
     o.world      = r.cfg->world;
     o.rank       = r.rank;
     o.rows       = rows;
@@ -1270,6 +1387,7 @@ inline const std::vector<uint32_t>& tight_rows(const Rank& r);
 // The rank's launch shape from the environment: its kernels (kernels_from_env), its largest row bucket
 // (max_batch_bucket) and its prefill chunk (prefill_chunk), at most that bucket: a chunk fills a launch of its own.
 inline bool launch_shape(Rank& r, std::string& err) {
+    if (const dsa_spec::File spec = dsa_spec::file_of(r.cfg->spec_path); spec.path.empty()) return (err = spec.err, false);
     if (!prefill_chunk(r.chunk, err) || !kernels_from_env(r.kernels, err) ||
         !max_batch_bucket(r.kernels, r.max_bucket, err) || !slut_lu_env_ok(err)) {
         return false;
@@ -1433,6 +1551,22 @@ inline bool setup_mtp(Rank& r, const ge::SramWindow& win, std::string& err);
 // BANZ_DSV41_DENSE_FP8: the dense GEMMs in FP8 with their scratch, the plan reading the FP8 weights.
 inline bool setup_dense_fp8(Rank& r, std::string& err) { return !dw::dense_fp8_on() || cs::start_dense_fp8(r, 2048u, err); }
 
+// The pruning kernel on this card. A card without it refuses the start: every card must drop the same picks.
+inline bool load_tail_prune(Rank& r, std::string& err) {
+    const tail_prune::Rule& rule = tail_prune::rule();
+    if (!rule.on()) return true;
+    std::string why;
+    if (!dw::load_roce_kernel_file(r.card.dev(), r.cfg->elfs, tail_prune::kFile, r.tail_prune_kern, why)) {
+        return (err = std::string("BANZ_DSV41_MOE_TAIL_PRUNE_CUMPROB: ") + tail_prune::kFile + ": " + why, false);
+    }
+    if (r.rank == 0u) {
+        std::fprintf(stderr, "[INFO] dsv41 moe_tail_prune: cumprob %.2f, at least %u experts a row, in the compact expert "
+                             "loop only; direct decode and the few rows loop keep every pick\n",
+                     static_cast<double>(rule.cumprob), rule.min_topk);
+    }
+    return true;
+}
+
 // Compiles every layer, uploads the rank's weights and kernels, the RoPE tables, the KV and the compressor tails of
 // every chat slot (paged: one slot keeps every view as it was), then plans the step once; under Config::mtp then the
 // DSpark plans and rings (setup_mtp).
@@ -1452,7 +1586,7 @@ inline bool setup_rank(Rank& r, std::string& err) {
                                dw::kv_quant_on())) {
         return false;
     }
-    if (!preexpand_dense_bf16(r, err) || !setup_dense_fp8(r, err)) return false;
+    if (!load_tail_prune(r, err) || !preexpand_dense_bf16(r, err) || !setup_dense_fp8(r, err)) return false;
     if (dw::hc_mixes_mme_on()) {
         if (!r.hc_mixes_mme.init(r.card.dev(), r.driver, r.addrs, r.cfg->elfs, r.rank, &err)) {
             return false;
@@ -1687,7 +1821,10 @@ struct DirectFacts {
     }
 };
 
-inline void init_direct_decode(Rank& r, bool setup_ok) { cs::start_direct_decode<DirectFacts>(r, setup_ok); }
+inline void init_direct_decode(Rank& r, bool setup_ok) {
+    cs::start_direct_decode<DirectFacts>(r, setup_ok);
+    if (r.direct_decode_live.ready) r.flat.bind_live(r.card.dev(), r.roce_ksob, r.direct_decode);
+}
 
 // A Direct Decode decline under a switch of dw::kDdKeepSwitches refuses the rank's start, naming it.
 inline bool direct_decode_kept(const Rank& r, std::string& err) {
@@ -2015,6 +2152,7 @@ struct OwnStep : cs::FusedStep<StepFacts, Rank, dw::RankDriver> {
         expert_sum->sum_undrained(s.bufs, key_index->chain_mode, key_index->handled, s.saved, s.wrapped);
         banz::core::head_mark("lm_ar");
         hang_loop(s);
+        hang_tail_prune(s);
         banz::core::head_mark("moe");
         hang_expert_sum(s, cb);
         banz::core::head_mark("reduce");
@@ -2047,6 +2185,30 @@ struct OwnStep : cs::FusedStep<StepFacts, Rank, dw::RankDriver> {
     banz::core::finite::StepLatch& bad_values() { return loops.loop.finite_latch; }
 
 private:
+    // Tail pruning goes in front of whatever the compact loop does behind the route, so the loop, its on card placing
+    // and the combine all read the pruned picks.
+    void hang_tail_prune(cs::LiveStep& s) {
+        if (!tail_prune::rule().on() || !main_graph || loops.loop_plan == nullptr) return;
+        banz::StepOpHooks& h = s.own_hooks();
+        h.after = [this, orig = std::move(h.after)](const banz::OpDispatchRecord& op, std::string* e) {
+            if (op.op_name == StepFacts::kOps.route && !prune_picks(op.layer_idx, e)) return false;
+            return !orig || orig(op, e);
+        };
+    }
+    // One layer's launch, with a wait on both sides: the router's writes before it, the loop's reads after it.
+    bool prune_picks(int32_t layer, std::string* e) {
+        const auto it = loops.loop_plan->layers.find(layer);
+        if (it == loops.loop_plan->layers.end() || !cs::LayerPart::on(loops.loop_plan->layer_mask, layer)) return true;
+        const auto& lp  = it->second;
+        auto&       dev = r.card.dev();
+        std::vector<::ge::ChainOpSpec> ops(1u);
+        ops[0].engine_group = ::ge::kScalGroupTpc;
+        ops[0].wait_before  = ::ge::ChainBarrierMode::kNone;
+        ops[0].tpc = tail_prune::launch_of(r.tail_prune_kern, lp.topk_ids_va, lp.topk_w_va, lp.top_k, lp.rows, tail_prune::rule());
+        return dev.wait_compute_cg(dev.compute_cg_target(), 10000.0, e) &&
+               dev.launch_temp_chain_sync(ops, ::banz::core::chain::step_chain_opts(), e, 5000.0);
+    }
+
     // Before every part that prepares chains: a kernel loaded here moves the kernel epoch.
     void hang_index(cs::LiveStep& s, dw::CollectiveCb& cb) {
         key_index.emplace(r, d, arena, s.bufs);
@@ -2163,6 +2325,23 @@ inline size_t tight_extra_cap_for_hbm(uint64_t hbm_shared_free_bytes,
     const uint64_t usable = hbm_shared_free_bytes - kTightBucketMinHeadroomBytes;
     return static_cast<size_t>(std::min<uint64_t>(usable / est_bytes_per_bucket, ::banz::core::tight::kMostExtra));
 }
+
+// The chain slab this start sets aside, as init_chain and reserve_chain_slabs read it (BANZ_CHAIN_SLAB_MIB goes over
+// BANZ_DSV41_CHAIN_SLAB_MIB, which must be set for any slab); 0: none.
+inline uint64_t chain_slab_bytes() noexcept {
+    const uint64_t own  = digits_switch("BANZ_DSV41_CHAIN_SLAB_MIB", 1u, 2048u);
+    const uint64_t over = digits_switch("BANZ_CHAIN_SLAB_MIB", 1u, 2048u);
+    return (own == 0u || over == 0u ? own : over) << 20u;
+}
+
+// The finer buckets that fit the slab beside the decode buckets of `base`, whose chains stay on the card (hbm_slab); a
+// larger bucket gives its room back and takes none here. Without a slab: as many as the ladder has.
+inline size_t tight_extra_cap(std::span<const uint32_t> base, uint64_t slab_bytes) {
+    if (slab_bytes == 0u) return ::banz::core::tight::kMostExtra;
+    const auto     hot  = std::count_if(base.begin(), base.end(), ::banz::core::hbm_slab::is_hot);
+    const uint64_t held = static_cast<uint64_t>(hot) * kTightBucketEstChainBytes;
+    return tight_extra_cap_for_hbm(slab_bytes - std::min(slab_bytes, held));
+}
 inline std::vector<uint32_t> tight_row_edges() {
     std::vector<uint32_t> edges;
     for (const RowEdgeSwitch& s : kTightEdgeSwitches) {
@@ -2197,9 +2376,11 @@ inline std::vector<uint32_t> tight_buckets_for(const std::vector<uint32_t>& edge
 // BANZ_CORE_TIGHT_STEP_BUCKETS=1: those buckets with a few finer ones between. A bucket the direct decode runs keeps the
 // rows a finer one would take off it, unless the direct decode runs that one too. A finer rung that would put its rows
 // on the other side of a row switch than their bucket today (matrix attention, split expert sum, compact experts, the
-// sums' wire byte limits) is left out, so every launch keeps its path and only its padding shrinks.
+// sums' wire byte limits) is left out, so every launch keeps its path and only its padding shrinks. The chain slab caps
+// how many there are (tight_extra_cap).
 inline const std::vector<uint32_t>& tight_buckets() {
-    static const std::vector<uint32_t> vals = tight_buckets_for(tight_row_edges(), ::banz::core::tight::kMostExtra);
+    static const std::vector<uint32_t> vals =
+        tight_buckets_for(tight_row_edges(), tight_extra_cap(cs::row_buckets(allowed_buckets()), chain_slab_bytes()));
     return vals;
 }
 
@@ -2364,8 +2545,10 @@ using DdDirectHookKey = cs::HookKey;
 // One hook chain: the kept image of `key`, else what `build(ops, last_group, err)` lists, kept under it.
 template <class Build>
 inline bool dd_run_hook(Rank& r, const DdDirectHookKey& key, bool async, Build&& build, std::string* err) {
-    return cs::run_hook_chain(r.card.dev(), r.direct_decode_live.hook_chains, dd_hook_stage_enabled(), r.rank, key, async,
-                              std::forward<Build>(build), err);
+    const auto on = [&](auto& dev, auto&& make) {
+        return cs::run_hook_chain(dev, r.direct_decode_live.hook_chains, dd_hook_stage_enabled(), r.rank, key, async, make, err);
+    };
+    return r.flat.holding() ? on(r.flat.card(), r.flat.card().ahead_of(build)) : on(r.card.dev(), build);
 }
 
 // The hooks the whole step's chain is built for on this rank.
@@ -2667,7 +2850,9 @@ struct DirectStepFacts {
 };
 
 inline bool ensure_direct_decode_paged_bucket(Rank& r, uint32_t rows, dw::RankDriver& d, uint64_t arena, std::string* err) {
-    return cs::ensure_paged_bucket<DirectStepFacts>(r, rows, d, arena, err);
+    if (!r.flat.live()) return cs::ensure_paged_bucket<DirectStepFacts>(r, rows, d, arena, err);
+    auto held = r.flat.view(r);
+    return cs::ensure_paged_bucket<DirectStepFacts>(held, rows, d, arena, err);
 }
 
 // The disabled specialization retains the original host hook and engine walk.
@@ -2689,7 +2874,11 @@ inline bool try_step_launch_direct_decode(Rank& r, BucketPlan& bp, const Inputs&
     static const bool short_mla = dw::dd_short_mla_enabled() && !dw::kv_quant_on();
     if (short_mla && l.bucket == 6u)
         return cs::try_direct_step<ShortMlaFacts>(r, bp, in, rows, l, lm_hint, has_tree_meta, has_custom_rope_pos, rope_positions, err);
-    return cs::try_direct_step<DirectStepFacts>(r, bp, in, rows, l, lm_hint, has_tree_meta, has_custom_rope_pos, rope_positions, err);
+    const auto run = [&](auto& rank) {
+        return cs::try_direct_step<DirectStepFacts>(rank, bp, in, rows, l, lm_hint, has_tree_meta, has_custom_rope_pos, rope_positions, err);
+    };
+    // The check of the key index scores reads the card between two chains of the step.
+    return !banz::idx_score_mme_check_on() && r.flat.takes(l.bucket) ? r.flat.step(r, l.bucket, err, run) : run(r);
 }
 
 // Invoke at proposal time, before building physical batch rows or writing
@@ -3151,6 +3340,10 @@ inline bool run_launch_body(Rank& r, BucketPlan& b, const Inputs& in, cs::Launch
     if (r.dual_mb != nullptr) {
         const dual_wire::Route route = try_dual_launch(r, b, in, run.l, err);
         if (route != dual_wire::Route::single) return route == dual_wire::Route::dual_done;
+    }
+    if (r.flat.on()) {
+        const multistep::Flat end = r.flat.launch(r.card.dev(), run.l.bucket, err);
+        if (end != multistep::Flat::declined) return end == multistep::Flat::ran;
     }
     return cs::step_launch(
         run,

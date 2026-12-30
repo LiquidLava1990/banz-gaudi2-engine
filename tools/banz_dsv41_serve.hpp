@@ -15,14 +15,18 @@
 #include "banz/core/serve/sched_switch.hpp"
 #include "banz/core/step_rerun.hpp"
 #include "banz/core/switch_text.hpp"
+#include "banz/core/tight_step_buckets.hpp"
 #include "banz/dsv41_kv_quant.hpp"
 #include "banz_dsv41_mtp.hpp"
 #include "banz_dsv41_vision.hpp"
 
+#include <algorithm>
 #include <cstdint>
 #include <cstdlib>
 #include <optional>
+#include <span>
 #include <string>
+#include <utility>
 
 // The boot warm list (banz/core/prewarm.hpp): BANZ_DSV41_PREWARM_BUCKETS under BANZ_DSV41_BUCKETS and
 // BANZ_DSV41_MAX_BATCH_BUCKET, its marks in BANZ_DSV41_PREWARM_MARKS.
@@ -163,6 +167,52 @@ inline SpecSwitches spec_switches() {
                                "BANZ_DSV41_MTP_MAX_SLOTS", "BANZ_DSV41_SUFFIX_MIN_DRAFTS", "BANZ_DSV41_SUFFIX_MIN_EXPECTED",
                                "BANZ_DSV41_GOODPUT_K", "BANZ_DSV41_BUCKETS", "BANZ_DSV41_SUFFIX_MAX_MATCH",
                                "BANZ_DSV41_SUFFIX_MIN_MATCH"});
+}
+
+// The same switches for a runner whose steps launch at `launch_sizes` (rising). With BANZ_CORE_TIGHT_STEP_BUCKETS=1 the
+// drafts fill up to those sizes: the ladder spec_switches() makes of the list alone knows no row edges, so it can hold
+// sizes no step launches at, and a fill that stops at one of them leaves rows of the launch paid and empty. With the
+// switch off, or no sizes given, nothing changes.
+inline SpecSwitches spec_switches(std::span<const uint32_t> launch_sizes) {
+    SpecSwitches sw = spec_switches();
+    if (::banz::core::tight::on() && !launch_sizes.empty()) {
+        sw.decode_buckets.assign(launch_sizes.begin(), launch_sizes.end());
+    }
+    return sw;
+}
+
+// The boot warm list `list` with every launch size up to `max_bucket` that is not one of `today` (rising): the finer
+// sizes BANZ_CORE_TIGHT_STEP_BUCKETS=1 adds, so none of them builds a chain in a chat's step. A size the list names
+// already stays once. An empty list (warming turned off) stays empty.
+inline ::banz::core::prewarm::Parsed with_finer_sizes(::banz::core::prewarm::Parsed list, std::span<const uint32_t> today,
+                                                      std::span<const uint32_t> launch_sizes, uint32_t max_bucket) {
+    if (list.buckets.empty()) return list;
+    for (const uint32_t b : launch_sizes) {
+        const bool fine   = !std::binary_search(today.begin(), today.end(), b);
+        const bool listed = std::find(list.buckets.begin(), list.buckets.end(), b) != list.buckets.end();
+        if (b <= max_bucket && fine && !listed) list.buckets.push_back(b);
+    }
+    std::sort(list.buckets.begin(), list.buckets.end());
+    return list;
+}
+
+// What a start runs beside the 4 bit KV pages of BANZ_DSV41_KV_QUANT=1.
+struct KvQuantSetup {
+    bool quant          = false;  // BANZ_DSV41_KV_QUANT=1
+    bool split          = false;  // the read split (the session's Config::split)
+    bool indexer        = false;  // --indexer-on-card 1
+    bool mme_idx        = false;  // BANZ_DSV41_MME_IDX=1
+    bool attn_fp8       = false;  // BANZ_DSV41_MME_ATTN_FP8=1
+    bool cascade_prefix = false;  // BANZ_DSV41_CASCADE_PREFIX_ATTN=1
+};
+
+// Empty when the start may run; else why not: the last three read stored KV rows as BF16, which 4 bit pages do not hold.
+inline std::string kv_quant_refusal(const KvQuantSetup& s) {
+    if (!s.quant) return {};
+    const bool bf16_reader = s.mme_idx || s.attn_fp8 || s.cascade_prefix;
+    if (s.split && s.indexer && !bf16_reader) return {};
+    return "BANZ_DSV41_KV_QUANT=1 needs --indexer-on-card 1, with BANZ_DSV41_MME_IDX, BANZ_DSV41_MME_ATTN_FP8 and "
+           "BANZ_DSV41_CASCADE_PREFIX_ATTN off";
 }
 
 static_assert(kMaxPositions == kShortPositions, "the refusal's key index note bound");

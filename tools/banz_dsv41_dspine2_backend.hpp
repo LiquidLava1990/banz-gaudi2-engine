@@ -4,6 +4,7 @@
 // W47: the core directly, never the adapter (banz_dsv41_dspine2_port.hpp includes this file, target and compile).
 #include "banz_dsv41_dspine2_port_core.hpp"
 #if defined(BANZ_CORE_DSPINE2) && BANZ_CORE_DSPINE2 == 1
+#include "banz_dsv41_dspine2_producer.hpp"
 #include "banz_dsv41_dspine2_read.hpp"
 #endif
 
@@ -11,6 +12,7 @@
 #include <array>
 #include <concepts>
 #include <cstdint>
+#include <cstdio>
 #include <cstring>
 #include <functional>
 #include <map>
@@ -137,6 +139,7 @@ private:
     Chats batch{};
     Token mask_id{-1};
     bool pinned{}, failed{};
+    std::uint64_t lost_lists{};
 
     static Key key(const sp::Call& c) { return {c.chats, c.op, c.stage, c.hop, c.slot}; }
     static bool same_row(const dc::Row& a, const dc::Row& b) {
@@ -343,6 +346,47 @@ public:
 
 
 #if defined(BANZ_CORE_DSPINE2) && BANZ_CORE_DSPINE2 == 1
+    // Index lists of a cut prompt launch are complete on one rank only (see producer::settle_list). Every rank reads
+    // back its lists, the coordinator settles them, and every rank stores the same result before the drafter runs.
+    template<class Crew>
+    bool settle_lists(Crew& crew, const sp::BatchViews& views, size_t chats, std::string& err) {
+        namespace pr = producer;
+        const Bytes size = chats * sizeof(pr::IndexList);
+        std::array<std::array<std::vector<pr::IndexList>, 2>, 4> held;
+        if (!crew.dspine2_cards([&](unsigned i, std::string& why) {
+            for (unsigned j = 0; j < 2; ++j) {
+                held[i][j].resize(chats);
+                if (!crew.ranks()[i]->committed_device.read(views[i].indices[j], held[i][j].data(), size, why))
+                    return false;
+            }
+            return true;
+        }, err)) return false;
+        std::array<bool, 2> changed{};
+        for (unsigned j = 0; j < 2; ++j)
+            for (size_t k = 0; k < chats; ++k) {
+                pr::IndexList settled{};
+                pr::Settled how{};
+                if (!pr::settle_list({std::span<const int32_t, 512>(held[0][j][k]), std::span<const int32_t, 512>(held[1][j][k]),
+                                      std::span<const int32_t, 512>(held[2][j][k]), std::span<const int32_t, 512>(held[3][j][k])},
+                                     settled, how, err)) return false;
+                if (how == pr::Settled::untouched) continue;
+                changed[j] = true;
+                if (how == pr::Settled::lost && lost_lists++ % 64 == 0)
+                    std::fprintf(stderr, "[WARN] DSpine2: no agreed index list for chat %zu (%llu dropped so far)\n",
+                                 k, static_cast<unsigned long long>(lost_lists));
+                for (auto& rank : held) rank[j][k] = settled;
+            }
+        if (!changed[0] && !changed[1]) return true;
+        return crew.dspine2_cards([&](unsigned i, std::string& why) {
+            for (unsigned j = 0; j < 2; ++j)
+                if (changed[j] && !crew.ranks()[i]->committed_device.write(views[i].indices[j], held[i][j].data(), size, why))
+                    return false;
+            return true;
+        }, err);
+    }
+    // Lists dropped because the ranks held different candidates; each one costs a round its long range context.
+    std::uint64_t dropped_lists() const noexcept { return lost_lists; }
+
     template<class Crew>
     bool pin_linear(Crew& crew, Chats chats, Token mask, sp::BatchViews& out, std::string& err) {
         if (!check(crew, err)) return false;
@@ -359,6 +403,7 @@ public:
             return r.dspine2_target.group == owner &&
                    resolve_linear(r,chats,pending[i],frozen[i].lease,why);
         },err)) return false;
+        if (producer::lists_may_be_cut() && !settle_lists(crew,pending,chats.size(),err)) return false;
         batch = chats;
         mask_id = mask;
         out = pending;

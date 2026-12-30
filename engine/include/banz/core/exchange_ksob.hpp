@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 #pragma once
-// Self-contained in-chain hardware `kSob` RoCEv2 AllReduce driver for DeepSeek-V4.1 TP4.
+// Self-contained in-chain hardware `kSob` RoCEv2 AllReduce driver for TP4.
 //
 // Eliminates per-AllReduce host `roce_bar_` consensus, host PCIe BAR MMIO doorbell writes,
 // host NIC CQ polling loops, and separate TPC reduction launch round-trips by compiling:
@@ -17,7 +17,7 @@
 // into cached 256B-aligned device CCBs with O(1) in-place `dw0` (`wqe_pi`) patching.
 //
 // Fail-closed contract:
-//   - Opt-in via `BANZ_DSV41_ROCE_KSOB=1` (default `0`: existing host-doorbell RoCE untouched).
+//   - Opt-in via the kSob env switch (default `0`: existing host-doorbell RoCE untouched).
 //   - Requires `world` 2 or 4, active `DirectHblRoce` backend with dedicated `kSob` QPs
 //     (`RoceOrShmCollective::has_dedicated_ksob_qps()`), valid `compute0` SM1 SOB/monitor
 //     resources, and unanimous 4-rank init consensus. Any failure leaves `ready() == false`
@@ -45,6 +45,7 @@
 #include <array>
 #include <atomic>
 #include <bitset>
+#include <charconv>
 #include <chrono>
 #include <cmath>
 #include <condition_variable>
@@ -55,6 +56,7 @@
 #include <limits>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <unordered_map>
@@ -131,7 +133,7 @@ inline bool roce_ksob_small_ring128_on() noexcept {
     return v != nullptr && std::strcmp(v, "1") == 0;
 }
 
-// Opt-in lever: `BANZ_DSV41_ROCE_KSOB=1` enables the in-chain hardware kSob RoCEv2 driver.
+// Opt-in lever: enables the in-chain hardware kSob RoCEv2 driver.
 // Unset, empty, `0`, or any other value returns `false` so existing host-doorbell RoCE is untouched.
 inline bool roce_ksob_on() noexcept {
     const char* v = std::getenv("BANZ_DSV41_ROCE_KSOB");
@@ -184,6 +186,7 @@ struct KsobInflightToken {
     bool     is_tx_staged       = false;
     bool     is_deferred_reduce = false;
     bool     is_small_ring      = false;
+    bool     rx_sram            = false;
     bool     effective_tx_sync  = true;
     uint32_t bank              = 0u;
     uint32_t active_links      = 0u;
@@ -207,6 +210,7 @@ struct KsobInflightToken {
                is_fp32 == k.is_fp32 && is_bf16_wire == k.is_bf16_wire && is_rs_ag == k.is_rs_ag &&
                is_tx_staged == k.is_tx_staged && effective_tx_sync == k.effective_tx_sync &&
                is_deferred_reduce == k.is_deferred_reduce && is_small_ring == k.is_small_ring &&
+               rx_sram == k.rx_sram &&
                active_links == k.active_links && peer_dst_vas == k.peer_dst_vas;
     }
 
@@ -225,7 +229,7 @@ inline bool roce_ksob_async_on() noexcept {
     return v != nullptr && std::strcmp(v, "1") == 0;
 }
 
-// Minimum payload byte threshold for in-chain hardware kSob RoCEv2 (`BANZ_DSV41_ROCE_KSOB_MIN_BYTES`).
+// Minimum payload byte threshold for in-chain hardware kSob RoCEv2.
 // Defaults to `4096` bytes when `roce_ksob_on()` is true (overriding the 65536 B host-AR threshold
 // so small decode payloads like `b=1` 10-20 KiB and `MtpDraft` 50 KiB run on in-chain HW kSob).
 // Returns `SIZE_MAX` (fail-closed) when `roce_ksob_on()` is false.
@@ -239,7 +243,7 @@ inline size_t roce_ksob_min_bytes() noexcept {
     return static_cast<size_t>(n);
 }
 
-// Optional RX staging slot size override (`BANZ_DSV41_ROCE_KSOB_SLOT_MIB`, default 3 MiB,
+// Optional RX staging slot size override (default 3 MiB,
 // clamped to [1..64] MiB; total RX arena = kKsobNumBanks * (world - 1) peers * slot_bytes).
 inline constexpr const char* kSlotMibEnv = "BANZ_DSV41_ROCE_KSOB_SLOT_MIB";
 
@@ -481,6 +485,170 @@ inline banz::core::KsobSettings roce_ksob_settings_from_env() noexcept {
     return s;
 }
 
+// ---- SRAM receive slots (kKsobSramEnv, default off, only "1" turns it on) ----
+// The BF16 sums of a four card decode step of up to 64 rows land in two banks of SRAM receive slots instead of the HBM
+// ring. Send buffers, sums longer than that, FP32 wire and the in-chain batches (prepare_inchain_ar_batch) stay in HBM.
+//
+// A peer that is ahead writes into this card's slots while this card still runs its attention or its experts, so the
+// ring must be apart from both SRAM intervals in space; being used at another time is not enough. Every check below
+// fails closed: a refusal on one card keeps all four on the HBM ring.
+inline constexpr const char* kKsobSramEnv       = "BANZ_DSV41_ROCE_KSOB_SRAM";
+inline constexpr const char* kKsobSramOffsetEnv = "BANZ_DSV41_ROCE_KSOB_SRAM_OFFSET";  // from the window's base, bytes
+inline constexpr const char* kKsobSramBytesEnv  = "BANZ_DSV41_ROCE_KSOB_SRAM_BYTES";   // the ring's size, bytes
+
+inline constexpr uint32_t kKsobSramBanks        = 2u;
+inline constexpr uint32_t kKsobSramPeers        = kKsobWorldSize - 1u;             // a slot for each sender
+inline constexpr uint64_t kKsobSramAlign        = 256ULL;
+inline constexpr uint64_t kKsobSramStride       = kKsobSramBanks * kKsobSramPeers * kKsobSramAlign;
+inline constexpr uint64_t kKsobSramCapBytes     = 1536ULL * 1024ULL;               // both banks, all senders
+inline constexpr uint64_t kKsobSramMaxWireBytes = 64ULL * 5120ULL * 2ULL;          // 64 rows of 5120 BF16 values
+inline constexpr uint64_t kKsobSramMinSlotBytes = 4096ULL;
+inline constexpr uint64_t kKsobSramRawBytes     = 48ULL * 1024ULL * 1024ULL;       // no Gaudi 2 window is larger
+inline constexpr uint64_t kKsobSramBottomGuard  = 256ULL * 1024ULL;                // the direct decode planner's guard
+inline constexpr uint64_t kKsobSramPlannerMax   = 47ULL * 1024ULL * 1024ULL;       // and the most it lays above it
+
+static_assert(kKsobSramCapBytes % kKsobSramStride == 0ULL, "the SRAM cap must hold whole aligned slots");
+static_assert(kKsobSramCapBytes / (kKsobSramBanks * kKsobSramPeers) == 262144ULL, "a full ring has 256 KiB slots");
+
+struct KsobSramRange {
+    uint64_t base  = 0ULL;
+    uint64_t bytes = 0ULL;
+
+    constexpr bool     valid() const noexcept { return base != 0ULL && bytes != 0ULL && bytes <= UINT64_MAX - base; }
+    constexpr uint64_t end() const noexcept { return base + bytes; }
+    constexpr bool     holds(const KsobSramRange& in) const noexcept {
+        return valid() && in.valid() && in.base >= base && in.end() <= end();
+    }
+};
+
+// Whether two SRAM intervals share no byte. An interval that is empty or wraps is never apart from anything.
+constexpr bool ksob_sram_apart(const KsobSramRange& a, const KsobSramRange& b) noexcept {
+    return a.valid() && b.valid() && (a.end() <= b.base || b.end() <= a.base);
+}
+
+// The SRAM the running step fills beside the sums.
+struct KsobSramUsers {
+    KsobSramRange rmw{};        // the routed experts' matrices and tiles
+    KsobSramRange attention{};  // attention, its tiles and the FFN head
+};
+
+// The most the direct decode planner may fill of `window` (core/direct/dims.hpp), for a caller that names no layout.
+constexpr KsobSramUsers ksob_sram_planner_users(const KsobSramRange& window) noexcept {
+    const KsobSramRange most{window.base, std::min(window.bytes, kKsobSramBottomGuard + kKsobSramPlannerMax)};
+    return KsobSramUsers{most, most};
+}
+
+struct KsobSramConfig {
+    bool     on         = false;
+    bool     malformed  = false;  // a number that does not parse
+    bool     tail_taken = false;  // another switch lays its own tiles above the planner's limit
+    bool     has_offset = false;  // unset: right above the users
+    uint64_t offset     = 0ULL;
+    uint64_t bytes      = 0ULL;   // 0: all the room there is, up to the cap
+};
+
+enum class KsobSramRefusal : uint8_t {
+    kNone, kOff, kBadConfig, kWorld, kTailTaken, kNoWindow, kBadUsers, kBadSize, kUnaligned, kOutsideWindow,
+    kOverlapsRmw, kOverlapsAttention,
+};
+
+constexpr const char* ksob_sram_why(KsobSramRefusal why) noexcept {
+    switch (why) {
+        case KsobSramRefusal::kNone:              return "another card refused or has other slots";
+        case KsobSramRefusal::kOff:               return "switched off";
+        case KsobSramRefusal::kBadConfig:         return "offset or size is not a decimal number";
+        case KsobSramRefusal::kWorld:             return "needs four cards";
+        case KsobSramRefusal::kTailTaken:         return "another switch uses the top of SRAM";
+        case KsobSramRefusal::kNoWindow:          return "no usable SRAM window";
+        case KsobSramRefusal::kBadUsers:          return "expert or attention interval unknown or outside the window";
+        case KsobSramRefusal::kBadSize:           return "no room, over 1.5 MiB, or not whole 256 byte aligned slots";
+        case KsobSramRefusal::kUnaligned:         return "ring base is not 256 byte aligned";
+        case KsobSramRefusal::kOutsideWindow:     return "ring leaves the SRAM window";
+        case KsobSramRefusal::kOverlapsRmw:       return "ring overlaps the experts' SRAM";
+        case KsobSramRefusal::kOverlapsAttention: return "ring overlaps the attention's SRAM";
+    }
+    return "unknown";
+}
+
+struct KsobSramPlan {
+    KsobSramRange   ring{};
+    uint64_t        slot_bytes = 0ULL;
+    KsobSramRefusal why        = KsobSramRefusal::kOff;
+
+    constexpr bool ready() const noexcept { return why == KsobSramRefusal::kNone && slot_bytes != 0ULL; }
+
+    // The slot of the `peer`th sender (ascending rank, this card left out) in `bank`; 0 when there is none.
+    constexpr uint64_t slot_va(uint32_t bank, uint32_t peer) const noexcept {
+        if (!ready() || bank >= kKsobSramBanks || peer >= kKsobSramPeers) return 0ULL;
+        return ring.base + (uint64_t(bank) * kKsobSramPeers + peer) * slot_bytes;
+    }
+
+    // Whether a sum of `wire_bytes` of which one sender writes `part_bytes` here goes to SRAM.
+    constexpr bool takes(uint32_t wire_elem_bytes, uint64_t wire_bytes, uint64_t part_bytes) const noexcept {
+        return ready() && wire_elem_bytes == sizeof(uint16_t) && wire_bytes != 0ULL &&
+               wire_bytes <= kKsobSramMaxWireBytes && part_bytes != 0ULL && part_bytes <= slot_bytes;
+    }
+};
+
+// The ring for `cfg` in `window` beside `users`, or the reason there is none.
+constexpr KsobSramPlan plan_ksob_sram_ring(const KsobSramConfig& cfg, uint32_t world, const KsobSramRange& window,
+                                           const KsobSramUsers& users) noexcept {
+    const auto refuse = [](KsobSramRefusal why) { return KsobSramPlan{{}, 0ULL, why}; };
+    if (!cfg.on) return refuse(KsobSramRefusal::kOff);
+    if (cfg.malformed) return refuse(KsobSramRefusal::kBadConfig);
+    if (world != kKsobWorldSize) return refuse(KsobSramRefusal::kWorld);
+    if (cfg.tail_taken) return refuse(KsobSramRefusal::kTailTaken);
+    if (!window.valid() || window.bytes > kKsobSramRawBytes || window.bytes <= kKsobSramBottomGuard) {
+        return refuse(KsobSramRefusal::kNoWindow);
+    }
+    if (!window.holds(users.rmw) || !window.holds(users.attention)) return refuse(KsobSramRefusal::kBadUsers);
+
+    const uint64_t users_end = std::max(users.rmw.end(), users.attention.end()) - window.base;
+    const uint64_t offset    = cfg.has_offset ? cfg.offset : detail::align_up_256(users_end);
+    const uint64_t room      = offset < window.bytes ? window.bytes - offset : 0ULL;
+    const uint64_t most      = std::min(room, kKsobSramCapBytes);
+    const uint64_t bytes     = cfg.bytes != 0ULL ? cfg.bytes : most - most % kKsobSramStride;
+    if (cfg.has_offset && room == 0ULL) return refuse(KsobSramRefusal::kOutsideWindow);
+    const uint64_t slot = bytes / (kKsobSramBanks * kKsobSramPeers);
+    if (bytes > kKsobSramCapBytes || bytes % kKsobSramStride != 0ULL || slot < kKsobSramMinSlotBytes) {
+        return refuse(KsobSramRefusal::kBadSize);
+    }
+    const KsobSramRange ring{window.base + offset, bytes};
+    if (ring.base % kKsobSramAlign != 0ULL) return refuse(KsobSramRefusal::kUnaligned);
+    if (offset < kKsobSramBottomGuard || !window.holds(ring)) return refuse(KsobSramRefusal::kOutsideWindow);
+    if (!ksob_sram_apart(ring, users.rmw)) return refuse(KsobSramRefusal::kOverlapsRmw);
+    if (!ksob_sram_apart(ring, users.attention)) return refuse(KsobSramRefusal::kOverlapsAttention);
+    return KsobSramPlan{ring, slot, KsobSramRefusal::kNone};
+}
+
+// Reads one byte count; unset or empty leaves `out` and returns false, anything but a decimal number sets `bad`.
+inline bool ksob_sram_number(const char* name, uint64_t& out, bool& bad) noexcept {
+    const char* v = std::getenv(name);
+    if (v == nullptr || v[0] == '\0') return false;
+    const char* end  = v + std::strlen(v);
+    uint64_t    n    = 0ULL;
+    const auto  read = std::from_chars(v, end, n);
+    if (read.ec != std::errc{} || read.ptr != end) return bad = true, false;
+    out = n;
+    return true;
+}
+
+inline KsobSramConfig ksob_sram_config_from_env() noexcept {
+    const auto is_one = [](const char* name) {
+        const char* v = std::getenv(name);
+        return v != nullptr && std::strcmp(v, "1") == 0;
+    };
+    KsobSramConfig cfg{};
+    cfg.on = is_one(kKsobSramEnv);
+    if (!cfg.on) return cfg;
+    cfg.has_offset = ksob_sram_number(kKsobSramOffsetEnv, cfg.offset, cfg.malformed);
+    if (ksob_sram_number(kKsobSramBytesEnv, cfg.bytes, cfg.malformed) && cfg.bytes == 0ULL) cfg.malformed = true;
+    // These lay tiles or slots of their own up to the window's end.
+    cfg.tail_taken = banz::core::chain::dual_mb::enabled() || is_one("BANZ_CORE_ROCE_INCHAIN_SRAM") ||
+                     is_one("BANZ_DSV41_COMPACT_MOE_RMW3OP");
+    return cfg;
+}
+
 // Per-step / cumulative counters for Direct-RX Fused RoCE AllReduce diagnostics.
 struct KsobFusedReduceStats {
     uint32_t total_calls      = 0u;
@@ -509,6 +677,8 @@ struct KsobRingTelemetryStats {
     uint64_t db_fifo_waits     = 0ULL; // Actual spins waiting for NIC DB FIFO credits
     uint64_t ccb_cache_misses  = 0ULL; // Newly compiled CCB entries (large + small caches)
     uint64_t bank_reuse_checks = 0ULL; // Calls where bank_cycle >= 1 (ready or waited)
+    uint64_t sram_calls        = 0ULL; // Chunks received in the SRAM slots
+    uint64_t sram_bank_waits   = 0ULL; // SRAM bank reuse the host had to wait for
 };
 
 // Metadata returned by `*_maybe_defer` when Direct-RX Fused RoCE AllReduce is active.
@@ -843,6 +1013,56 @@ inline void scan_ring_hazards(KsobRingTracking<NBanks>& ring,
     }
 }
 
+// When an SRAM bank may be written again. The two SRAM banks lie under both rings: ring bank `b` receives in SRAM bank
+// `b % 2`, so a ring bank always has the same address (kept reader chains are keyed by it). The generation barrier of
+// the ring bank an SRAM bank's last sum used says that every card has read that sum.
+enum class KsobSramRelease : uint8_t {
+    kFree,     // never used
+    kFenced,   // released on the cards, see below
+    kBarrier,  // the host must wait for the last sum's generation barrier
+};
+
+struct KsobSramBankUse {
+    bool          used     = false;
+    KsobRingClass ring     = KsobRingClass::kLarge16;
+    uint32_t      bank     = 0u;
+    uint64_t      call_seq = 0ULL;
+};
+
+class KsobSramBanks {
+public:
+    static constexpr uint32_t of(uint32_t ring_bank) noexcept { return ring_bank % kKsobSramBanks; }
+
+    const KsobSramBankUse& last(uint32_t ring_bank) const noexcept { return use_[of(ring_bank)]; }
+
+    // `fenced`: the sum's doorbells wait on the card for all earlier work (pre_sig on force-ordered compute0).
+    // Released by fence: some fenced sum N came after the bank's last sum M. Each peer rang N after its own sum of M,
+    // and this card's doorbells wait behind N, which waits for all three peers. So all have read M.
+    KsobSramRelease release(uint32_t ring_bank, bool fenced) const noexcept {
+        const KsobSramBankUse& m = last(ring_bank);
+        if (!m.used) return KsobSramRelease::kFree;
+        const bool one_between = any_fenced_ && last_fenced_ > m.call_seq;
+        return fenced && one_between ? KsobSramRelease::kFenced : KsobSramRelease::kBarrier;
+    }
+
+    void take(KsobRingClass ring, uint32_t ring_bank, uint64_t call_seq) noexcept {
+        use_[of(ring_bank)] = KsobSramBankUse{true, ring, ring_bank, call_seq};
+    }
+
+    // A whole (not split) sum went out behind its fence, in SRAM or HBM.
+    void note_fenced(uint64_t call_seq) noexcept {
+        any_fenced_  = true;
+        last_fenced_ = call_seq;
+    }
+
+    void reset() noexcept { *this = KsobSramBanks{}; }
+
+private:
+    std::array<KsobSramBankUse, kKsobSramBanks> use_{};
+    bool                                        any_fenced_  = false;
+    uint64_t                                    last_fenced_ = 0ULL;
+};
+
 // Per-collective 4-rank rendezvous mesh exchanging ping-pong RX HBM VAs and 27-bit SOB LBW
 // offsets across ranks, with two-phase unanimous fail-closed consensus and per-bank cross-rank
 // generation barriers preventing premature RDMA writes into peers' active `rx_arena[bank]`.
@@ -866,12 +1086,16 @@ struct KsobMesh {
     size_t                  ref_bf16_tx_slot_bytes  = 0u;
     bool                    ref_bf16_wire_ready     = false;
     bool                    ref_small_ring128_ready = false;
+    uint64_t                ref_sram_slot_bytes     = 0ULL;
+    bool                    ref_sram_ready          = false;
     std::string             first_err;
 
     // rx_bank_va[dst_rank][bank][src_rank] (Large-16 ring)
     uint64_t rx_bank_va[kKsobWorldSize][kKsobNumBanks][kKsobWorldSize]{};
     // small_rx_bank_va[dst_rank][bank][src_rank] (Small-128 ring, 64 KiB/peer/bank)
     uint64_t small_rx_bank_va[kKsobWorldSize][kKsobSmallNumBanks][kKsobWorldSize]{};
+    // sram_rx_va[dst_rank][sram_bank][src_rank] (SRAM receive slots under both rings)
+    uint64_t sram_rx_va[kKsobWorldSize][kKsobSramBanks][kKsobWorldSize]{};
     // bf16_ag_va[dst_rank] (fixed RS+AG BF16 wire destination buffer per rank)
     uint64_t bf16_ag_va[kKsobWorldSize]{};
     // sob_lbw27[dst_rank][bank] (Large-16 DirectFullMesh & RS phase)
@@ -943,6 +1167,15 @@ struct KsobMesh {
                                                       uint32_t bank,
                                                       KsobRingClass rc) noexcept {
         return (rc == KsobRingClass::kSmall128) ? slot.small_inflight_cycle[bank] : slot.inflight_cycle[bank];
+    }
+
+    // Card `rank`'s vote on the SRAM slots and its slots' addresses (mu held). They are used only when every card has
+    // them, all of one size.
+    void vote_sram_locked(uint32_t rank, bool first, const KsobSramPlan& plan,
+                          const std::array<std::array<uint64_t, kKsobWorldSize>, kKsobSramBanks>& rx_va) noexcept {
+        if (first) ref_sram_slot_bytes = plan.slot_bytes;
+        ref_sram_ready = (first || ref_sram_ready) && plan.ready() && plan.slot_bytes == ref_sram_slot_bytes;
+        for (uint32_t b = 0u; b < kKsobSramBanks; ++b) std::copy(rx_va[b].begin(), rx_va[b].end(), sram_rx_va[rank][b]);
     }
 
     void note_fail_locked(bool& flag, const std::string& msg) {
@@ -1462,11 +1695,13 @@ struct KsobCcbKey {
     uint64_t dst_va       = 0ULL;
     size_t   numel        = 0u;
     uint64_t kernel_epoch = 0ULL;
+    uint8_t  rx_sram      = 0u; // 1: received in the SRAM slots
 
     bool operator==(const KsobCcbKey& o) const noexcept {
         return is_fp32 == o.is_fp32 && bank == o.bank && active_links == o.active_links &&
                flags == o.flags && ring_class == o.ring_class && src_va == o.src_va &&
-               dst_va == o.dst_va && numel == o.numel && kernel_epoch == o.kernel_epoch;
+               dst_va == o.dst_va && numel == o.numel && kernel_epoch == o.kernel_epoch &&
+               rx_sram == o.rx_sram;
     }
 };
 
@@ -1477,7 +1712,8 @@ struct KsobCcbKeyHash {
                              (static_cast<uint64_t>(k.bank) << 8u) |
                              (static_cast<uint64_t>(k.active_links) << 16u) |
                              (static_cast<uint64_t>(k.flags) << 24u) |
-                             (static_cast<uint64_t>(k.ring_class) << 32u);
+                             (static_cast<uint64_t>(k.ring_class) << 32u) |
+                             (static_cast<uint64_t>(k.rx_sram) << 40u);
         const uint64_t vs[5] = {tag, k.src_va, k.dst_va, static_cast<uint64_t>(k.numel), k.kernel_epoch};
         for (uint64_t v : vs) {
             h ^= v;
@@ -1507,6 +1743,7 @@ struct KsobEndpoint {
     uint32_t                    peer_sob_ag_lbw27[kKsobNumBanks]{};
     uint64_t                    small_peer_rx_va[kKsobSmallNumBanks]{};
     uint32_t                    small_peer_sob_lbw27[kKsobSmallNumBanks]{};
+    uint64_t                    peer_sram_rx_va[kKsobSramBanks]{};
 };
 
 // The core network watch's view of one endpoint of card `module` (banz/core/nic_watch.hpp): its port, peer and link, the
@@ -2242,6 +2479,14 @@ public:
     size_t   fused_reduce_max_bytes() const noexcept { return fused_reduce_max_bytes_; }
     bool     bf16_wire_ready() const noexcept { return ready() && bf16_wire_enabled_ && bf16_wire_ready_; }
     bool     small_ring128_active() const noexcept { return ready() && small_ring128_active_; }
+    bool     sram_rx_active() const noexcept { return ready() && sram_active_; }
+    const KsobSramPlan& sram_plan() const noexcept { return sram_plan_; }
+
+    // The SRAM slots' switch and the SRAM the step fills beside them, both before init and kept over clear(). The
+    // first form of init reads the switch itself. Without `users` the direct decode planner's limit stands for both.
+    void set_sram_config(const KsobSramConfig& cfg) noexcept { sram_config_ = cfg; }
+    void set_sram_users(const KsobSramUsers& users) noexcept { sram_users_ = users; }
+
     bool     has_inflight() const noexcept {
         if (split_inflight_active_ || has_inflight_ || inflight_target_ != 0ULL) return true;
         if (large_ring_.any_inflight()) return true;
@@ -2363,6 +2608,7 @@ public:
               uint32_t world,
               std::string* err = nullptr,
               size_t rx_slot_bytes = 0u) {
+        set_sram_config(ksob_sram_config_from_env());
         return init(card, roce, elf_dir, rank, world, roce_ksob_settings_from_env(), err, rx_slot_bytes);
     }
 
@@ -2467,11 +2713,14 @@ public:
             sync_hw_.small_ring_ready && sync_hw_.small_pre_sig_ready &&
             small_rx_arena_.valid() && small_tx_arena_.valid() && card.compute_force_order();
 
+        if (phase1_ok) plan_sram_slots({card.sram_base_addr(), card.sram_size_bytes()});
+
         // Phase 1 rendezvous: publish RX bank VAs & SOB LBW27s and wait for all 4 ranks.
         bool all_p1_ok = false;
         {
             std::unique_lock<std::mutex> lock(mesh->mu);
             if (phase1_ok) {
+                mesh->vote_sram_locked(rank, mesh->ref_links == 0u, sram_plan_, local_sram_rx_va_);
                 if (mesh->ref_links == 0u) {
                     mesh->ref_links               = provisioned_links_;
                     mesh->ref_slot_bytes          = rx_slot_bytes_;
@@ -2540,6 +2789,7 @@ public:
                 tx_stage_ready_       = mesh->ref_tx_stage_ready;
                 bf16_wire_ready_      = mesh->ref_bf16_wire_ready;
                 small_ring128_active_ = mesh->ref_small_ring128_ready;
+                sram_active_          = mesh->ref_sram_ready;
             }
             if (!all_p1_ok && local_err.empty()) local_err = mesh->first_err;
         }
@@ -2619,6 +2869,7 @@ public:
         }
         const std::string slot_line = ksob_slot_line(rx_slot_bytes_);
         if (rank_ == 0u && !slot_line.empty()) std::fprintf(stderr, "%s\n", slot_line.c_str());
+        say_sram_choice();
         if (rank_ == 0u && small_ring128_requested_) {
             if (small_ring128_active_) {
                 std::fprintf(stderr,
@@ -2768,6 +3019,8 @@ public:
     // ahead of launching one unbroken `PreparedChain` containing `num_ars` `kRoceInChainAr` ops.
     // Advances `small_ring_` and `endpoints_[].wqe_pi` atomically as the single source of truth so
     // any interleaved host-submitted kSob AllReduces (e.g. `idx_allreduce`) stay 100% coherent.
+    // These sums always receive in HBM: whether a sum's doorbells wait for the sum before it, which two SRAM banks
+    // need, is up to the caller's chain and not visible here.
     bool prepare_inchain_ar_batch(const uint64_t* src_vas,
                                   const uint64_t* dst_vas,
                                   uint32_t num_ars,
@@ -2955,7 +3208,7 @@ public:
             }
 
             DeferredReduceInfo dinfo{};
-            fill_deferred_reduce_info(bank, src_va, /*is_bf16=*/true, /*is_small_ring=*/true, dinfo);
+            fill_deferred_reduce_info(bank, src_va, /*is_bf16=*/true, /*is_small_ring=*/true, /*rx_sram=*/false, dinfo);
             for (uint32_t r = 0u; r < kKsobWorldSize; ++r) {
                 p.rank_rx_va[r] = dinfo.rank_va[r];
             }
@@ -3211,6 +3464,11 @@ public:
                          static_cast<unsigned long long>(ring_telemetry_.ccb_cache_misses),
                          static_cast<unsigned long long>(tx_staged_chunks_));
         }
+        if (rank_ == 0u && ready_ && sram_active_) {
+            std::fprintf(stderr, "[INFO] roce_ksob sram_rx summary: calls=%llu bank_waits=%llu\n",
+                         static_cast<unsigned long long>(ring_telemetry_.sram_calls),
+                         static_cast<unsigned long long>(ring_telemetry_.sram_bank_waits));
+        }
         if (split_inflight_active_ && mesh_ != nullptr) {
             mesh_->signal_abort(rank_, "clear: split kSob allreduce was never finished");
         }
@@ -3292,6 +3550,10 @@ public:
         local_small_rx_va_ = {};
         local_small_tx_va_ = {};
         local_bf16_tx_va_  = {};
+        local_sram_rx_va_  = {};
+        sram_plan_         = KsobSramPlan{};
+        sram_active_       = false;
+        sram_banks_.reset();
         peer_bf16_ag_va_   = {};
         bf16_rs_src_va_    = 0ULL;
         bf16_rs_ag_va_     = 0ULL;
@@ -3347,6 +3609,113 @@ private:
         for (const auto& ep : endpoints_) eps.push_back(ksob_detail::nic_watch_endpoint(ep, module));
         banz::core::nic_watch::remove(this);
         banz::core::nic_watch::add(this, eps);
+    }
+
+    // Plans this card's SRAM slots in `window`; the ranks' vote in init decides whether they are used.
+    void plan_sram_slots(const KsobSramRange& window) noexcept {
+        const KsobSramUsers users = sram_users_.value_or(ksob_sram_planner_users(window));
+        sram_plan_                = plan_ksob_sram_ring(sram_config_, world_size_, window, users);
+        for (uint32_t b = 0u; b < kKsobSramBanks; ++b) {
+            for (uint32_t sr = 0u, peer = 0u; sr < kKsobWorldSize; ++sr) {
+                local_sram_rx_va_[b][sr] = sr == rank_ ? 0ULL : sram_plan_.slot_va(b, peer++);
+            }
+        }
+    }
+
+    // One line for the choice when the switch is on: from card 0, and from every card that refused.
+    void say_sram_choice() const {
+        if (!sram_config_.on) return;
+        if (sram_active_ && rank_ == 0u) {
+            std::fprintf(stderr, "[INFO] roce_ksob sram_rx=ACTIVE (banks=%u slot=%lluB ring=%lluB base=0x%llx)\n",
+                         kKsobSramBanks, static_cast<unsigned long long>(sram_plan_.slot_bytes),
+                         static_cast<unsigned long long>(sram_plan_.ring.bytes),
+                         static_cast<unsigned long long>(sram_plan_.ring.base));
+        } else if (!sram_active_ && (rank_ == 0u || !sram_plan_.ready())) {
+            std::fprintf(stderr, "[WARN] roce_ksob sram_rx=FALLBACK_HBM (rank=%u reason=%s)\n", rank_,
+                         ksob_sram_why(sram_plan_.why));
+        }
+    }
+
+    // Whether a chunk of a sum of `wire_bytes` is received in SRAM: a function of the sizes, so every card agrees.
+    bool receives_in_sram(bool is_rs_ag, uint32_t wire_elem_bytes, uint64_t wire_bytes, size_t chunk_numel) const noexcept {
+        if (!sram_active_) return false;
+        uint64_t part = static_cast<uint64_t>(chunk_numel) * wire_elem_bytes;
+        if (is_rs_ag) {
+            std::array<banz::DeterministicArShard, ::ge::kMaxWorldSize> shards{};
+            uint32_t links = 0u;
+            if (!compute_rs_ag_shards_and_links(chunk_numel, wire_elem_bytes, shards, links)) return false;
+            part = 0ULL;
+            for (uint32_t r = 0u; r < kKsobWorldSize; ++r) {
+                part = std::max<uint64_t>(part, shards[r].byte_count(wire_elem_bytes));
+            }
+        }
+        return sram_plan_.takes(wire_elem_bytes, wire_bytes, part);
+    }
+
+    // Where `sender`'s part of a sum on ring bank `bank` lands on this card, and where this card's lands on a peer.
+    uint64_t rx_va(bool in_sram, bool is_small_ring, uint32_t bank, uint32_t sender) const noexcept {
+        if (in_sram) return local_sram_rx_va_[ksob_detail::KsobSramBanks::of(bank)][sender];
+        return is_small_ring ? local_small_rx_va_[bank][sender] : local_rx_va_[bank][sender];
+    }
+    static uint64_t peer_rx_va(const ksob_detail::KsobEndpoint& ep, bool in_sram, bool is_small_ring, uint32_t bank) noexcept {
+        if (in_sram) return ep.peer_sram_rx_va[ksob_detail::KsobSramBanks::of(bank)];
+        return is_small_ring ? ep.small_peer_rx_va[bank] : ep.peer_rx_va[bank];
+    }
+
+    // Before the doorbells of a sum that lands in the peers' SRAM bank: every card has read the bank's last sum.
+    bool wait_sram_bank_free(uint32_t ring_bank, bool fenced, double timeout_ms, std::string* err) {
+        if (sram_banks_.release(ring_bank, fenced) != ksob_detail::KsobSramRelease::kBarrier) return true;
+        const ksob_detail::KsobSramBankUse use = sram_banks_.last(ring_bank);
+        return use.ring == KsobRingClass::kSmall128 ? wait_sram_use(small_ring_, use, timeout_ms, err)
+                                                    : wait_sram_use(large_ring_, use, timeout_ms, err);
+    }
+
+    template <typename Ring>
+    bool wait_sram_use(Ring& ring, const ksob_detail::KsobSramBankUse& use, double timeout_ms, std::string* err) {
+        // The ring bank may have been used again, also by an in-chain batch, which waits for this card only. Its cycle
+        // now covers the earlier sum as well.
+        uint64_t target = ring.inflight_target[use.bank];
+        if (ring.deferred_pending[use.bank]) target = std::max(target, card_->last_async_chain_target());
+        std::string why;
+        if (target != 0ULL) {
+            if (!card_->wait_compute_cg(target, timeout_ms, &why)) {
+                why = "KsobAllReduce: SRAM bank wait_compute_cg failed: " + why;
+                mesh_->signal_abort(rank_, why);
+                poisoned_ = true;
+                if (err != nullptr) *err = why;
+                return false;
+            }
+            ring.deferred_pending[use.bank] = false;
+            retire_inflight_up_to(target);
+        }
+        bool waited = false;
+        if (!mesh_->wait_bank_generation_barrier(rank_, use.bank, ring.bank_cycle[use.bank], world_size_, timeout_ms,
+                                                 &why, use.ring, &waited)) {
+            poisoned_ = true;
+            if (err != nullptr) *err = why;
+            return false;
+        }
+        if (target != 0ULL || waited) {
+            ++ring_telemetry_.sram_bank_waits;
+            ++step_ring_telemetry_.sram_bank_waits;
+        }
+        return true;
+    }
+
+    bool bind_sram_targets(const ksob_detail::KsobMesh& mesh, uint32_t self_rank, ksob_detail::KsobEndpoint& ep,
+                           std::string& err) const {
+        for (uint32_t b = 0u; b < kKsobSramBanks; ++b) {
+            ep.peer_sram_rx_va[b] = mesh.sram_rx_va[ep.peer_rank][b][self_rank];
+            if (ep.peer_sram_rx_va[b] == 0ULL || ep.peer_sram_rx_va[b] % kKsobSramAlign != 0ULL) {
+                err = "bind_peer_targets_from_mesh: invalid peer SRAM RX VA";
+                return false;
+            }
+        }
+        if (ep.peer_sram_rx_va[0] == ep.peer_sram_rx_va[1]) {
+            err = "bind_peer_targets_from_mesh: aliased SRAM banks on peer " + std::to_string(ep.peer_rank);
+            return false;
+        }
+        return true;
     }
 
     bool init_local_resources(::ge::DirectScalCard& card,
@@ -4309,6 +4678,7 @@ private:
                 err = "bind_peer_targets_from_mesh: invalid peer_rank";
                 return false;
             }
+            if (sram_active_ && !bind_sram_targets(mesh, self_rank, ep, err)) return false;
             for (uint32_t b = 0u; b < kKsobNumBanks; ++b) {
                 ep.peer_rx_va[b]        = mesh.rx_bank_va[p][b][self_rank];
                 ep.peer_sob_lbw27[b]    = mesh.sob_lbw27[p][b];
@@ -4432,6 +4802,7 @@ private:
                                    uint64_t src_va,
                                    bool is_bf16,
                                    bool is_small_ring,
+                                   bool rx_sram,
                                    DeferredReduceInfo& out) const noexcept {
         out.reset();
         out.active        = true;
@@ -4447,7 +4818,7 @@ private:
             if (r == rank_) {
                 out.rank_va[r] = src_va;
             } else {
-                const uint64_t rva = is_small_ring ? local_small_rx_va_[bank][r] : local_rx_va_[bank][r];
+                const uint64_t rva = rx_va(rx_sram, is_small_ring, bank, r);
                 out.rank_va[r] = rva;
                 if (pi < 7u) out.peer_va[pi++] = rva;
             }
@@ -4669,8 +5040,9 @@ private:
                 {use_bf16_wire, eff_defer, chunk_rs_ag, effective_tx_sync, tx_stage_enabled_, tx_stage_ready_,
                  eff_tx_slot, c_wire_bytes, tx_stage_max_bytes_});
             const uint32_t nbanks = chunk_small_ring ? kKsobSmallNumBanks : kKsobNumBanks;
+            const bool rx_sram = receives_in_sram(chunk_rs_ag, wire_elem_bytes, wire_bytes64, chunk_elems);
             for (uint32_t bank = 0u; bank < nbanks; ++bank) {
-                if (get_or_compile_ccb(is_fp32, use_bf16_wire, chunk_small_ring, bank, active_links,
+                if (get_or_compile_ccb(is_fp32, use_bf16_wire, chunk_small_ring, rx_sram, bank, active_links,
                                        effective_tx_sync, c_pre_sig, c_split, chunk_rs_ag, chunk_tx_stage,
                                        need_cold, eff_defer, c_src, c_dst, chunk_elems, err) == nullptr) {
                     return false;
@@ -4749,6 +5121,7 @@ private:
     ksob_detail::KsobCachedCcb* get_or_compile_ccb(bool is_fp32,
                                                    bool is_bf16_wire,
                                                    bool is_small_ring,
+                                                   bool rx_sram,
                                                    uint32_t bank,
                                                    uint32_t active_links,
                                                    bool effective_tx_sync,
@@ -4794,7 +5167,8 @@ private:
             src_va,
             dst_va,
             numel,
-            epoch
+            epoch,
+            static_cast<uint8_t>(rx_sram ? 1u : 0u)
         };
         auto& active_cache    = is_small_ring ? small_ccb_cache_ : ccb_cache_;
         const size_t max_cap  = is_small_ring ? kKsobSmallMaxCachedCcbs : kKsobMaxCachedCcbs;
@@ -4828,13 +5202,14 @@ private:
         const uint32_t class_pre_dyn_core    = is_small_ring ? sync_hw_.small_pre_sig_dyn_core_addr : sync_hw_.pre_sig_dyn_core_addr;
         const uint16_t class_bank_sob_id     = is_small_ring ? sync_hw_.small_sob_id[bank] : sync_hw_.sob_id[bank];
         const uint32_t class_bank_sob_lbu32  = is_small_ring ? sync_hw_.small_sob_lbu32[bank] : sync_hw_.sob_lbu32[bank];
-        const size_t   class_rx_slot_bytes   = is_small_ring ? kKsobSmallSlotBytes : rx_slot_bytes_;
+        const size_t   ring_rx_slot_bytes    = is_small_ring ? kKsobSmallSlotBytes : rx_slot_bytes_;
+        const size_t   class_rx_slot_bytes   = rx_sram ? static_cast<size_t>(sram_plan_.slot_bytes) : ring_rx_slot_bytes;
         const size_t   class_tx_slot_bytes   = is_small_ring ? kKsobSmallSlotBytes : tx_slot_bytes_;
         const size_t   class_bf16_tx_bytes   = is_small_ring ? kKsobSmallSlotBytes : bf16_tx_slot_bytes_;
         const uint64_t class_tx_va           = is_small_ring ? local_small_tx_va_[bank] : local_tx_va_[bank];
         const uint64_t class_bf16_tx_va      = is_small_ring ? local_small_tx_va_[bank] : local_bf16_tx_va_[bank];
         const auto     class_rx_va_for_rank  = [&](uint32_t r) noexcept -> uint64_t {
-            return is_small_ring ? local_small_rx_va_[bank][r] : local_rx_va_[bank][r];
+            return rx_va(rx_sram, is_small_ring, bank, r);
         };
 
         if (is_bf16_wire && (!is_fp32 || !bf16_wire_ready_ || is_tx_staged || !class_pre_sig_ready)) {
@@ -4845,6 +5220,10 @@ private:
         const uint64_t wire_bytes64    = static_cast<uint64_t>(numel) * wire_elem_bytes;
         if (wire_bytes64 == 0ULL || wire_bytes64 > 0xFFFFFFFFULL) {
             if (err != nullptr) *err = "get_or_compile_ccb: payload bytes out of range";
+            return nullptr;
+        }
+        if (rx_sram && !receives_in_sram(is_rs_ag, wire_elem_bytes, wire_bytes64, numel)) {
+            if (err != nullptr) *err = "get_or_compile_ccb: sum does not fit the SRAM receive slots";
             return nullptr;
         }
         if (is_deferred_reduce && (is_rs_ag || is_tx_staged)) {
@@ -4936,7 +5315,7 @@ private:
             const banz::core::CommandRoom room = place_tx_copy(edma_res.image, pl_tx_copy, timeout_ms, err);
             if (room == banz::core::CommandRoom::kFault) return nullptr;
             if (room == banz::core::CommandRoom::kNone) {
-                return get_or_compile_ccb(is_fp32, is_bf16_wire, is_small_ring, bank, active_links, effective_tx_sync,
+                return get_or_compile_ccb(is_fp32, is_bf16_wire, is_small_ring, rx_sram, bank, active_links, effective_tx_sync,
                                           pre_sig_fence, is_split, is_rs_ag, /*is_tx_staged=*/false, cold_icache,
                                           is_deferred_reduce, src_va, dst_va, numel, err, timeout_ms);
             }
@@ -4998,7 +5377,7 @@ private:
                 desc.dst_hbm_va       = wire_ag_dst_va + my_off;
                 desc.algorithm        = banz::DeterministicArAlgorithm::FullMeshScatterGather;
                 for (uint32_t r = 0u; r < kKsobWorldSize; ++r) {
-                    desc.slot_hbm_vas[r] = (r == rank_) ? (wire_src_va + my_off) : local_rx_va_[bank][r];
+                    desc.slot_hbm_vas[r] = (r == rank_) ? (wire_src_va + my_off) : class_rx_va_for_rank(r);
                 }
             } else {
                 desc.numel            = numel;
@@ -5100,7 +5479,7 @@ private:
                 const uint32_t rs_off     = rs_stripe_off[peer][ep.link_idx];
                 const uint32_t rs_len     = rs_stripe_len[peer][ep.link_idx];
                 entry.ep_src_va[n_active]         = wire_src_va + p_off + static_cast<uint64_t>(rs_off);
-                entry.ep_peer_rx_va[n_active]     = ep.peer_rx_va[bank] + static_cast<uint64_t>(rs_off);
+                entry.ep_peer_rx_va[n_active]     = peer_rx_va(ep, rx_sram, false, bank) + static_cast<uint64_t>(rs_off);
                 entry.ep_peer_sob_lbw27[n_active] = ep.peer_sob_lbw27[bank];
                 entry.ep_stripe_len[n_active]     = rs_len;
 
@@ -5113,7 +5492,7 @@ private:
             } else {
                 const uint32_t off = stripe_off[ep.link_idx];
                 const uint32_t len = stripe_len[ep.link_idx];
-                const uint64_t peer_rx = is_small_ring ? ep.small_peer_rx_va[bank] : ep.peer_rx_va[bank];
+                const uint64_t peer_rx = peer_rx_va(ep, rx_sram, is_small_ring, bank);
                 const uint32_t peer_sob = is_small_ring ? ep.small_peer_sob_lbw27[bank] : ep.peer_sob_lbw27[bank];
                 entry.ep_src_va[n_active]         = wire_src_va + static_cast<uint64_t>(off);
                 entry.ep_peer_rx_va[n_active]     = peer_rx + static_cast<uint64_t>(off);
@@ -5373,6 +5752,7 @@ private:
         bool                                is_deferred_reduce = false;
         bool                                is_bf16_wire       = false;
         bool                                is_small_ring      = false;
+        bool                                rx_sram            = false;
         bool                                cold_icache        = false;
         bool                                fam_timing        = false;
         std::chrono::steady_clock::time_point t_wc0{};
@@ -5696,6 +6076,7 @@ private:
             banz::core::exchange_small_ring(total_wire_bytes, is_rs_ag, small_ring128_active_, kKsobSmallMaxBytes);
         const KsobRingClass ring_class =
             is_small_ring ? KsobRingClass::kSmall128 : KsobRingClass::kLarge16;
+        const bool rx_sram = receives_in_sram(is_rs_ag, wire_elem_bytes, total_wire_bytes, numel);
 
         const uint64_t my_global_seq = call_seq_;
         const uint32_t bank          = is_small_ring ? small_ring_.next_bank() : large_ring_.next_bank();
@@ -5732,6 +6113,7 @@ private:
         out_meta.is_deferred_reduce = defer_reduce;
         out_meta.is_bf16_wire       = is_bf16_wire;
         out_meta.is_small_ring      = is_small_ring;
+        out_meta.rx_sram            = rx_sram;
         out_meta.cold_icache        = cold_icache;
         out_meta.bank               = bank;
         out_meta.active_links       = active_links;
@@ -5745,10 +6127,12 @@ private:
                 return false;
             }
         }
+        const bool fenced = ccb1_pre_sig && card_->compute_force_order();
+        if (rx_sram && !wait_sram_bank_free(bank, fenced, timeout_ms, err)) return false;
 
         std::string cerr;
         ksob_detail::KsobCachedCcb* entry = get_or_compile_ccb(
-            is_fp32, is_bf16_wire, is_small_ring, bank, active_links, effective_tx_sync,
+            is_fp32, is_bf16_wire, is_small_ring, rx_sram, bank, active_links, effective_tx_sync,
             ccb1_pre_sig, is_split, is_rs_ag, use_tx_stage, cold_icache, defer_reduce,
             src_va, dst_va, numel, &cerr, timeout_ms);
         if (entry == nullptr) {
@@ -5922,6 +6306,12 @@ private:
             ++ring_telemetry_.large_ring_calls;
             ++step_ring_telemetry_.large_ring_calls;
         }
+        if (rx_sram) {
+            sram_banks_.take(ring_class, bank, my_global_seq);
+            ++ring_telemetry_.sram_calls;
+            ++step_ring_telemetry_.sram_calls;
+        }
+        if (fenced && !is_split) sram_banks_.note_fenced(my_global_seq);
         // Count submitted copies, including split kicks, after any command memory fallback.
         if (entry->is_tx_staged) ++tx_staged_chunks_;
         ++call_seq_;
@@ -6027,6 +6417,7 @@ private:
         bool     used_rs_ag      = false;
         bool     used_tx_stg     = false;
         bool     used_small_ring = false;
+        bool     used_sram       = false;
         std::chrono::steady_clock::time_point last_t_wait0{};
 
         for (size_t off = 0u, cidx = 0u; off < numel; off += max_chunk_elems, ++cidx) {
@@ -6060,6 +6451,7 @@ private:
             used_rs_ag      = used_rs_ag || chunk_rs_ag;
             used_tx_stg     = used_tx_stg || meta.is_tx_staged;
             used_small_ring = meta.is_small_ring;
+            used_sram       = meta.rx_sram;
             ++num_chunks;
             if (fam_timing) {
                 acc_wc_u   += fam_us(meta.t_wc0, meta.t_bw0);
@@ -6074,7 +6466,7 @@ private:
                 use_bf16_wire
                     ? (used_small_ring ? local_small_tx_va_[last_bank] : local_bf16_tx_va_[last_bank])
                     : src_va;
-            fill_deferred_reduce_info(last_bank, defer_src, use_bf16_wire, used_small_ring, *out_defer);
+            fill_deferred_reduce_info(last_bank, defer_src, use_bf16_wire, used_small_ring, used_sram, *out_defer);
         }
         ++step_fused_stats_.total_calls;
         ++total_fused_stats_.total_calls;
@@ -6249,6 +6641,7 @@ private:
         tok.is_tx_staged       = meta.is_tx_staged;
         tok.is_deferred_reduce = defer_reduce;
         tok.is_small_ring      = meta.is_small_ring;
+        tok.rx_sram            = meta.rx_sram;
         tok.effective_tx_sync  = meta.effective_tx_sync;
         tok.bank               = meta.bank;
         tok.active_links       = meta.active_links;
@@ -6314,7 +6707,7 @@ private:
 
         std::string cerr;
         ksob_detail::KsobCachedCcb* entry = get_or_compile_ccb(
-            tok.is_fp32, tok.is_bf16_wire, tok.is_small_ring, tok.bank, tok.active_links,
+            tok.is_fp32, tok.is_bf16_wire, tok.is_small_ring, tok.rx_sram, tok.bank, tok.active_links,
             tok.effective_tx_sync, split_inflight_pre_sig_, /*is_split=*/true, tok.is_rs_ag,
             tok.is_tx_staged, split_inflight_cold_ic_, tok.is_deferred_reduce,
             tok.src_va, tok.dst_va, tok.numel, &cerr, timeout_ms);
@@ -6457,7 +6850,7 @@ private:
                 tok.is_bf16_wire
                     ? (tok.is_small_ring ? local_small_tx_va_[tok.bank] : local_bf16_tx_va_[tok.bank])
                     : tok.src_va;
-            fill_deferred_reduce_info(tok.bank, defer_src, tok.is_bf16_wire, tok.is_small_ring, *out_defer);
+            fill_deferred_reduce_info(tok.bank, defer_src, tok.is_bf16_wire, tok.is_small_ring, tok.rx_sram, *out_defer);
         }
         ++step_fused_stats_.total_calls;
         ++total_fused_stats_.total_calls;
@@ -6559,6 +6952,11 @@ private:
     bool                                    small_ring128_requested_   = false;
     bool                                    small_ring128_local_ready_ = false;
     bool                                    small_ring128_active_      = false;
+    KsobSramConfig                          sram_config_{};            // before init, kept over clear()
+    std::optional<KsobSramUsers>            sram_users_{};             // the same
+    KsobSramPlan                            sram_plan_{};
+    bool                                    sram_active_               = false;  // every card has the same slots
+    ksob_detail::KsobSramBanks              sram_banks_{};
     std::array<bool, 2u>                    icache_primed_{false, false};
     bool                                    step_no_host_wait_         = true;
     bool                                    ready_                     = false;
@@ -6589,6 +6987,7 @@ private:
     std::array<uint64_t, kKsobSmallNumBanks>                             local_small_tx_va_{};
     std::array<uint64_t, kKsobNumBanks>                                  local_bf16_tx_va_{};
     std::array<uint64_t, kKsobWorldSize>                                 peer_bf16_ag_va_{};
+    std::array<std::array<uint64_t, kKsobWorldSize>, kKsobSramBanks>     local_sram_rx_va_{};
     uint64_t                                                             bf16_rs_src_va_ = 0ULL;
     uint64_t                                                             bf16_rs_ag_va_  = 0ULL;
     RoceFp32Kernel                          fp32_kernel_{};

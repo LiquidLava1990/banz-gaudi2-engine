@@ -6,6 +6,9 @@
 // Off, the hot set keeps today's reserve of 4 GiB under free memory.
 // BANZ_CORE_HOT_SCRATCH_MIB gives that scratch by number (unset: 4,096 MiB), so memory the start never takes can hold second expert copies
 // (BANZ_CORE_HOLDER_LIST: they come with the weights, before this order, and are no longer free here).
+// BANZ_CORE_HOT_SKEW_ALLOC=1 (off by default) shares the hot slots between the layers by use (hot_decode.hpp) and keeps
+// 2.2 GiB free on top of the chat memory and the scratch: the scratch is taken by the start after the set, so a floor
+// inside it would not be there once the serve runs.
 #include "banz/core/kv_card_bytes.hpp"
 
 #include <cstdint>
@@ -18,8 +21,10 @@ namespace banz::core::experts::hot_budget {
 
 inline constexpr const char* kEnvSwitch    = "BANZ_DSV41_HOT_CHAT_FIRST";
 inline constexpr const char* kEnvScratch   = "BANZ_CORE_HOT_SCRATCH_MIB";
+inline constexpr const char* kEnvSkew      = "BANZ_CORE_HOT_SKEW_ALLOC";
 inline constexpr uint64_t    kMiB          = 1024ull * 1024ull;
 inline constexpr uint64_t    kFixedScratch = 4096ull * kMiB;  // today's auto reserve: what the start takes after the set
+inline constexpr uint64_t    kSkewFreeFloor = 2253ull * kMiB;  // 2.2 GiB, up to a whole MiB: free once the start is done
 inline constexpr uint64_t    kProbeStep    = 64ull * kMiB;
 inline constexpr uint64_t    kProbeMax     = 128ull * 1024ull * kMiB;
 
@@ -37,6 +42,9 @@ inline bool scratch_from_env(uint64_t& bytes, std::string& why) { return scratch
 
 inline bool on(const char* sw) noexcept { return sw != nullptr && std::strcmp(sw, "1") == 0; }
 
+// BANZ_CORE_HOT_SKEW_ALLOC, read at the start only.
+inline bool skew_on() noexcept { return on(std::getenv(kEnvSkew)); }
+
 // One card's memory in the order the switch keeps.
 struct Card {
     uint64_t floor_tokens = 0u;             // the owner's floor of the layout, 0 where there is none
@@ -44,6 +52,7 @@ struct Card {
     uint64_t chat_held    = 0u;             // chat memory the card already holds
     uint64_t scratch      = kFixedScratch;  // fixed scratch the start takes after the hot set
     uint64_t free         = 0u;             // card memory free after the chat memory held
+    uint64_t free_floor   = 0u;             // free memory kept past the scratch (skewed hot slots), 0: none
 };
 
 // The card of a serve of layout `key` and chat memory `shape` (both from the model) with `chats` chat slots that
@@ -54,6 +63,7 @@ inline Card card(const banz::core::LayoutKey& key, const banz::core::KvShape& sh
     banz::core::CardLayout        layout{};
     c.floor_tokens = banz::core::owner_guaranteed_floor(key);
     c.chat_held    = chat_held;
+    c.free_floor   = skew_on() ? kSkewFreeFloor : 0u;
     if (c.floor_tokens > 0u && banz::core::make_layout(key, 0u, layout, nullptr)) {
         c.chat_floor = banz::core::pool_card_bytes(shape, layout, c.floor_tokens, chats);
     }
@@ -63,8 +73,8 @@ inline Card card(const banz::core::LayoutKey& key, const banz::core::KvShape& sh
 // Chat memory still owed to reach the floor.
 inline uint64_t chat_owed(const Card& c) noexcept { return c.chat_floor > c.chat_held ? c.chat_floor - c.chat_held : 0u; }
 
-// What the hot set leaves free: the chat memory owed, then the fixed scratch.
-inline uint64_t guard(const Card& c) noexcept { return chat_owed(c) + c.scratch; }
+// What the hot set leaves free: the chat memory owed, then the fixed scratch, then the free floor where there is one.
+inline uint64_t guard(const Card& c) noexcept { return chat_owed(c) + c.scratch + c.free_floor; }
 
 inline bool fits(const Card& c) noexcept { return c.free >= guard(c); }
 
@@ -81,7 +91,7 @@ inline std::string gib(uint64_t bytes) {
 inline std::string floor_text(const Card& c) {
     return "the chat floor of " + std::to_string(c.floor_tokens) + " tokens needs " + gib(c.chat_floor) +
            " on this card (" + gib(c.chat_held) + " held, " + gib(chat_owed(c)) + " owed), then the fixed scratch " +
-           gib(c.scratch);
+           gib(c.scratch) + (c.free_floor > 0u ? ", then " + gib(c.free_floor) + " kept free" : std::string());
 }
 
 inline std::string refusal(const Card& c, uint32_t rank) {

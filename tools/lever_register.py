@@ -17,6 +17,8 @@ Beside the switches the register holds the lever keys of the code (lever_keys.py
 autotune knobs; check fails on a key missing or gone) and notes from levers/notes.json (text and source) on switches,
 keys and the register. levers/core.json puts every switch in one feature with one core decision (IN, MOVE, MODEL,
 DROP; core/CORE_INVENTORY.md); seed copies it into the entry's "core" field and check fails on a switch in no feature.
+ANNOUNCED holds the entries of switches whose code is on a branch not merged yet. An entry counts only in a tree that
+reads its switch and has no register entry for it, so check passes before and after the merge; seed then writes it.
 judged: "hand" (levers/judgements.json or an entry edited by hand), "release" (state taken from a release file),
 "no" (generated only). Stdlib only; run with python3 -I.
 """
@@ -50,6 +52,45 @@ WEB_ROW = re.compile(r"^\|\s*`(GW_[A-Za-z0-9_]+)`\s*\|")
 WEB_NAME = re.compile(r"(?<![A-Z0-9_])BANZ_[A-Z0-9_]*[A-Z0-9](?![A-Z0-9_])")
 ENV_LINE = re.compile(r'^\s*(?:export\s+)?(BANZ_[A-Z0-9_]+)=(.*)$')
 ENV_DEFAULT = re.compile(r'^\$\{(BANZ_[A-Z0-9_]+):-(.*)\}$')
+DS52_ENV = "deploy/dsv41/ds52_tp4.env"
+
+
+def announced(feature: str, values: list[str], default: str, reason: str, needs: dict[str, str] | None = None,
+              text: str = "same") -> dict:
+    """A ds52 speed switch, off until a card run: its feature of levers/core.json and its judgement."""
+    status = {"dsv41": {"state": "off", "value": default, "reason": f"{reason}; no card run yet"}}
+    needed = {"kernels": [], "spec": [], "firmware": "", "switches": needs or {}}
+    return {"feature": feature, "judgement": {"kind": "speed", "values": values, "default": default, "layouts": ["TP4"],
+                                              "needs": needed, "text": text, "status": status}}
+
+
+KSOB_SRAM_ON = {"BANZ_DSV41_ROCE_KSOB_SRAM": "1"}
+ANNOUNCED = {
+    "BANZ_CORE_CM_ECB_PATCH": announced(
+        "cm_loop", ["0", "1"], "0",
+        f"1 patches the compiled expert command images in place instead of building them anew; set in {DS52_ENV}"),
+    "BANZ_DSV41_ROCE_KSOB_SRAM": announced(
+        "ksob", ["0", "1"], "0",
+        f"1 receives the BF16 sums of up to 64 rows in SRAM slots instead of the HBM ring; set in {DS52_ENV}"),
+    "BANZ_DSV41_ROCE_KSOB_SRAM_OFFSET": announced(
+        "ksob", [], "", "start of the SRAM slots in bytes, unset for right above the other users", KSOB_SRAM_ON),
+    "BANZ_DSV41_ROCE_KSOB_SRAM_BYTES": announced(
+        "ksob", [], "", "size of the SRAM slots in bytes, unset for all the room up to 1.5 MiB", KSOB_SRAM_ON),
+    "BANZ_CORE_DSPINE2_MME": announced(
+        "mtp", ["0", "1"], "0",
+        f"1 enables the MME and ring lowering helper for the block draft sidecar; set in {DS52_ENV}"),
+    "BANZ_CORE_HOT_SKEW_ALLOC": announced(
+        "hot_fp8", ["0", "1"], "0",
+        "1 shares the hot expert slots between the layers by use, 0 to 6 a layer, and keeps 2.2 GiB free past the scratch",
+        {"BANZ_DSV41_COMPACT_MOE_HOT_PER_LAYER": "1"}),
+    "BANZ_DSV41_MOE_TAIL_PRUNE_CUMPROB": announced(
+        "cm_loop", [], "", "unset for off; 0.85 to 0.99 drops a row's trailing experts once the ones before them hold that "
+        "share of its weight, in the compact expert loop only", text="changes"),
+    "BANZ_DSV41_MOE_MIN_TOPK": announced(
+        "cm_loop", ["2", "3", "4", "5", "6"], "4", "the fewest experts a pruned row keeps", text="changes"),
+    "BANZ_DSV41_DSA_TOPK": announced(
+        "key_search", ["256", "384", "512"], "512", "keys the DeepSeek key index keeps a row", text="changes"),
+}
 
 
 def levers_dir(root: pathlib.Path) -> pathlib.Path:
@@ -287,6 +328,25 @@ def plan_problems(feature: dict) -> list[str]:
     return []
 
 
+def announced_entries(register: dict, found: dict[str, list[str]], families: dict) -> list[dict]:
+    """The entries of the announced switches that this tree reads and its register lacks."""
+    known = {e.get("name") for e in register.get("levers", [])}
+    ctx = {"families": families, "web": {}, "releases": [], "live": {},
+           "judgements": {name: a["judgement"] for name, a in ANNOUNCED.items()}}
+    return [seed_entry(name, found[name], None, ctx) for name in ANNOUNCED if name in found and name not in known]
+
+
+def place_announced(core: dict | None, found: dict[str, list[str]]) -> dict | None:
+    """levers/core.json with every announced switch that this tree reads in its feature, unless the file places it."""
+    if core is None:
+        return None
+    placed = {name for feature in core.get("features", []) for name in feature.get("switches", [])}
+    missing = {name: a["feature"] for name, a in ANNOUNCED.items() if name in found and name not in placed}
+    features = [{**f, "switches": f.get("switches", []) + [n for n, home in missing.items() if home == f.get("id")]}
+                for f in core.get("features", [])]
+    return {**core, "features": features}
+
+
 def check_core(register: dict, found: dict[str, list[str]], core: dict | None) -> list[str]:
     """Every read switch in one feature with a decision; the entries' core field as levers/core.json says."""
     if core is None:
@@ -440,10 +500,16 @@ def cmd_check(args: argparse.Namespace) -> int:
     found = scan(args.root, families)
     register = load_register(args.root)
     keys = found_keys(args.root)
-    problems = (check(register, found, families) + check_keys(register, keys)
-                + check_core(register, found, load_core(args.root)) + doc_problems(args.root, register, families))
+    core = place_announced(load_core(args.root), found)
+    pending = {"levers": announced_entries(register, found, families)}
+    apply_core(pending, core)
+    complete = {**register, "levers": register["levers"] + pending["levers"]}
+    problems = (check(complete, found, families) + check_keys(register, keys)
+                + check_core(complete, found, core) + doc_problems(args.root, register, families))
     for line in problems:
         print(line)
+    for entry in pending["levers"]:
+        print(f"note: {entry['name']} is announced and read, seed will write its entry")
     print(f"{len(found)} switches read, {len(register['levers'])} registered, {len(keys)} lever keys, "
           f"{len(problems)} problem(s)")
     return 1 if problems else 0
@@ -453,10 +519,11 @@ def cmd_seed(args: argparse.Namespace) -> int:
     families = load_families(args.root)
     found = scan(args.root, families)
     web_text = args.web.read_text(encoding="utf-8", errors="replace")
+    judgements = {name: a["judgement"] for name, a in ANNOUNCED.items() if name in found}
     register = seed(load_register(args.root), found, families, web_text, load_releases(args.root),
-                    load_judgements(args.root))
+                    {**judgements, **load_judgements(args.root)})
     apply_notes(register, load_notes(args.root), found_keys(args.root))
-    apply_core(register, load_core(args.root))
+    apply_core(register, place_announced(load_core(args.root), found))
     write_text(levers_dir(args.root) / "register.json", dump_register(register))
     write_doc(args.root, register, families)
     counts = {j: sum(1 for e in register["levers"] if e["judged"] == j) for j in JUDGED}

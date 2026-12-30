@@ -654,14 +654,9 @@ bool prepare_host_kv(ss::Config& cfg, std::string& err) {
 
 // BANZ_DSV41_KV_QUANT=1 (FP4 KV pages) refuses every path whose kernels read stored KV rows as BF16.
 bool check_kv_quant(const ss::Config& cfg, std::string& err) {
-    if (!dw::kv_quant_on()) return true;
-    const bool bf16_reader = dw::mme_idx_on() ||
-                             dw::mme_attn_fp8_on() || dw::cascade_prefix_attn_on();
-    if (cfg.split && cfg.indexer && !bf16_reader) return true;
-    return (err = "BANZ_DSV41_KV_QUANT=1 needs --indexer-on-card 1, with BANZ_DSV41_MME_IDX, "
-                  "BANZ_DSV41_MME_ATTN_FP8 and "
-                  "BANZ_DSV41_CASCADE_PREFIX_ATTN off",
-            false);
+    const std::string why = sv::kv_quant_refusal({dw::kv_quant_on(), cfg.split, cfg.indexer, dw::mme_idx_on(),
+                                                  dw::mme_attn_fp8_on(), dw::cascade_prefix_attn_on()});
+    return why.empty() || (err = why, false);
 }
 
 namespace pw = banz::dsv41::prewarm;
@@ -723,15 +718,9 @@ std::string prewarm_key(uint32_t cards, const ss::Config& cfg, uint32_t pchunk) 
 // bucket the plans hold (ss::tight_buckets, already cut to its row edges and its most extra), so none of them builds a
 // chain in a chat's step. A finer bucket the list names already is warmed once.
 pw::Parsed with_finer(pw::Parsed list, uint32_t max_bucket) {
-    if (!banz::core::tight::on() || list.buckets.empty()) return list;
-    const auto today = banz::core::session::row_buckets(ss::allowed_buckets());
-    for (const uint32_t b : ss::tight_buckets()) {
-        const bool fine   = !std::binary_search(today.begin(), today.end(), b);
-        const bool listed = std::find(list.buckets.begin(), list.buckets.end(), b) != list.buckets.end();
-        if (b <= max_bucket && fine && !listed) list.buckets.push_back(b);
-    }
-    std::sort(list.buckets.begin(), list.buckets.end());
-    return list;
+    if (!banz::core::tight::on()) return list;
+    return sv::with_finer_sizes(std::move(list), banz::core::session::row_buckets(ss::allowed_buckets()),
+                                ss::tight_buckets(), max_bucket);
 }
 
 // The buckets of BANZ_DSV41_PREWARM_BUCKETS this boot warms; every entry it cannot warm is printed with its reason.
@@ -1343,7 +1332,7 @@ int runner_start(int argc, char** argv) {
     std::optional<sv::SpecDecoder> spec;
 #if BANZ_DSV41_DSPINE2
     if (g_dspine2.gate) {
-        spec.emplace(crew, *g_dspine2.gate, nextn, sv::spec_switches());
+        spec.emplace(crew, *g_dspine2.gate, nextn, sv::spec_switches(ss::row_buckets()));
         spec->publish_rows = [&crew](uint32_t slot, uint64_t id, uint32_t first,
                                      std::span<const int32_t> ids, std::string& why) {
             auto* group = crew.ranks().front()->dspine2_target.group;
@@ -1361,10 +1350,10 @@ int runner_start(int argc, char** argv) {
             },why);
         };
     }
-    else if (drafter != nullptr) spec.emplace(crew, *drafter, nextn, sv::spec_switches());
+    else if (drafter != nullptr) spec.emplace(crew, *drafter, nextn, sv::spec_switches(ss::row_buckets()));
 
 #else
-    if (drafter != nullptr) spec.emplace(crew, *drafter, nextn, sv::spec_switches());
+    if (drafter != nullptr) spec.emplace(crew, *drafter, nextn, sv::spec_switches(ss::row_buckets()));
 #endif
     sv::SpecDecoder* spec_on = spec.has_value() ? &*spec : nullptr;
     print_stats("ready");

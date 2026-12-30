@@ -11,8 +11,10 @@
 //   warm_rank(r, top)               kernels loaded once before any plan runs
 //   warm_bucket(r, rows, driver, arena)  one bucket's templates and plans
 //   plans_ok(r, err), buckets_planned(r) its last checks and what follows a finished plan
+// It also keeps the card's chain slab by launch size (hbm_slab, below): bucket_of says which bucket runs.
 #pragma once
 
+#include "banz/chain_slab_allocator.hpp"
 #include "banz/core/async_host_pipe.hpp"
 #include "banz/core/host_pages.hpp"
 #include "banz/core/serve/solo_piece.hpp"
@@ -23,16 +25,263 @@
 
 #include <algorithm>
 #include <chrono>
+#include <concepts>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <map>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <span>
 #include <string>
+#include <unordered_map>
 #include <utility>
 #include <vector>
+
+// Who holds a card's chain slab (the part of hbm_shared set aside for chain images), by launch size, and who gives room
+// back when it is full. A bucket of up to kHotMostRows rows is hot: writing steps run at it, and its images are never
+// let go here. A larger one is cold (prompt pieces). An image whose queue the card writes itself is `card_only`: host
+// memory is forbidden for it. Every other image may go to host_shared.
+//   card_only       always: when it finds no room, cold buckets let go of their chains, the one used longest ago first,
+//                   and it is tried again after each; only then is it refused.
+//   the other ones  under BANZ_CORE_TIGHT_STEP_BUCKETS=1 (`pinning`): a hot launch's image gets room the same way, a
+//                   cold launch's takes free room only. Marks keep the slab from filling up: cold images leave a fifth
+//                   of it free and hot ones a tenth, so card_only images fit without letting go of a bucket each time.
+// The books are kept with the switch off too: they are the numbers of the [STATS] hbm_shared line.
+namespace banz::core::hbm_slab {
+
+using Slab  = ::ge::ChainSlabAllocator;
+using Block = ::ge::ChainSlabAllocator::Block;
+
+inline constexpr uint32_t kHotMostRows = 48u;
+inline constexpr uint64_t kColdLeaves  = 5u;   // cold images leave slab / 5 free
+inline constexpr uint64_t kHotLeaves   = 10u;  // hot ones, and card_only images while a cold bucket can let go
+
+inline constexpr bool is_hot(uint32_t rows) noexcept { return rows <= kHotMostRows; }
+
+struct Want {
+    uint64_t bytes     = 0u;
+    bool     card_only = false;
+};
+
+struct Stats {
+    uint64_t slab_bytes    = 0u;
+    uint64_t pinned_bytes  = 0u;  // images of hot buckets, and of launches that named no bucket
+    uint64_t cold_bytes    = 0u;
+    uint64_t free_bytes    = 0u;
+    uint64_t peak_bytes    = 0u;  // the most ever in use
+    uint64_t evictions     = 0u;  // times a cold bucket let go of its chains for another image
+    uint64_t evicted_bytes = 0u;
+    uint64_t rescued       = 0u;  // card_only images that fit only after an eviction
+    uint64_t forbidden_host_spill_attempts = 0u;  // card_only images refused: only host memory had room left
+    uint64_t host_spills      = 0u;  // other images that went to host_shared
+    uint64_t host_spill_bytes = 0u;
+};
+
+// One card's books. Images are staged and launches run on the card's own thread; chains may come back from any.
+class Book {
+public:
+    // Lets go of what bucket `rows` of `rank` keeps prepared; false when it may not (its step runs) or has no plan.
+    using LetGo = bool (*)(void* rank, uint32_t rows);
+
+    // A launch of `rows` rows of `rank` starts: images staged from now on are that bucket's.
+    void enter(void* rank, LetGo let_go, uint32_t rows) {
+        const std::lock_guard<std::mutex> lock(mu_);
+        rank_   = rank;
+        let_go_ = let_go;
+        rows_   = rows;
+        use_.used(rows);
+    }
+    bool hot_launch() const {
+        const std::lock_guard<std::mutex> lock(mu_);
+        return is_hot(rows_);
+    }
+    void took(const Block& b) {
+        const std::lock_guard<std::mutex> lock(mu_);
+        held_[key(b)] = Held{rows_, b.bytes};
+        by_rows_[rows_] += b.bytes;
+        used_ += b.bytes;
+        st_.peak_bytes = std::max(st_.peak_bytes, used_);
+    }
+    void gave(const Block& b) noexcept {
+        const std::lock_guard<std::mutex> lock(mu_);
+        const auto it = held_.find(key(b));
+        if (it == held_.end()) return;
+        by_rows_[it->second.rows] -= it->second.bytes;
+        used_ -= it->second.bytes;
+        held_.erase(it);
+    }
+    // The cold bucket with images in the slab used longest ago, not the running one nor one of `asked`; 0: none.
+    uint32_t oldest_cold(std::span<const uint32_t> asked) const {
+        const std::lock_guard<std::mutex> lock(mu_);
+        if (let_go_ == nullptr) return 0u;
+        const uint32_t* const rows = use_.oldest([&](uint32_t k) {
+            return is_hot(k) || k == rows_ || bytes_of(k) == 0u || std::find(asked.begin(), asked.end(), k) != asked.end();
+        });
+        return rows == nullptr ? 0u : *rows;
+    }
+    // Asks bucket `rows` to let go; true when the slab got room back.
+    bool evict(uint32_t rows) {
+        std::unique_lock<std::mutex> lock(mu_);
+        const LetGo    let_go = let_go_;
+        void* const    rank   = rank_;
+        const uint64_t before = bytes_of(rows);
+        lock.unlock();  // the chains come back through gave()
+        if (let_go == nullptr || !let_go(rank, rows)) return false;
+        lock.lock();
+        const uint64_t freed = before - std::min(before, bytes_of(rows));
+        if (freed == 0u) return false;
+        ++st_.evictions;
+        st_.evicted_bytes += freed;
+        return true;
+    }
+    void note_rescued() { count(st_.rescued, 1u); }
+    void note_forbidden() { count(st_.forbidden_host_spill_attempts, 1u); }
+    void note_host_spill(uint64_t bytes) {
+        count(st_.host_spills, 1u);
+        count(st_.host_spill_bytes, bytes);
+    }
+    Stats stats(const Slab::Stats& slab) const {
+        const std::lock_guard<std::mutex> lock(mu_);
+        Stats s      = st_;
+        s.slab_bytes = slab.slab_bytes;
+        s.free_bytes = slab.slab_bytes - std::min(slab.slab_bytes, slab.used_bytes);
+        for (const auto& [rows, bytes] : by_rows_) (is_hot(rows) ? s.pinned_bytes : s.cold_bytes) += bytes;
+        return s;
+    }
+
+private:
+    struct Held {
+        uint32_t rows  = 0u;
+        uint64_t bytes = 0u;
+    };
+    static uint64_t key(const Block& b) noexcept { return (uint64_t(b.slab) << 40u) | b.offset; }  // a slab is < 4 GiB
+    uint64_t        bytes_of(uint32_t rows) const {
+        const auto it = by_rows_.find(rows);
+        return it == by_rows_.end() ? 0u : it->second;
+    }
+    void count(uint64_t& n, uint64_t by) {
+        const std::lock_guard<std::mutex> lock(mu_);
+        n += by;
+    }
+
+    mutable std::mutex                 mu_;
+    void*                              rank_   = nullptr;
+    LetGo                              let_go_ = nullptr;
+    uint32_t                           rows_   = 0u;  // the running launch's bucket, 0 before the first
+    tight::LastUse<uint32_t>           use_;
+    std::unordered_map<uint64_t, Held> held_;
+    std::map<uint32_t, uint64_t>       by_rows_;
+    uint64_t                           used_ = 0u;
+    Stats                              st_{};
+};
+
+struct Books {
+    std::mutex                                   mu;
+    std::map<const void*, std::shared_ptr<Book>> of;
+};
+inline Books& books() {
+    static Books* const b = new Books;  // never destroyed: a card may close after the statics are gone
+    return *b;
+}
+// The books of the card at `card`, new ones at its first use.
+inline std::shared_ptr<Book> book_of(const void* card) {
+    const std::lock_guard<std::mutex> lock(books().mu);
+    std::shared_ptr<Book>&            b = books().of[card];
+    if (b == nullptr) b = std::make_shared<Book>();
+    return b;
+}
+// The card closes: its slabs and every image in them are gone.
+inline void forget(const void* card) noexcept {
+    const std::lock_guard<std::mutex> lock(books().mu);
+    books().of.erase(card);
+}
+
+// The bytes of a slab of `slab` bytes that `want` of a hot or cold launch may fill, itself included.
+inline constexpr uint64_t ceiling(uint64_t slab, const Want& want, bool hot, bool pinning) noexcept {
+    if (!pinning) return slab;
+    return slab - slab / (hot || want.card_only ? kHotLeaves : kColdLeaves);
+}
+
+inline Block take(Book& book, Slab& slab, uint64_t bytes, uint64_t up_to) {
+    if (slab.stats().used_bytes + Slab::round_up(bytes) > up_to) return Block{};
+    const Block b = slab.allocate(bytes);
+    if (b.valid()) book.took(b);
+    return b;
+}
+
+// Room for `want` in the slab by the rules above; an invalid block: none. `finished()` waits until the card ran every
+// launch it was given (false: it failed, and nothing is let go): a chain still running must keep its memory.
+template <class Finished>
+inline Block place(Book& book, Slab& slab, const Want& want, bool pinning, const Finished& finished) {
+    const uint64_t whole = slab.stats().slab_bytes;
+    const bool     hot   = book.hot_launch();
+    const uint64_t up_to = ceiling(whole, want, hot, pinning);
+    Block          b     = take(book, slab, want.bytes, up_to);
+    if (b.valid() || whole == 0u || !(want.card_only || (pinning && hot))) return b;
+    std::vector<uint32_t> asked;
+    for (uint32_t rows = book.oldest_cold(asked); rows != 0u && !b.valid(); rows = book.oldest_cold(asked)) {
+        if (!finished()) break;
+        asked.push_back(rows);
+        if (book.evict(rows)) b = take(book, slab, want.bytes, up_to);
+    }
+    if (b.valid() && want.card_only) book.note_rescued();
+    return b.valid() || !want.card_only ? b : take(book, slab, want.bytes, whole);
+}
+
+inline void give_back(Book& book, Slab& slab, const Block& b) noexcept {
+    book.gave(b);
+    (void)slab.release(b);
+}
+
+inline std::string stats_line(const Stats& s) {
+    const auto mib = [](uint64_t bytes) { return double(bytes) / double(1u << 20u); };
+    char       line[400];
+    std::snprintf(line, sizeof(line),
+                  "slab=%.1f pinned=%.1f cold=%.1f free=%.1f peak=%.1f evicted=%.1f MiB evictions=%llu rescued=%llu "
+                  "forbidden_host_spill_attempts=%llu host_spills=%llu (%.1f MiB)",
+                  mib(s.slab_bytes), mib(s.pinned_bytes), mib(s.cold_bytes), mib(s.free_bytes), mib(s.peak_bytes),
+                  mib(s.evicted_bytes), static_cast<unsigned long long>(s.evictions),
+                  static_cast<unsigned long long>(s.rescued),
+                  static_cast<unsigned long long>(s.forbidden_host_spill_attempts),
+                  static_cast<unsigned long long>(s.host_spills), mib(s.host_spill_bytes));
+    return line;
+}
+
+// A rank whose buckets can let go of what their executors prepared.
+template <class R>
+concept LetsGo = requires(R& r) {
+    r.buckets.find(0u)->second->driver.executor().set_card(&r.card.dev());
+    r.buckets.find(0u)->second->driver.executor().clear_prepared_cache();
+    { r.buckets.find(0u)->second->driver.executor().prepared_cache_size() } -> std::convertible_to<size_t>;
+    { r.buckets.find(0u)->second->driver.executor().card() == nullptr } -> std::convertible_to<bool>;
+};
+
+// Bucket `rows` of the rank lets go of its chains and prepared launches, made again when it next runs. An executor on
+// the card is in the middle of its step: it keeps everything, whatever the books say runs.
+template <LetsGo R>
+inline bool let_go(void* rank, uint32_t rows) {
+    R&         r  = *static_cast<R*>(rank);
+    const auto it = r.buckets.find(rows);
+    if (it == r.buckets.end() || it->second == nullptr) return false;
+    auto& executor = it->second->driver.executor();
+    if (executor.card() != nullptr) return false;
+    const bool launches = executor.prepared_cache_size() > 0u;  // these go back through the card, chains by themselves
+    if (launches) executor.set_card(&r.card.dev());
+    executor.clear_prepared_cache();
+    if (launches) executor.set_card(nullptr);
+    return true;
+}
+
+// The rank's launch of `rows` rows starts.
+template <class R>
+inline void enter(R& r, uint32_t rows) {
+    if constexpr (LetsGo<R>) book_of(&r.card.dev())->enter(&r, &let_go<R>, rows);
+}
+
+}  // namespace banz::core::hbm_slab
 
 namespace banz::core::session {
 
@@ -163,17 +412,18 @@ inline std::unique_ptr<Bucket<R>> make_bucket(R& r, uint32_t rows, std::string& 
     return b;
 }
 
-// The rank's plan of padded row bucket `rows`, made on first use; nullptr with the reason on failure (a bucket past
-// the rank's max_bucket is refused, naming the switch).
+// The rank's plan of padded row bucket `rows`, made on first use and about to run (hbm_slab); nullptr with the reason on
+// failure (a bucket past the rank's max_bucket is refused, naming the switch).
 template <class R>
 inline Bucket<R>* bucket_of(R& r, uint32_t rows, std::string& err) {
     const auto it = r.buckets.find(rows);
-    if (it != r.buckets.end()) return it->second.get();
+    if (it != r.buckets.end()) return hbm_slab::enter(r, rows), it->second.get();
     if (rows > r.max_bucket) {
         return (err = "a " + std::to_string(rows) + " row bucket is past " + R::kRows.top + "'s " +
                       std::to_string(r.max_bucket) + " rows",
                 nullptr);
     }
+    hbm_slab::enter(r, rows);
     std::unique_ptr<Bucket<R>> b = make_bucket(r, rows, err);
     return b == nullptr ? nullptr : (r.buckets[rows] = std::move(b)).get();
 }
@@ -212,10 +462,12 @@ inline bool plan_buckets(R& r, uint32_t max_rows, std::string& err) {
         warm_rank(r, top);
         prewarm_feed(r, top);
         size_t warmed_plans = 1u;
+        hbm_slab::enter(r, 1u);
         warm_bucket(r, 1u, r.driver, r.arena);
         for (const uint32_t rows : sizes) {
             const auto it = r.buckets.find(rows);
             if (it == r.buckets.end() || it->second == nullptr) continue;
+            hbm_slab::enter(r, rows);
             warm_bucket(r, rows, it->second->driver, it->second->arena);
             ++warmed_plans;
         }

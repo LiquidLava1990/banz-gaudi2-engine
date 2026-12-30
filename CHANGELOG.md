@@ -2,6 +2,30 @@
 
 All notable changes to `banz-gaudi2-engine` *(formerly `banz-f1-engine`)* are documented in this file.
 
+## [v1.5.0] - `ds52` Silicon-Promoted DeepSeek-V4.1-Flash TP4 Champion (`+16.5%` 4K 4c, `+10.5%` 40K 2c), ECB Template Patching, Flat Decode Chain & Rust `16.8x` Warm-Turn Tokenize
+
+### Added
+- **Promoted `ds52` DeepSeek-V4.1-Flash-1214 TP4 Profile (`deploy/dsv41/ds52_tp4.env`):**
+  - `BANZ_CORE_TIGHT_STEP_BUCKETS=1`: `200 MiB` `hbm_shared` hot-decode LRU with cold eviction (`0` forbidden host spills).
+  - `BANZ_CORE_CM_ECB_PATCH=1`: In-place compact MoE ECB template patching (`15,774/15,774` byte-exact images; live silicon measured `6.1-14.2 us` patch vs `793-868 us` build).
+  - `BANZ_CORE_MULTISTEP_CHAIN=1`: Flat decode multistep chain (`25 -> 4` doorbells at `b=6`).
+  - `server/`: Rust warm-turn tokenize cache fix (`90.5 -> 5.4 ms` at `16c`, `16.8x` faster, `627/627` Cargo workspace tests, `0` clippy warnings).
+  - Real Cards 0-3 silicon results (`arm_champ_full`, `8/8` exact parity, Vision `4/4 PASS`, `reruns=0`, `0/8` ECC): `4K 1c 159.3 (+8.0%)`, `4K 4c 235.6 (+16.5%)`, `4K 8c 373.3 (+1.2%)`, `4K 12c 459.7`, `4K 16c 525.9`, `14K 1c 94.7`, `14K 4c 179.6`, `40K 1c 71.8 (+2.6%)`, `40K 2c 130.5 (+10.5%)` tok/s.
+- **Opt-In Default-Off Research & Engineering Modules (Zero Impact When Off):**
+  - `DSpine2-b8` accuracy fixes (`L08`/`L11`) plus MME vocab head (`L13`) and MME candidate rescore (`L15`, `574/574` winner parity) under `BANZ_CORE_DSPINE2=0` / `BANZ_CORE_DSPINE2_MME=0`.
+  - Split 24-TPC on-card expert router (`core_moe_route_24tpc_part1/2.c`, both `.text < 32 KB`) under `BANZ_CORE_MOE_ONCARD_ROUTE=0`.
+  - Skewed per-layer FP8 hot-expert allocator (`BANZ_CORE_HOT_SKEW_ALLOC=0`, `0` parity diffs; documents real `1.50 GiB` largest free block once serving).
+  - Opt-in MoE tail pruning (`kernels/src/banz_dsv4_router_prune_f32.c`, `.text = 6,144 B`) and adaptive DSA sparse top-k (`BANZ_DSV41_MOE_TAIL_PRUNE_CUMPROB=0`, `BANZ_DSV41_MOE_MIN_TOPK=4`, `BANZ_DSV41_DSA_TOPK=512`).
+  - Piecewise concurrency simulator v5 (`tools/sim_ds52/gaudi2_ds_conc_sim_v5.py`).
+
+### Fixed
+- Fixed `BANZ_DSV41_MME_ATTN_FP8_PV_COLSCALE` defaulting on to an unimplemented kernel mode (`L02`); kept `BANZ_DSV41_MME_ATTN_FP8=0`.
+- Fixed `DSpine2-b8` prefill `id=0` and `aux_fuse_slot` query-head bugs (`L08`/`L11`) and runner `dspine2_committed.hpp` GCC 13 template warnings.
+- Updated `tools/lever_register.py` (`994` switches read, `985` registered, `330` lever keys, `0` problems) and `guards/model_name_exceptions.txt` (`0` problems).
+- Hardened `cmake/ds52_*.cmake` and `test_compact_ecb_patch.cpp` for portable CPU CI with no private host paths.
+
+---
+
 ## [v1.4.0] - Common Core Architecture, Muse-Glimmer-1.5-30B DP4 (`G4`), DeepSeek-V4.1-Flash TP4 (`ds51`), Vision & Clean Code v12 Hardening
 
 ### Added

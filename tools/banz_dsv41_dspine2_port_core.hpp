@@ -24,11 +24,14 @@
 #include <algorithm>
 #include <array>
 #include <chrono>
+#include <concepts>
 #include <cstdint>
+#include <cstdio>
 #include <cstring>
 #include <exception>
 #include <filesystem>
 #include <memory>
+#include <optional>
 #include <span>
 #include <string>
 #include <type_traits>
@@ -56,7 +59,8 @@ struct Counters {
 };
 
 // The port owns only the executable slab. Charge the allocator's actual size,
-// including padding. Baseline free space cannot count as replacement savings.
+// including padding. Without a count of the free memory only the bytes the
+// built-in drafter gave back are proven, and this much of them must be left.
 inline constexpr Bytes minimum_saving = 18'100'000;
 inline Bytes net_saving(const State& s, const Allocation& a, Bytes code) noexcept {
     Bytes left = std::min(s.hbm.replaced_aligned_bytes, a.memory.reclaimed);
@@ -65,6 +69,36 @@ inline Bytes net_saving(const State& s, const Allocation& a, Bytes code) noexcep
         left -= n;
     }
     return left;
+}
+
+// What must stay free of a card's memory by the crew's own count, the margin the matrix lowering keeps as well.
+inline constexpr Bytes least_free_hbm = Bytes(4) << 30;
+
+// The crew's count of the least free memory of its cards, read at its start: the built-in drafter is gone by then and
+// nothing of this one is placed yet. Nothing where a crew keeps no count.
+template<class Crew>
+std::optional<Bytes> counted_free(Crew& crew) {
+    if constexpr (requires { { crew.free_hbm_bytes() } -> std::convertible_to<Bytes>; }) return Bytes(crew.free_hbm_bytes());
+    else return std::nullopt;
+}
+// The budget the drafter is held to. The bytes the built-in drafter gave back are a part of the counted ones. With a
+// count the drafter may take more than it replaces, as long as the margin stays. Without one the old rule holds.
+inline sp::Memory budget(sp::Memory m, std::optional<Bytes> free) noexcept {
+    if (!free) return m;
+    m.reclaimed = std::min(m.reclaimed, *free);
+    m.free_before = *free - m.reclaimed;
+    m.reserve = std::max(m.reserve, least_free_hbm);
+    return m;
+}
+inline bool admits(const State& s, const Allocation& a, Bytes code, bool counted) noexcept {
+    return a.memory.fits(a.arena_bytes + code) && (counted || net_saving(s, a, code) >= minimum_saving);
+}
+inline std::string budget_text(const State& s, const Allocation& a, Bytes code, bool counted) {
+    const auto& m = a.memory;
+    const auto n = [](Bytes b) { return std::to_string(b) + " B"; };
+    return (counted ? "counted free " + n(m.free_before + m.reclaimed) : "given back " + n(m.reclaimed) + ", no free count") +
+           ", payload " + n(m.pack) + ", arena " + n(a.arena_bytes) + ", other " + n(m.other_peak) + ", code " + n(code) +
+           ", margin " + n(m.reserve) + ", net saving " + n(net_saving(s, a, code));
 }
 
 // One page can be a persistent directory. Clone only the pages reachable
@@ -187,6 +221,7 @@ class PortCore final : public sp::LaunchPort, public sp::TargetPort {
     using Page = typename Backend::Page;
     using Slot = Root<Page>;
     using Rank = std::remove_reference_t<decltype(*std::declval<Crew&>().ranks()[0])>;
+    using Device = std::remove_reference_t<decltype(std::declval<Rank&>().card.dev())>;
     using Clock = std::chrono::steady_clock;
     struct Candidate final : sp::Snapshot {
         PortCore* owner;
@@ -206,6 +241,7 @@ class PortCore final : public sp::LaunchPort, public sp::TargetPort {
     std::array<typename Api::Block, 4> code{};
     std::array<Bytes, std::size(sp::kernels)> offsets{};
     Bytes code_bytes{};
+    bool counted{};  // the crew counts its free memory
     bool pinned{}, pending{};
     Clock::time_point started{};
     sp::DSpine2StageRunner runner;
@@ -217,6 +253,19 @@ class PortCore final : public sp::LaunchPort, public sp::TargetPort {
         if (!backend.fence(crew, err)) return false;
         pending = false;
         return true;
+    }
+
+    // The count is the crew's arithmetic, the allocator has the last word: what the drafter places later (committed rows,
+    // gather slabs) must fit now, on top of all that is placed. `other_peak` holds the lowering too, so this asks for
+    // more than is still to come.
+    static bool room_later(Device& dev, Bytes bytes, unsigned rank, std::string& err) {
+        if (bytes == 0) return true;
+        std::string why;
+        auto block = dev.alloc_hbm(bytes, &why);
+        const bool fits = block.valid() && block.bytes >= bytes;
+        if (block.valid()) dev.free_hbm(block);
+        return fits || detail::fail(err, "no room for " + std::to_string(bytes) + " B of rows and slabs on rank " +
+                                             std::to_string(rank) + (why.empty() ? "" : ": " + why));
     }
 
     bool install(const detail::Images& images, const std::array<State, 4>& states,
@@ -235,9 +284,10 @@ class PortCore final : public sp::LaunchPort, public sp::TargetPort {
             };
             if (overlaps(a.payload, a.memory.pack) || overlaps(a.arena, a.arena_bytes))
                 return detail::fail(err, "TPC code overlaps payload or arena on rank " + std::to_string(i));
-            if (net_saving(states[i], a, block.bytes) < minimum_saving ||
-                !a.memory.fits(a.arena_bytes + block.bytes))
-                return detail::fail(err, "allocator padding exceeds HBM budget on rank " + std::to_string(i));
+            if (!admits(states[i], a, block.bytes, counted))
+                return detail::fail(err, "allocator padding exceeds HBM budget on rank " + std::to_string(i) + ": " +
+                                             budget_text(states[i], a, block.bytes, counted));
+            if (!room_later(dev, a.memory.other_peak, i, err)) return false;
             for (size_t off = 0; off < images.text.size();) {
                 auto n = std::min<size_t>(dev.scratch_bytes(), images.text.size() - off);
                 std::memcpy(dev.scratch_host_ptr(), images.text.data() + off, n);
@@ -250,7 +300,7 @@ class PortCore final : public sp::LaunchPort, public sp::TargetPort {
     }
 
     bool bind(const Path& dir, const std::array<State, 4>& states,
-              const std::array<Allocation, 4>& alloc, std::string& err) {
+              std::array<Allocation, 4> alloc, std::string& err) {
         detail::Images images;
         if (!images.template resolve<Api>(dir, err)) return false;
         offsets = images.offset;
@@ -258,6 +308,8 @@ class PortCore final : public sp::LaunchPort, public sp::TargetPort {
         if (crew.ranks().size() != 4) return detail::fail(err, "expected four ranks");
         std::array<sp::Rank, 4> loaded{};
         const auto plan = sp::Scratch::plan(settings.capacity);
+        const auto free = counted_free(crew);
+        counted = free.has_value();
         for (unsigned i = 0; i < 4; ++i) {
             const auto& r = crew.ranks()[i];
             if (!r || r->rank != i || r->mtp)
@@ -269,13 +321,13 @@ class PortCore final : public sp::LaunchPort, public sp::TargetPort {
             for (unsigned j = 0; j < i; ++j)
                 if (ranks[j]->card.dev().module_id() == dev.module_id())
                     return detail::fail(err, "duplicate TP device");
-            const auto& a = alloc[i];
+            auto& a = alloc[i];
+            a.memory = budget(a.memory, free);
             if (a.arena_bytes != plan.bytes)
                 return detail::fail(err, "expected exact capacity arena on rank " + std::to_string(i));
-            const Bytes saved = net_saving(states[i], a, code_bytes);
-            if (saved < minimum_saving)
-                return detail::fail(err, "rank " + std::to_string(i) + " net saving " +
-                                     std::to_string(saved) + " B below 18100000 B");
+            const auto figures = "rank " + std::to_string(i) + " hbm: " + budget_text(states[i], a, code_bytes, counted);
+            if (!admits(states[i], a, code_bytes, counted)) return detail::fail(err, figures + ": does not fit");
+            std::fprintf(stderr, "[DSPINE2] %s\n", figures.c_str());
             loaded[i] = sp::Rank::loaded(states[i], a.payload, a.arena, a.arena_bytes, a.memory);
         }
         return runner.bind(loaded, settings, *this, err) && install(images, states, alloc, err);

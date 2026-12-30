@@ -15,7 +15,7 @@ engine/include/banz/core/boot_kernels.hpp 4
 engine/include/banz/core/chain/step_chain_opts.hpp 1
 engine/include/banz/core/chain_pool_budget.hpp 1
 engine/include/banz/core/exchange_fp32_sum.hpp 4
-engine/include/banz/core/exchange_ksob.hpp 163
+engine/include/banz/core/exchange_ksob.hpp 162
 engine/include/banz/core/exchange_ksob_early.hpp 6
 engine/include/banz/core/exchange_ksob_hold.hpp 7
 engine/include/banz/core/experts/compact_loop.hpp 27
@@ -193,6 +193,7 @@ kernels/src/banz_dsv4_mxfp4_vmoe_bf16.c 19
 kernels/src/banz_dsv4_mxfp4_vmoe_f8.c 20
 kernels/src/banz_dsv4_mxfp8_to_f8_pc.c 10
 kernels/src/banz_dsv4_router_f32.c 7
+kernels/src/banz_dsv4_router_prune_f32.c 3
 kernels/src/banz_dsv4_shared_mid_f8.c 24
 kernels/src/banz_dsv4_slice_shared_tp4.c 2
 kernels/src/banz_dsv4_sram_swiglu_f8.c 4

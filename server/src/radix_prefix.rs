@@ -19,7 +19,7 @@
 //! - Honest cache accounting: tree lookups are strictly **hints** to the runner; HTTP `usage`
 //!   `cached_tokens` MUST stay `0` unless the runner confirms actual prefill skip.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
@@ -1042,6 +1042,13 @@ pub const DEFAULT_PREFIX_TOK_CACHE_MIN_EXACT_BYTES: usize = 64;
 /// Default total memory cap (32 MiB) for [`PrefixTokenizationCache`].
 pub const DEFAULT_PREFIX_TOK_CACHE_MAX_BYTES: usize = 32 * 1024 * 1024;
 
+/// Text spans kept per served chat: every message of a chat is a span of its own, and a chat whose spans were dropped
+/// reads its whole history again each turn.
+pub const PREFIX_TOK_CACHE_SPANS_PER_CHAT: usize = 256;
+
+/// Bytes kept per served chat: one 262,144 token span with its ids and offsets.
+pub const PREFIX_TOK_CACHE_BYTES_PER_CHAT: usize = 8 * 1024 * 1024;
+
 /// Returns `true` unless `BANZ_PREFIX_TOK_CACHE` is explicitly set to `"0"`, `"false"`, `"off"`, or `"no"`.
 pub fn prefix_tok_cache_env_enabled() -> bool {
     match std::env::var("BANZ_PREFIX_TOK_CACHE") {
@@ -1159,6 +1166,10 @@ struct PrefixTokEntry {
 #[derive(Debug)]
 pub struct PrefixTokenizationCache {
     entries: Vec<PrefixTokEntry>,
+    /// Entry positions by the hash of their first 64 bytes: a lookup reads only spans that begin like the text.
+    by_head: HashMap<u64, Vec<usize>>,
+    /// Entry positions by last use, the oldest first.
+    by_age: BTreeMap<u64, usize>,
     max_entries: usize,
     min_prefix_bytes: usize,
     min_exact_bytes: usize,
@@ -1202,6 +1213,8 @@ impl PrefixTokenizationCache {
     ) -> Self {
         Self {
             entries: Vec::with_capacity(max_entries.min(64)),
+            by_head: HashMap::new(),
+            by_age: BTreeMap::new(),
             max_entries,
             min_prefix_bytes,
             min_exact_bytes,
@@ -1214,6 +1227,18 @@ impl PrefixTokenizationCache {
             anchor_rejects: 0,
             misses: 0,
             saved_input_bytes: 0,
+        }
+    }
+
+    /// Raises the caps so that `chats` chats keep their histories side by side; never lowers them, and a cache that
+    /// is off (no entries) stays off.
+    pub fn fit_chats(&mut self, chats: usize) {
+        if self.max_entries == 0 {
+            return;
+        }
+        self.max_entries = self.max_entries.max(chats.saturating_mul(PREFIX_TOK_CACHE_SPANS_PER_CHAT));
+        if self.max_bytes > 0 {
+            self.max_bytes = self.max_bytes.max(chats.saturating_mul(PREFIX_TOK_CACHE_BYTES_PER_CHAT));
         }
     }
 
@@ -1261,24 +1286,21 @@ impl PrefixTokenizationCache {
         let mut best_prefix_idx: Option<usize> = None;
         let mut best_lcp: usize = 0;
 
-        for (idx, entry) in self.entries.iter().enumerate() {
-            if entry.prefix64_hash != p64 {
-                continue;
-            }
+        // Newest first: a growing text finds its longest forerunner at once, and the shorter ones are passed over.
+        for &idx in self.by_head.get(&p64).map_or(&[][..], Vec::as_slice).iter().rev() {
+            let entry = &self.entries[idx];
             if entry.text.len() == text.len() {
                 let eh = *exact_hash_cache.get_or_insert_with(|| fnv1a_64(bytes));
                 if entry.exact_hash == eh && entry.text == text {
-                    self.lru_seq = self.lru_seq.wrapping_add(1);
-                    let seq = self.lru_seq;
-                    let ids = Arc::clone(&self.entries[idx].ids);
-                    self.entries[idx].last_used_seq = seq;
+                    let ids = Arc::clone(&entry.ids);
+                    self.touch(idx);
                     self.exact_hits += 1;
                     self.saved_input_bytes =
                         self.saved_input_bytes.saturating_add(text.len() as u64);
                     return PrefixTokLookup::ExactHit(ids);
                 }
             }
-            if text.len() >= self.min_prefix_bytes && entry.offsets.is_some() {
+            if text.len() >= self.min_prefix_bytes && entry.text.len() > best_lcp && entry.offsets.is_some() {
                 let lcp = common_prefix_bytes(&entry.text, text);
                 if lcp >= self.min_prefix_bytes && lcp > best_lcp {
                     best_lcp = lcp;
@@ -1301,8 +1323,7 @@ impl PrefixTokenizationCache {
                 })
             };
             if let Some(plan) = plan {
-                self.lru_seq = self.lru_seq.wrapping_add(1);
-                self.entries[idx].last_used_seq = self.lru_seq;
+                self.touch(idx);
                 return PrefixTokLookup::PrefixPlan(plan);
             }
         }
@@ -1342,12 +1363,11 @@ impl PrefixTokenizationCache {
         let eh = fnv1a_64(bytes);
 
         // Refresh existing exact entry in place if present.
-        if let Some(pos) = self
-            .entries
-            .iter()
-            .position(|e| e.prefix64_hash == p64 && e.text.len() == text.len() && e.exact_hash == eh && e.text == text)
-        {
-            self.lru_seq = self.lru_seq.wrapping_add(1);
+        let same_head = self.by_head.get(&p64).map_or(&[][..], Vec::as_slice);
+        if let Some(pos) = same_head.iter().copied().find(|&i| {
+            let e = &self.entries[i];
+            e.text.len() == text.len() && e.exact_hash == eh && e.text == text
+        }) {
             let old_bytes = self.entries[pos].approx_bytes;
             let new_offsets = valid_offsets.map(Arc::new);
             let keep_offsets = new_offsets.or_else(|| self.entries[pos].offsets.clone());
@@ -1359,7 +1379,7 @@ impl PrefixTokenizationCache {
             self.entries[pos].ids = Arc::new(ids);
             self.entries[pos].offsets = keep_offsets;
             self.entries[pos].approx_bytes = new_approx;
-            self.entries[pos].last_used_seq = self.lru_seq;
+            self.touch(pos);
             self.evict_if_over_budget(Some(pos));
             return;
         }
@@ -1381,6 +1401,9 @@ impl PrefixTokenizationCache {
 
         self.lru_seq = self.lru_seq.wrapping_add(1);
         self.cached_bytes = self.cached_bytes.saturating_add(approx_bytes);
+        let idx = self.entries.len();
+        self.by_head.entry(p64).or_default().push(idx);
+        self.by_age.insert(self.lru_seq, idx);
         self.entries.push(PrefixTokEntry {
             text: text.to_owned(),
             prefix64_hash: p64,
@@ -1404,19 +1427,45 @@ impl PrefixTokenizationCache {
     }
 
     fn evict_oldest_lru(&mut self, skip_idx: Option<usize>) -> bool {
-        let victim = self
-            .entries
-            .iter()
-            .enumerate()
-            .filter(|&(i, _)| Some(i) != skip_idx)
-            .min_by_key(|(_, e)| e.last_used_seq)
-            .map(|(i, _)| i);
-        let Some(idx) = victim else {
+        let Some(idx) = self.by_age.values().copied().find(|&i| Some(i) != skip_idx) else {
             return false;
         };
+        self.remove_entry(idx);
+        true
+    }
+
+    /// Makes entry `idx` the most recently used.
+    fn touch(&mut self, idx: usize) {
+        self.lru_seq = self.lru_seq.wrapping_add(1);
+        let before = std::mem::replace(&mut self.entries[idx].last_used_seq, self.lru_seq);
+        self.by_age.remove(&before);
+        self.by_age.insert(self.lru_seq, idx);
+    }
+
+    /// Drops entry `idx`; the last entry takes its position in the list and in both indexes.
+    fn remove_entry(&mut self, idx: usize) {
         let removed = self.entries.swap_remove(idx);
         self.cached_bytes = self.cached_bytes.saturating_sub(removed.approx_bytes);
-        true
+        self.by_age.remove(&removed.last_used_seq);
+        self.unlist_head(removed.prefix64_hash, idx);
+        let Some(moved) = self.entries.get(idx) else {
+            return;
+        };
+        self.by_age.insert(moved.last_used_seq, idx);
+        let from = self.entries.len();
+        if let Some(pos) = self.by_head.get_mut(&moved.prefix64_hash).and_then(|l| l.iter_mut().find(|i| **i == from)) {
+            *pos = idx;
+        }
+    }
+
+    fn unlist_head(&mut self, head: u64, idx: usize) {
+        let Some(list) = self.by_head.get_mut(&head) else {
+            return;
+        };
+        list.retain(|&i| i != idx);
+        if list.is_empty() {
+            self.by_head.remove(&head);
+        }
     }
 }
 
@@ -1957,5 +2006,61 @@ mod tests {
             cache.insert(&s, ids, Some(offs));
         }
         assert_eq!(cache.len(), 4);
+    }
+
+    /// Both indexes name every entry once, at its place, and the byte count is the sum of the entries.
+    fn assert_indexed(cache: &PrefixTokenizationCache) {
+        let mut by_head: Vec<usize> = cache.by_head.values().flatten().copied().collect();
+        by_head.sort_unstable();
+        assert_eq!(by_head, (0..cache.entries.len()).collect::<Vec<_>>());
+        assert_eq!(cache.by_age.len(), cache.entries.len());
+        for (idx, entry) in cache.entries.iter().enumerate() {
+            assert!(cache.by_head[&entry.prefix64_hash].contains(&idx));
+            assert_eq!(cache.by_age.get(&entry.last_used_seq), Some(&idx));
+        }
+        assert_eq!(cache.cached_bytes, cache.entries.iter().map(|e| e.approx_bytes).sum::<usize>());
+    }
+
+    #[test]
+    fn prefix_tok_cache_indexes_follow_a_plain_lru_list() {
+        // 40 texts with 5 different beginnings through 12 places, beside a list that is kept in order of use.
+        let text = |n: u64| format!("{} {n} {}", format!("head {} ", n % 5).repeat(10), "word ".repeat(n as usize));
+        let mut cache = PrefixTokenizationCache::new(12, 1 << 20);
+        let mut used: Vec<u64> = Vec::new();
+        let mut random = 7u64;
+        for _ in 0..5_000 {
+            random = random.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+            let n = (random >> 33) % 40;
+            let kept = used.iter().position(|&u| u == n);
+            match cache.lookup(&text(n)) {
+                PrefixTokLookup::ExactHit(ids) => assert_eq!((&ids[..], kept.is_some()), (&[n as u32][..], true)),
+                _ => {
+                    assert_eq!(kept, None, "text {n} was dropped too early");
+                    cache.insert(&text(n), vec![n as u32], None);
+                }
+            }
+            kept.map(|at| used.remove(at));
+            used.push(n);
+            if used.len() > 12 {
+                used.remove(0);
+            }
+            assert_eq!(cache.len(), used.len());
+            assert_indexed(&cache);
+        }
+    }
+
+    #[test]
+    fn prefix_tok_cache_fits_the_served_chats() {
+        let mut cache = PrefixTokenizationCache::new(64, 256);
+        cache.fit_chats(16);
+        assert_eq!(cache.max_entries, 16 * PREFIX_TOK_CACHE_SPANS_PER_CHAT);
+        assert_eq!(cache.max_bytes, 16 * PREFIX_TOK_CACHE_BYTES_PER_CHAT);
+        cache.fit_chats(1);
+        assert_eq!(cache.max_entries, 16 * PREFIX_TOK_CACHE_SPANS_PER_CHAT, "a smaller number lowers nothing");
+
+        let mut off = PrefixTokenizationCache::new(0, 256);
+        off.fit_chats(16);
+        off.insert(&"word ".repeat(100), vec![1], None);
+        assert!(off.is_empty(), "a cache that is off stays off");
     }
 }

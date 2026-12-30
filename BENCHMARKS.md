@@ -6,7 +6,38 @@ All throughput, latency, context-scaling, Vision, roofline, and grading numbers 
 
 ---
 
-## 1. Wave 48 Live Production Fleets (`real-work-llm-bench`, `0/8` ECC)
+## 1. Promoted `ds52` DeepSeek-V4.1-Flash-1214 TP4 Live Silicon Results (Modules `0-3`, `0/8` ECC)
+
+- **Config:** `deploy/dsv41/best_config.env` + `deploy/dsv41/ds52_tp4.env` (`BANZ_CORE_TIGHT_STEP_BUCKETS=1`, `BANZ_CORE_CM_ECB_PATCH=1`, `BANZ_CORE_MULTISTEP_CHAIN=1`, `BANZ_CORE_ASYNC_HOST_PIPE=1`, `BANZ_DSV41_MTP_MAX_SLOTS=24`, `MAX_SEQS=24`).
+- **Health & Parity:** `status=ok`, `boot_check=pass`, `reruns=0`, `refused_twice=0`, `8/8` exact smoke parity, **Vision `4/4 PASS`**, `sbe=0 dbe=0` across all 8 cards.
+- **Measured Host Overheads (Live Silicon / Rust Suite):** In-place compact MoE ECB patching measured **`6.1-14.2 us` patch vs `793-868 us` build** (`0` wrong, `0` refused); Rust warm-turn tokenize cache fix measured **`90.5 -> 5.4 ms` at `16c` (`16.8x`)**.
+
+| Prompt Context | Concurrency | `ds51` Baseline (W48) | Promoted `ds52` (`arm_champ_full`) | Slow-Lane tok/s | Mid TTFT | Change vs `ds51` |
+| :--- | :--- | ---: | ---: | ---: | ---: | :--- |
+| **`4K`** | `1c` | `147.5` | **`159.3`** | `180.4` | `0.62s` | **`+8.0%`** |
+| **`4K`** | `4c` | `202.3` | **`235.6`** | `72.3` | `0.70s` | **`+16.5%`** |
+| **`4K`** | `8c` | `368.9` | **`373.3`** | `48.6` | `1.06s` | **`+1.2%`** |
+| **`4K`** | `12c` | `-` | **`459.7`** | `42.5` | `0.03s` | New measured point |
+| **`4K`** | `16c` | `-` | **`525.9`** | `30.8` | `0.31s` | New measured point |
+| **`14K`** | `1c` | `111.5` | **`94.7`** | `147.0` | `1.57s` | `-15.1%` |
+| **`14K`** | `4c` | `185.6` | **`179.6`** | `38.5` | `5.73s` | `-3.2%` |
+| **`40K`** | `1c` | `70.0` | **`71.8`** | `173.0` | `4.89s` | **`+2.6%`** |
+| **`40K`** | `2c` | `118.1` | **`130.5`** | `71.6` | `5.06s` | **`+10.5%`** |
+
+### Tested on Real Silicon and Kept Off by Default (`ds52` A/B Matrix)
+
+| Switch / Arm | Real Silicon Result (`4K`, `--max-tokens 1500`) | Parity / Vision | Reason Kept Off |
+| :--- | :--- | :--- | :--- |
+| `BANZ_CORE_MOE_ONCARD_ROUTE=1` (`arm2b_l14_route`) | `1c 117.5`, `4c 218.2`, `8c 334.8 tok/s` | `8/8`, `4/4` | `-25.6%` (`1c`) / `-10.5%` (`8c`) vs host ECB-patched route |
+| `BANZ_CORE_DSPINE2=1` + `BANZ_CORE_DSPINE2_MME=1` (`arm3_l13_dspine2`) | `0.142` mean accept, ~`11-13 tok/s`, `host_spills=4096` | HTTP 500 on 1024-row chunk + Vision | `DSpine2 requires whole target rows`; `L15` MME rescore merged default off |
+| `BANZ_DSV41_MOE_TAIL_PRUNE_CUMPROB=0.94`, `MIN_TOPK=4`, `DSA_TOPK=384` (`arm4_l17_optin`) | `1c 143.9`, `4c 204.7`, `8c 356.6 tok/s` | `4/8`, `4/4` | Sync prune kernel launch costs more than dropped tail experts save |
+| `BANZ_CORE_HOT_SKEW_ALLOC=1` (CPU verified, `0` parity diffs) | Largest real free block once serving is `1.50 GiB` | CPU only | `~41` skewed vs `40` uniform experts fit; do not set with `SCRATCH_MIB=3712` |
+| `BANZ_DSV41_MME_ATTN_FP8=1` (W48 coherent check) | `735 ms` QK / `782 ms` QK+PV vs `596-603 ms` BF16 | Coherent | `+23%` to `+31%` slower at `5K` TTFT than BF16 |
+| `BANZ_DSV41_ROCE_KSOB_SRAM=1` / `BANZ_CORE_DIRECT_CHAIN_TREE=1` | `0.004-0.015 ms` / negative at `8c-16c` | Offline | Insufficient gain / regression at high concurrency |
+
+---
+
+## 2. Wave 48 Live Production Fleets (`real-work-llm-bench`, `0/8` ECC)
 
 Graded using **[real-work-llm-bench](https://github.com/LiquidLava1990/real-work-llm-bench)** (`--max-tokens 4096 --effort low --judge local`, `0` faults, `0` errors). Longer coding prompts that exceeded the `4096` token test cap were marked length-limited rather than runtime failures.
 
@@ -70,7 +101,7 @@ Graded using **[real-work-llm-bench](https://github.com/LiquidLava1990/real-work
 
 ---
 
-## 2. Experimental / Deferred: DeepSeek `DSpine2-b8` 8-Token Drafter
+## 3. Experimental / Deferred: DeepSeek `DSpine2-b8` 8-Token Drafter
 
 - Gated behind `BANZ_CORE_DSPINE2=1` (default **`0`** / off in production).
 - Executed `242` live TP4 card drafts/verifies (`1,936` drafted tokens) with `0` ECC and coherent output (`c1_probe`, `234` tok).
@@ -78,7 +109,7 @@ Graded using **[real-work-llm-bench](https://github.com/LiquidLava1990/real-work
 
 ---
 
-## 3. Historical Champion Stack & Hardware Roofline Reference
+## 4. Historical Champion Stack & Hardware Roofline Reference
 
 ### Hardware Roofline Microbenchmarks
 

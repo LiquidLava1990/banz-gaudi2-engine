@@ -15,6 +15,7 @@
 #include "banz/core/cg_watch.hpp"
 #include "banz/core/last_words.hpp"
 #include "banz/core/nic_watch.hpp"
+#include "banz/core/session/bucket_plans.hpp"
 #ifdef BANZ_DEVICE_TIMELINE
 #include "banz/device_timeline_slots.hpp"
 #include <optional>
@@ -46,6 +47,8 @@
 #endif
 
 namespace ge {
+
+namespace hbm_slab = banz::core::hbm_slab;
 
 namespace {
 
@@ -9475,8 +9478,12 @@ bool DirectScalCard::alloc_hbm_shared_qman(size_t bytes,
         return true;
     }
 
-    const ChainSlabAllocator::Block blk = chain_slab_.allocate(alloc_bytes);
+    const auto book = hbm_slab::book_of(this);
+    const ChainSlabAllocator::Block blk =
+        hbm_slab::place(*book, chain_slab_, {alloc_bytes, /*card_only=*/true}, banz::core::tight::on(),
+                        [this] { return pool_clock_.wait_done(compute_.cg_target); });
     if (!blk.valid()) {
+        book->note_forbidden();
         command_watch_.note_place("queue buffer", alloc_bytes, banz::core::ProgramPlace::kNone);
         if (err_msg) *err_msg = "alloc_hbm_shared_qman: hbm_shared_pool_ and chain_slab_ exhausted";
         return false;
@@ -9486,7 +9493,7 @@ bool DirectScalCard::alloc_hbm_shared_qman(size_t bytes,
     const uint64_t va     = align_up_u64(raw_va, kDynHbmQmanOffsetAlignBytes);
     const uint64_t pad    = va - raw_va;
     if (!validate_dyn_hbm_qman_va(va, err_msg, ecb_dev_va_, ecb_size_, scratch_dev_va_, scratch_bytes_)) {
-        (void)chain_slab_.release(blk);
+        hbm_slab::give_back(*book, chain_slab_, blk);
         return false;
     }
     out_slab_blk  = blk;
@@ -9583,7 +9590,10 @@ bool DirectScalCard::stage_hbm_tpc_chain_image(const std::vector<uint8_t>& tpc_i
 
 // A chain image goes to a chain slab first (no SCAL call), else to hbm_shared, else spills to host_shared
 // (preventing mass LRU eviction thrashing when multi-bucket working sets exceed 200 MiB hbm_shared).
-// When `allow_host_spill == false`, staging is strictly pinned to `hbm_shared` with 256B alignment.
+// When `allow_host_spill == false`, staging is strictly pinned to `hbm_shared` with 256B alignment: cold buckets let go
+// of their chains until it fits (hbm_slab in core/session/bucket_plans.hpp), and with none left it is refused. Both
+// refusals read "scal_allocate_buffer(PreparedChain)", the text the executor's make_chain_room answers to
+// (chain_out_of_room), so its own kept chains make room too before a step fails.
 bool DirectScalCard::stage_chain_image(const std::vector<uint8_t>& img, void*& out_buf,
                                        ChainSlabAllocator::Block& out_block, uint64_t& out_va, uint32_t& out_ca,
                                        std::string* err_msg, uint64_t min_hbm_slab_free_bytes,
@@ -9620,6 +9630,7 @@ bool DirectScalCard::stage_chain_image(const std::vector<uint8_t>& img, void*& o
         }();
         if ((host_spill || defer_slab_for_host) && alloc_host_buf(img.size(), buf)) {
             in_hbm = false;
+            hbm_slab::book_of(this)->note_host_spill(img.size());
             static std::atomic<uint64_t> spill_cnt{0ULL};
             const uint64_t sc = spill_cnt.fetch_add(1ULL, std::memory_order_relaxed) + 1ULL;
             if (sc == 1ULL || ((sc & (sc - 1ULL)) == 0ULL && sc >= 256ULL)) {
@@ -9642,11 +9653,14 @@ bool DirectScalCard::stage_chain_image(const std::vector<uint8_t>& img, void*& o
         if (pool != nullptr && trim_launch_buffers() > 0ULL && fn_alloc_buf(pool, retry_sz, &buf) == 0 && buf) {
             in_hbm = (pool == hbm_shared_pool_);
         } else {
-            if (!allow_host_spill) command_watch_.note_place("chain image", img.size(), banz::core::ProgramPlace::kNone);
+            if (!allow_host_spill) {
+                command_watch_.note_place("chain image", img.size(), banz::core::ProgramPlace::kNone);
+                hbm_slab::book_of(this)->note_forbidden();
+            }
             if (err_msg) {
                 *err_msg = allow_host_spill
                                ? "scal_allocate_buffer(PreparedChain) failed"
-                               : "scal_allocate_buffer(PreparedChain hbm_shared, host spill forbidden) failed";
+                               : "scal_allocate_buffer(PreparedChain) failed: hbm_shared only, host spill forbidden";
             }
             return false;
         }
@@ -9687,13 +9701,16 @@ DirectScalCard::SlabStage DirectScalCard::stage_chain_image_in_slab(const std::v
     const uint64_t req_bytes = require_256b_align
                                    ? (static_cast<uint64_t>(img.size()) + kDynHbmQmanOffsetAlignBytes)
                                    : static_cast<uint64_t>(img.size());
-    const ChainSlabAllocator::Block block = chain_slab_.allocate(req_bytes);
+    const auto book = hbm_slab::book_of(this);
+    const ChainSlabAllocator::Block block =
+        hbm_slab::place(*book, chain_slab_, {req_bytes, /*card_only=*/require_256b_align}, banz::core::tight::on(),
+                        [this] { return pool_clock_.wait_done(compute_.cg_target); });
     if (!block.valid()) return SlabStage::kNoRoom;
     const uint64_t raw_va = chain_slab_.dev_va(block);
     const uint64_t va     = require_256b_align ? align_up_u64(raw_va, kDynHbmQmanOffsetAlignBytes) : raw_va;
     const uint64_t pad    = va - raw_va;
     if (!stage_hbm_image(va, img.data(), img.size(), err_msg)) {
-        (void)chain_slab_.release(block);
+        hbm_slab::give_back(*book, chain_slab_, block);
         return SlabStage::kFailed;
     }
     out_block = block;
@@ -9704,7 +9721,7 @@ DirectScalCard::SlabStage DirectScalCard::stage_chain_image_in_slab(const std::v
 
 void DirectScalCard::release_chain_image(void* buf, const ChainSlabAllocator::Block& block) noexcept {
     if (block.valid()) {
-        (void)chain_slab_.release(block);
+        hbm_slab::give_back(*hbm_slab::book_of(this), chain_slab_, block);
         return;
     }
     if (buf && scal_api_.scal_free_buffer) reinterpret_cast<FnScalFreeBuf>(scal_api_.scal_free_buffer)(buf);
@@ -9900,6 +9917,11 @@ void DirectScalCard::gauge_command_pool() noexcept {
 }
 
 void DirectScalCard::drop_chain_slabs() noexcept {
+    if (const auto slab = chain_slab_.stats(); slab.slab_bytes > 0ULL) {
+        std::fprintf(stderr, "[STATS] hbm_shared by bucket on module %u at close: %s\n", module_id_,
+                     hbm_slab::stats_line(hbm_slab::book_of(this)->stats(slab)).c_str());
+    }
+    hbm_slab::forget(this);
     const std::vector<void*> slabs = chain_slab_.take_slabs();
     if (!scal_ || !scal_api_.scal_free_buffer) return;
     auto fn_free = reinterpret_cast<FnScalFreeBuf>(scal_api_.scal_free_buffer);

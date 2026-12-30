@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 #pragma once
 #if defined(BANZ_CORE_DSPINE2) && BANZ_CORE_DSPINE2 == 1
+#include "banz/core/key_search/list_need.hpp"
+
 #include <algorithm>
 #include <array>
 #include <cstdint>
@@ -121,10 +123,73 @@ public:
     }
 };
 
+// A launch can leave a rank without a list row that rank never reads itself. With BANZ_CORE_LIST_NEED=2 and
+// BANZ_CORE_EARLY_SHARD_LIST=1 a step of 512 rows or more makes on each rank only the key list rows of that rank's
+// attention shard (core/session/attention_step.hpp). The drafter reads the last prompt row on all four ranks, so on
+// three of them it finds what the memory held before: zeros (the "i=0 id=0" of rows 1554 and 2047) or an older list.
+// A rank cannot tell its own row from an old one, so rows of such launches are stored as unproven and pin_linear
+// settles them over the four ranks: the rank that owns the row always holds a valid copy.
+using IndexList = std::array<int32_t,512>;
+inline constexpr int32_t kNoIndex = -1;
+inline constexpr int32_t kUnmadeRow = std::numeric_limits<int32_t>::min();
+
+inline bool lists_may_be_cut() noexcept {
+    namespace ks = ::banz::core::key_search;
+    return ks::list_need_mode() >= 2u && ks::early_shard_list_on();
+}
+inline constexpr bool launch_may_cut(bool enabled, unsigned rows) noexcept {
+    return enabled && rows >= ::banz::core::key_search::kTraceEmitMinRows;
+}
+// Unproven ids are stored as -2-id, so a reader that skips negative ids never takes one for a real row.
+inline constexpr int32_t unproven(int32_t id) noexcept { return id < 0 ? id : -2 - id; }
+inline constexpr int32_t proven(int32_t id) noexcept { return id < kNoIndex ? -2 - id : id; }
+
+enum class ListState { final, unproven, unmade };
+inline ListState list_state(std::span<const int32_t,512> ids) noexcept {
+    if (ids[0] == kUnmadeRow) return ListState::unmade;
+    return ids[0] < kNoIndex ? ListState::unproven : ListState::final;
+}
+
+// Card ids carry the 128 window rows in front. Returns the first bad entry, or 512 with every id made absolute.
+inline unsigned to_absolute(IndexList& ids, int32_t limit) noexcept {
+    for (unsigned i=0; i<ids.size(); ++i)
+        if (ids[i] != kNoIndex && (ids[i] < 128 || ids[i]-128 >= limit)) return i;
+    for (auto& id : ids) if (id != kNoIndex) id -= 128;
+    return unsigned(ids.size());
+}
+// With 512 rows or fewer behind it a query picks every row, so the list is known without reading it.
+inline void every_row(IndexList& ids, int32_t limit) noexcept {
+    for (int32_t i=0; i<int32_t(ids.size()); ++i) ids[size_t(i)] = i < limit ? i : kNoIndex;
+}
+
+enum class Settled { untouched, agreed, lost };
+// One chat's list as the four ranks stored it. An old copy that differs from the owner's leaves two candidates: then
+// the list is dropped and the drafter runs on its windows alone, which costs accepted tokens but never reads a wrong row.
+inline bool settle_list(const std::array<std::span<const int32_t,512>,4>& copies, IndexList& out, Settled& how,
+                        std::string& err) {
+    unsigned finals = 0;
+    const std::span<const int32_t,512>* kept = nullptr;
+    bool agree = true;
+    for (const auto& copy : copies) {
+        const auto state = list_state(copy);
+        finals += state == ListState::final;
+        if (state != ListState::unproven) continue;
+        if (kept) agree = agree && std::equal(copy.begin(),copy.end(),kept->begin());
+        else kept = &copy;
+    }
+    how = Settled::untouched;
+    if (finals == copies.size()) return true;
+    if (finals) return reject(err,"ranks disagree on whether a prompt launch was cut");
+    how = kept && agree ? Settled::agreed : Settled::lost;
+    out.fill(kNoIndex);
+    if (how == Settled::agreed) std::transform(kept->begin(),kept->end(),out.begin(),proven);
+    return true;
+}
+
 struct Capture {
     std::vector<uint16_t> taps;
     std::array<uint16_t,5120> final_hidden;
-    std::array<std::array<int32_t,512>,2> lists;
+    std::array<IndexList,2> lists;
     std::array<float,64> phase;
     int32_t limit{};
 };
@@ -203,7 +268,8 @@ VA final_base(const Plan& plan, VA arena, unsigned rows, std::string& err, unsig
 // core_dspine2_swa_residual_bf16.c reads 64 floats as interleaved [cos_0, sin_0, ..., cos_31, sin_31].
 template<class Device, class Views>
 bool capture(Device& dev, const Views& views, unsigned row, int32_t p, unsigned final_rows,
-             VA final, VA rope, unsigned positions, Capture& dst, std::string& err) {
+             VA final, VA rope, unsigned positions, Capture& dst, std::string& err,
+             bool cut_lists = lists_may_be_cut()) {
     const auto* kv = layer20(views);
     if (!kv || !compression(kv->ratio) || kv->kv_row != 512 || kv->comp_va || !final_rows || row >= final_rows ||
         p < 0 || p == INT32_MAX || unsigned(p) >= positions || !final || final%2 ||
@@ -234,14 +300,23 @@ bool capture(Device& dev, const Views& views, unsigned row, int32_t p, unsigned 
         // Same compression ratio means the same absolute group ordinal on
         // every KV source. Only the logical window prefix is removed.
         auto& list = dst.lists[at];
-        list.fill(-1);
+        const bool cut = launch_may_cut(cut_lists,idx.table_rows);
+        if (cut && dst.limit <= int32_t(list.size())) {
+            every_row(list,dst.limit);
+            continue;
+        }
+        list.fill(kNoIndex);
         const unsigned n = std::min(512u,unsigned(dst.limit));
         if (n && !dev.read(idx.list_va+(VA(row)*idx.list_width+sink->window)*4,list.data(),n*4,err))
             return false;
-        for (auto& id : list) {
-            if (id == -1) continue;
-            if (id < 128 || id-128 >= dst.limit) return reject(err,"out-of-range compressed index");
-            id -= 128;
+        const unsigned bad = to_absolute(list,dst.limit);
+        if (cut) {
+            if (bad < list.size() || list[0] == kNoIndex) list.fill(kUnmadeRow);
+            else std::transform(list.begin(),list.end(),list.begin(),unproven);
+        } else if (bad < list.size()) {
+            return reject(err,"out-of-range compressed index (L"+std::to_string(idx.layer)+" row="+std::to_string(row)+
+                              " p="+std::to_string(p)+" lim="+std::to_string(dst.limit)+" i="+std::to_string(bad)+
+                              " id="+std::to_string(list[bad])+")");
         }
     }
     return seen == 3 || reject(err,"missing layer 36 or 32 indexer");

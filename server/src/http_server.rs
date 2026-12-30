@@ -1144,6 +1144,16 @@ impl PromptTokenizer {
         self
     }
 
+    /// Sizes the shared tokenization cache for `chats` chats at a time: with too few places each chat's turn pushes out
+    /// the spans of the others and every turn tokenizes its whole history again.
+    pub fn fit_chats(&self, chats: usize) {
+        if let Self::HuggingFace { prefix_tok_cache: Some(cache), .. } = self
+            && let Ok(mut cache) = cache.lock()
+        {
+            cache.fit_chats(chats);
+        }
+    }
+
     /// Returns a snapshot of prefix tokenization cache statistics when enabled.
     pub fn prefix_tok_cache_stats(&self) -> Option<PrefixTokCacheStats> {
         match self {
@@ -2823,6 +2833,7 @@ pub fn build_http_app_with_tokenizer(
     };
     let tier_preset = tp_tier.preset_with_max_batch(effective_max_batch)?;
     cb_cfg.max_batch_override = effective_max_batch;
+    tokenizer.fit_chats(tier_preset.burst_max_c);
     cb_cfg.nanoflow_mixed_step = levers.nanoflow_mixed_step;
     cb_cfg.adaptive_curve_k = levers.adaptive_curve_k;
     cb_cfg.prefix_prefill_skip = effective_prefix_prefill_skip;
@@ -4681,9 +4692,7 @@ async fn handle_runner_job(
             {
                 runner_saved_checkpoint_tokens = Some(ck_toks);
             }
-            if let Some(ck_bytes) = st.checkpoint_bytes
-                && ck_bytes > 0
-            {
+            if let Some(ck_bytes) = st.checkpoint_bytes {
                 runner_saved_checkpoint_bytes = Some(ck_bytes);
             }
             if let Some(sid) = st.slot_id {
@@ -5183,9 +5192,7 @@ async fn handle_runner_job(
                     {
                         runner_saved_checkpoint_tokens = Some(ck_toks);
                     }
-                    if let Some(ck_bytes) = st.checkpoint_bytes
-                        && ck_bytes > 0
-                    {
+                    if let Some(ck_bytes) = st.checkpoint_bytes {
                         runner_saved_checkpoint_bytes = Some(ck_bytes);
                     }
                     if let Some(sid) = st.slot_id {
@@ -5488,6 +5495,9 @@ async fn handle_runner_job(
                 },
             }
             let ck_slice = &prompt_tokens[..ck_len];
+            // A runner that reports 0 keeps the checkpoint in the chat's own seat: it takes no memory beside the seat
+            // and leaves with it (`checkpoint_evicted`), so the byte budget must not push it out. Only a runner that
+            // reports nothing is estimated.
             let est_bytes = runner_saved_checkpoint_bytes.unwrap_or_else(|| {
                 (ck_slice.len() as u64)
                     .saturating_mul(estimate_model_kv_bytes_per_token(&spec))

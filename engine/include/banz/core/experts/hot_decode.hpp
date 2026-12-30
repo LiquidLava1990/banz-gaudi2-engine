@@ -11,6 +11,8 @@
 // experts that were active in the previous step (the most any keep-last-step cache could serve) and the share
 // already resident in the hot set.
 
+#include <algorithm>
+#include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -85,6 +87,112 @@ inline void add_hot_retained(uint64_t* score, uint8_t* last, const uint32_t* cou
         if (on) score[e] += kHotPresenceUnit + (last[e] != 0u ? kHotRetainUnit : 0u);
         last[e] = on ? 1u : 0u;
     }
+}
+
+// ---- Skewed slots (BANZ_CORE_HOT_SKEW_ALLOC=1) ----
+// The card's hot slots are one pool. A refresh gives them to the (layer, expert) pairs with the best scores of the whole
+// card, at most kHotSkewMaxPerLayer a layer, so a layer holds slots by how concentrated its routing is and a layer
+// without hits holds none. Scores of different layers compare: a presence unit is one unpack saved in any of them.
+inline constexpr uint32_t kHotSkewMaxPerLayer = 6u;
+
+// One layer as the choice reads it. No scores: the layer takes no part, and what it holds stays.
+struct HotSkewLayer {
+    const uint64_t* score   = nullptr;  // [n_local]
+    const uint32_t* prior   = nullptr;  // [n_local] place in the list of busy experts, larger is busier; null: no list
+    const int16_t*  slot_of = nullptr;  // [n_local] 0 or more: resident
+};
+
+struct HotSkewPair {
+    uint32_t layer  = 0u;
+    uint32_t expert = 0u;
+    uint64_t score  = 0u;
+    uint32_t prior  = 0u;
+};
+
+// One slot given to `to`: a free one, or the one `from` leaves.
+struct HotSkewMove {
+    HotSkewPair to{};
+    bool        evicts = false;
+    HotSkewPair from{};
+};
+
+// Busier first; the layer and the expert only make the order total.
+inline bool hot_skew_before(const HotSkewPair& a, const HotSkewPair& b) noexcept {
+    if (a.score != b.score) return a.score > b.score;
+    if (a.prior != b.prior) return a.prior > b.prior;
+    return a.layer != b.layer ? a.layer < b.layer : a.expert < b.expert;
+}
+
+// Pairs worth a slot: routed at least once, or named by the list.
+inline std::vector<HotSkewPair> hot_skew_ranked(const std::vector<HotSkewLayer>& layers, uint32_t n_local) {
+    std::vector<HotSkewPair> out;
+    for (uint32_t l = 0u; l < layers.size(); ++l) {
+        const HotSkewLayer& in = layers[l];
+        if (in.score == nullptr) continue;
+        for (uint32_t e = 0u; e < n_local; ++e) {
+            const uint32_t prior = in.prior != nullptr ? in.prior[e] : 0u;
+            if (in.score[e] != 0u || prior != 0u) out.push_back(HotSkewPair{l, e, in.score[e], prior});
+        }
+    }
+    std::sort(out.begin(), out.end(), hot_skew_before);
+    return out;
+}
+
+// The moves of one refresh, hottest incoming pair first, for `total` slots of which `free_slots` no layer holds. A
+// resident expert leaves only for one at 1.25 times its score or more, as with even slots.
+inline std::vector<HotSkewMove> hot_skew_moves(const std::vector<HotSkewLayer>& layers, uint32_t n_local, uint32_t total,
+                                               uint32_t free_slots, uint32_t cap = kHotSkewMaxPerLayer) {
+    std::vector<HotSkewMove> moves;
+    if (n_local == 0u || total == 0u || cap == 0u) return moves;
+
+    std::vector<uint8_t>     wanted(layers.size() * n_local, 0u);
+    std::vector<uint32_t>    taken(layers.size(), 0u);
+    std::vector<HotSkewPair> incoming;
+    uint32_t                 n_wanted = 0u;
+    for (const HotSkewPair& p : hot_skew_ranked(layers, n_local)) {
+        if (n_wanted == total) break;
+        if (taken[p.layer] == cap) continue;
+        ++taken[p.layer];
+        ++n_wanted;
+        wanted[size_t(p.layer) * n_local + p.expert] = 1u;
+        const int16_t* slot_of = layers[p.layer].slot_of;
+        if (slot_of == nullptr || slot_of[p.expert] < 0) incoming.push_back(p);
+    }
+    if (incoming.empty()) return moves;
+
+    std::vector<HotSkewPair> leaving;  // resident and not wanted, coldest first
+    std::vector<uint32_t>    held(layers.size(), 0u);
+    for (uint32_t l = 0u; l < layers.size(); ++l) {
+        const HotSkewLayer& in = layers[l];
+        if (in.score == nullptr || in.slot_of == nullptr) continue;
+        for (uint32_t e = 0u; e < n_local; ++e) {
+            if (in.slot_of[e] < 0) continue;
+            ++held[l];
+            if (wanted[size_t(l) * n_local + e] == 0u) {
+                leaving.push_back(HotSkewPair{l, e, in.score[e], in.prior != nullptr ? in.prior[e] : 0u});
+            }
+        }
+    }
+    std::sort(leaving.begin(), leaving.end(),
+              [](const HotSkewPair& a, const HotSkewPair& b) noexcept { return hot_skew_before(b, a); });
+
+    for (const HotSkewPair& in : incoming) {
+        const bool full = held[in.layer] >= cap;  // then only a slot of its own layer keeps the layer at the cap
+        if (!full && free_slots > 0u) {
+            --free_slots;
+            ++held[in.layer];
+            moves.push_back(HotSkewMove{in, false, {}});
+            continue;
+        }
+        const auto out = std::find_if(leaving.begin(), leaving.end(),
+                                      [&](const HotSkewPair& p) noexcept { return !full || p.layer == in.layer; });
+        if (out == leaving.end() || in.score == 0u || in.score * 4u < out->score * 5u) continue;
+        --held[out->layer];
+        ++held[in.layer];
+        moves.push_back(HotSkewMove{in, true, *out});
+        leaving.erase(out);
+    }
+    return moves;
 }
 
 struct CmReuseCounts {
