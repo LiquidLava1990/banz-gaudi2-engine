@@ -2808,6 +2808,11 @@ include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/ds52_l15.cmake)
 include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/ds52_l14.cmake)
 include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/ds52_l16.cmake)
 include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/ds52_l17.cmake)
+include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/ds53_l18a.cmake)
+include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/ds53_l18b.cmake)
+include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/ds53_l19.cmake)
+include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/ds53_l21.cmake)
+include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/ds53_l20.cmake)
 
 # Guard against orphaned C++20 engine sources (Hardening P1-30): every engine/src/*.cpp and addons/<model>/src/*.cpp is a source of some target
 # of this build (banz_f1, banz_hbm_stream_scheduler or a part's library), compared as absolute paths.

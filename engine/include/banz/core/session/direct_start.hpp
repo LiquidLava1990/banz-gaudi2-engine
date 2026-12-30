@@ -5,6 +5,7 @@
 #include "banz/attn_softmax4.hpp"
 #include "banz/core/attention/dd_mme_attn.hpp"
 #include "banz/core/chain/kernel_text.hpp"
+#include "banz/core/chain/launch_fields.hpp"
 #include "banz/core/direct/step_engine.hpp"
 #include "banz/core/experts/even_spacing.hpp"
 #include "banz/core/room_list.hpp"
@@ -12,10 +13,17 @@
 #include "banz/core/session/direct_live.hpp"
 
 #include <algorithm>
+#include <bit>
+#include <cctype>
+#include <charconv>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
+#include <filesystem>
+#include <functional>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -136,6 +144,87 @@ bool find_or_load_kernel(Rank& r, const char* sym, direct::DirectDecodeKernelEnt
     return true;
 }
 
+// ---- Tail pruning of the expert picks inside the router's launch (direct::RouterTailPrune) ----
+// The router built with RT_ROWS4 and RT_TAIL_PRUNE: the plain router's tensors and values, then cumprob and min_topk.
+inline constexpr const char* kTailPruneRouter = "banz_route_rows4_prune_f32";
+
+// The rule two switch texts ask for. cumprob: a plain decimal from 0.85 to 0.99, else off. min_topk: one digit from 2 to
+// 6, else 4.
+inline direct::RouterTailPrune tail_prune_of(const char* cumprob, const char* min_topk) noexcept {
+    direct::RouterTailPrune rule{};
+    if (min_topk != nullptr && min_topk[0] >= '2' && min_topk[0] <= '6' && min_topk[1] == '\0') {
+        rule.min_topk = static_cast<uint32_t>(min_topk[0] - '0');
+    }
+    if (cumprob == nullptr) return rule;
+    const char* const end = cumprob + std::strlen(cumprob);
+    double            v   = 0.0;
+    const auto        got = std::from_chars(cumprob, end, v, std::chars_format::fixed);
+    if (got.ec == std::errc{} && got.ptr == end && v >= 0.85 && v <= 0.99) rule.cumprob = static_cast<float>(v);
+    return rule;
+}
+
+// The rule a model's own switches ask for: BANZ_<TAG>_MOE_TAIL_PRUNE_CUMPROB and BANZ_<TAG>_MOE_MIN_TOPK, the ones its
+// layer by layer path reads.
+inline direct::RouterTailPrune tail_prune_from_env(std::string_view tag) {
+    std::string name = "BANZ_";
+    for (const char c : tag) name += static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
+    return tail_prune_of(std::getenv((name + "_MOE_TAIL_PRUNE_CUMPROB").c_str()), std::getenv((name + "_MOE_MIN_TOPK").c_str()));
+}
+
+// What became of the fused router: not asked for, taken, no such file, or a file that does not load.
+enum class TailPruneRouter : uint8_t { kOff, kTaken, kNoFile, kBroken };
+
+// Puts the fused router in the plain one's place in `kb` when `rule` is on and `elfs` holds its file; `load(name, entry)`
+// loads a kernel by name. In every other case `kb` keeps the plain router and no rule. The ranks read one folder, so a
+// missing file leaves the plain router on all of them.
+template <class Load>
+TailPruneRouter take_tail_prune_router(const direct::RouterTailPrune& rule, const std::string& elfs, Load&& load,
+                                       direct::DirectDecodeKernelBank& kb) {
+    if (!rule.on()) return TailPruneRouter::kOff;
+    std::error_code ec;
+    if (!std::filesystem::is_regular_file(::banz::core::detail::join_elf_path(elfs, (std::string(kTailPruneRouter) + ".o").c_str()), ec)) {
+        return TailPruneRouter::kNoFile;
+    }
+    direct::DirectDecodeKernelEntry fused{};
+    if (!load(kTailPruneRouter, fused) || !fused.valid()) return TailPruneRouter::kBroken;
+    kb.router_f32   = fused;
+    kb.router_prune = rule;
+    return TailPruneRouter::kTaken;
+}
+
+// The same for the layer by layer path: a binder of the step's launches that gives the op `route` the fused router with
+// the plain launch's tensors, grid and five values, then the rule's two.
+struct TailPruneBind {
+    std::function<bool(const banz::OpDispatchRecord&, ::ge::TpcLaunchParams&, std::string*)> plain;
+    std::string             route;
+    ::ge::TpcLaunchParams   kernel;  // its kernel fields only
+    direct::RouterTailPrune rule;
+
+    bool operator()(const banz::OpDispatchRecord& rec, ::ge::TpcLaunchParams& p, std::string* e) const {
+        if (!plain(rec, p, e)) return false;
+        if (rec.op_name != route) return true;
+        ::banz::core::chain::put_kernel(p, kernel.kernel_text_hbm_va, kernel.code_hash, kernel.small_vlm);
+        p.srfs.insert(p.srfs.end(), {std::bit_cast<uint32_t>(rule.cumprob), rule.min_topk});
+        return true;
+    }
+};
+
+// Hangs it into a step's buffers. A driver keeps its buffers from step to step, so a second call changes nothing; the rule
+// holds for the whole process, so a launch binds the same way in every step. Call it before anything that prepares chains
+// with the router.
+template <class Kernel>
+void fuse_tail_prune(banz::LiveStepBuffers& bufs, std::string_view route, const Kernel& kernel, float cumprob, uint32_t min_topk) {
+    const auto hang = [&](auto& bind) {
+        if (!bind || bind.template target<TailPruneBind>() != nullptr) return;
+        TailPruneBind fused{std::move(bind), std::string(route), {}, {cumprob, min_topk}};
+        ::banz::core::chain::put_kernel(fused.kernel, kernel);
+        bind = std::move(fused);
+    };
+    if (!(cumprob > 0.0f)) return;
+    hang(bufs.tpc_params_cb);
+    hang(bufs.tpc_plan_bind_cb);
+}
+
 // The direct decode's start on a rank, part by part in the order of `start`: the first part that declines says why.
 //
 // `M`, the model's facts: Rank, Switches, Dims, Scales, KernelNames, PingPong (types); kWorld, kBuckets, kTag, kAttnKeysEnv;
@@ -227,10 +316,31 @@ struct DirectStart {
             !load(KN::kSharedMidF8, kbank.shared_mid_f8, true) || !load(KN::kRouterF32, kbank.router_f32, true)) {
             return false;
         }
+        if (!tail_prune_router()) return false;
         (void)load(KN::kCsaPoolF32, kbank.csa_pool_f32, false);
         (void)load(KN::kKvWriteBf16, kbank.kv_write_bf16, false);
         (void)load(KN::kEngramGateBf16, kbank.engram_gate_bf16, false);
         return load(KN::kKvPrepFusedBf16, kbank.kv_prep_fused_bf16, true);
+    }
+    // The router that prunes its own picks, in the plain router's place while the model's switch is set. False only when
+    // its file is there and does not load: this rank would route picks the others drop.
+    bool tail_prune_router() {
+        const direct::RouterTailPrune rule = tail_prune_from_env(M::kTag);
+        std::string                   kerr;
+        const auto by_name = [&](const char* sym, direct::DirectDecodeKernelEntry& dst) {
+            return find_or_load_kernel(r, sym, dst, r.direct_decode_live.loaded_kernels, kerr);
+        };
+        const TailPruneRouter got = take_tail_prune_router(rule, r.cfg->elfs, by_name, kbank);
+        if (got == TailPruneRouter::kBroken) return no(std::string("tail prune router ") + kTailPruneRouter + ".o: " + kerr);
+        if (r.rank == 0u && got == TailPruneRouter::kNoFile) {
+            std::fprintf(stderr, "[WARN] %s direct_decode: no %s.o in the kernel folder; the plain router keeps every pick\n",
+                         M::kTag, kTailPruneRouter);
+        }
+        if (r.rank == 0u && got == TailPruneRouter::kTaken) {
+            std::fprintf(stderr, "[INFO] %s direct_decode: tail prune inside the router (cumprob %.2f, at least %u experts a row)\n",
+                         M::kTag, static_cast<double>(rule.cumprob), rule.min_topk);
+        }
+        return true;
     }
     // Floor cuts (optional ELFs, each behind its bisect flag): the StepExecutor's collapse kernel folds the stage input
     // quant into the collapse launch, and its planner + FP8 MAC pair run the routed MoE on card.

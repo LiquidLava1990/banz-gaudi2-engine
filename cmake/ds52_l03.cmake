@@ -24,5 +24,5 @@ if(BANZ_BUILD_TESTS AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/deploy/dsv41/ds52_tp
     add_test(NAME dsv41_ds52_dry_kv_quant COMMAND bash -c "${ds52_dry}; export BANZ_DSV41_KV_QUANT=1; exec \"$0\" \"$@\""
              $<TARGET_FILE:banz_dsv41_runner> ${ds52_flags})
     set_tests_properties(dsv41_ds52_dry_kv_quant PROPERTIES WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}
-        PASS_REGULAR_EXPRESSION "DRYRUN. refused: BANZ_DSV41_KV_QUANT=1 needs")
+        PASS_REGULAR_EXPRESSION "1638400 tokens .floor 1638400, 1400 MiB a card.*DRYRUN. done")
 endif()

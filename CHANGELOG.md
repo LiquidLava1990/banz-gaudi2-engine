@@ -2,6 +2,24 @@
 
 All notable changes to `banz-gaudi2-engine` *(formerly `banz-f1-engine`)* are documented in this file.
 
+## [v1.6.0] - `ds53` Record Silicon Champion (`570.1` 4K 16c, `90.4` 40K 1c), Wave-5 `DSpine2` Hardware Shuffle Fix, Bit-Exact FP4 KV + `MME_IDX=1` & Fused Router Tail Pruning
+
+### Added
+- **Promoted `ds53` DeepSeek-V4.1-Flash-1214 TP4 Profile (`deploy/dsv41/ds53_tp4.env`):**
+  - Real Cards 0-3 silicon results (`arm_champ_full`, `8/8` exact parity, Vision `4/4 PASS`, `reruns=0`, `0/8` ECC): `4K 1c 160.3 (+8.7% vs ds51)`, `4K 4c 232.7 (+15.0%)`, `4K 8c 379.7 (+2.9%)`, `4K 12c 486.6 (+5.9% vs ds52)`, **`4K 16c 570.1 (+8.4% vs ds52)`**, `14K 1c 92.7`, `14K 4c 183.6 (+2.2%)`, **`40K 1c 90.4 (+29.1% vs ds51, +25.9% vs ds52)`**, `40K 2c 133.5 (+13.0% vs ds51)` tok/s.
+- **Wave-5 Opt-In Engineering Modules (Verified on Real Silicon, Off by Default):**
+  - **`L18a` (`cmake/ds53_l18a.cmake`):** Word-by-word audit of `389/389` MME descriptors and `56/56` barriers (`0` faults) plus direct-step layer tap guard.
+  - **`L18b` (`kernels/tpc/banz_dsv41_dspine2_b8_common.h`):** Fixed Gaudi 2 `v_f32_shuffle_b` lane-duplication bug inside `sum_quarter()` that corrupted `6,474/16,400` head marks on hardware; live `mean_accept` jumped from `0.142` to **`2.948`** (`10,564` checks, `31,132` accepted). Drafter call measured `15.0 ms` alone (`66.0 / 96.9 / 128.8 tok/s` smoke, `5/8` parity), so `BANZ_CORE_DSPINE2` stays `0` by default.
+  - **`L19` (`engine/include/banz/core/session/bucket_plans.hpp`, `tools/banz_dsv41_session.hpp`):** Fixed `DSpine2` chunked prefill and Vision (`embed`) HTTP 500s (`4/4 PASS` on live silicon) and pinned check-bucket chains in `hbm_slab`.
+  - **`L20` (`engine/include/banz/core/key_search/mme_idx.hpp`, `mme_indexer.hpp`):** Enabled bit-exact `BANZ_DSV41_MME_IDX=1` scoring directly over 4-bit KV pages (`BANZ_DSV41_KV_QUANT=1`), verified `8/8` exact and Vision `4/4` with `+3.53 GiB/card` free HBM (`11.05 GB`). Extra per-tile unpack launch slows `4K 8c-16c` and `40K`, so both stay opt-in off.
+  - **`L21` (`kernels/src/banz_dsv4_router_f32.c`, `banz_route_rows4_prune_f32.o`):** Fused trailing-expert pruning directly inside the router launch (`0` extra launches). Real silicon `4K`: `149.3 / 245.1 (+4.0% vs ds52, +19.7% vs unfused) / 385.7 (+3.3% vs ds52)` tok/s (`4/8` parity, Vision `4/4`). Kept opt-in off (`BANZ_DSV41_MOE_TAIL_PRUNE_CUMPROB=0`).
+
+### Fixed
+- Guarded optional `BANZ_DSPINE2_PACK_DIR` CTests in `cmake/ds52_{l08,l11,l13}.cmake` so CPU CI runs cleanly without local packs.
+- Registered `banz_dsv4_router_prune_f32.c` in `tools/banz_forge.py` (`ALL PASSED`) and regenerated `engine/src/kernel_arg_layouts.inc` (`test_kernel_binders`).
+
+---
+
 ## [v1.5.0] - `ds52` Silicon-Promoted DeepSeek-V4.1-Flash TP4 Champion (`+16.5%` 4K 4c, `+10.5%` 40K 2c), ECB Template Patching, Flat Decode Chain & Rust `16.8x` Warm-Turn Tokenize
 
 ### Added

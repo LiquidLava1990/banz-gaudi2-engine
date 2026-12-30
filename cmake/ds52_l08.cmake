@@ -19,8 +19,10 @@ if(BANZ_BUILD_TESTS)
     # tools/banz_dsv41_dspine2_committed.hpp compares a member with <, which gcc 13 takes for a missing template keyword.
     target_compile_options(test_dspine2_offline_parity PRIVATE -Wno-missing-template-keyword)
     add_test(NAME dspine2_offline_parity COMMAND test_dspine2_offline_parity contracts)
-    add_test(NAME dspine2_offline_parity_pack COMMAND test_dspine2_offline_parity pack ${BANZ_DSPINE2_PACK_DIR})
-    set_tests_properties(dspine2_offline_parity_pack PROPERTIES SKIP_RETURN_CODE 77)
+    if(BANZ_DSPINE2_PACK_DIR)
+        add_test(NAME dspine2_offline_parity_pack COMMAND test_dspine2_offline_parity pack ${BANZ_DSPINE2_PACK_DIR})
+        set_tests_properties(dspine2_offline_parity_pack PROPERTIES SKIP_RETURN_CODE 77)
+    endif()
 
     banz_dspine2_test(test_w38_dspine2_runtime)
     add_test(NAME w38_dspine2_runtime COMMAND test_w38_dspine2_runtime ${CMAKE_CURRENT_BINARY_DIR}/w38_dspine2_scratch)

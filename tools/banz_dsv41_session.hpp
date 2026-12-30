@@ -358,7 +358,7 @@ inline File file_of(const std::string& spec_path) {
 // `min_topk` picks, and the rest are scaled up to the row's routed scale. The loop skips negative ids.
 namespace tail_prune {
 
-inline constexpr const char* kFile = "banz_dsv4_router_prune_f32.o";
+inline constexpr const char* kFile = "banz_route_rows4_prune_f32.o";
 
 struct Rule {
     float    cumprob  = 0.0f;  // 0: off
@@ -457,6 +457,41 @@ struct CommittedDevice {
     }
     bool write(uint64_t va, void* bytes, uint64_t n, std::string& err) {
         return dspine2::target::transfer(card.dev(), va, bytes, n, true, err);
+    }
+};
+
+// The committed store as the serve loop feeds it. The loop names a picture's rows by content, with ids below 0
+// (PictureRows::match_ids) no token table holds; the cards were fed the picture token there. Those rows are kept under
+// that token, always the first one seen, so the text of a chat's kept rows never changes. Before any picture an id below
+// 0 is refused as ever.
+template <class Device>
+class PictureStore final : public dspine2::CommittedStore<Device> {
+    using Base = dspine2::CommittedStore<Device>;
+    int32_t              picture_ = -1;
+    std::vector<int32_t> ids_;
+
+public:
+    explicit PictureStore(Base&& rows) : Base(std::move(rows)) {}
+    void saw_picture(int32_t token) noexcept {
+        if (picture_ < 0) picture_ = token;
+    }
+    bool commit(unsigned slot, uint64_t generation, uint32_t first, std::span<const int32_t> history,
+                const dspine2::producer::Directory& src, std::string& err) {
+        const auto by_content = [](int32_t id) { return id < 0; };
+        if (picture_ < 0 || std::none_of(history.begin(), history.end(), by_content))
+            return Base::commit(slot, generation, first, history, src, err);
+        ids_.assign(history.begin(), history.end());
+        std::replace_if(ids_.begin(), ids_.end(), by_content, picture_);
+        return Base::commit(slot, generation, first, ids_, src, err);
+    }
+};
+
+// A rank's store, set from a plain one (dspine2_prepare_store).
+template <class Device>
+struct PictureStorePtr : std::unique_ptr<PictureStore<Device>> {
+    PictureStorePtr& operator=(std::unique_ptr<dspine2::CommittedStore<Device>> rows) {
+        this->reset(rows != nullptr ? new PictureStore<Device>(std::move(*rows)) : nullptr);
+        return *this;
     }
 };
 
@@ -1079,7 +1114,7 @@ struct Rank {
         if (!rank) dspine2_owner->epochs.reset(slot);
     }
     CommittedDevice committed_device{card};
-    std::unique_ptr<dspine2::CommittedStore<CommittedDevice>> committed;
+    PictureStorePtr<CommittedDevice> committed;
     ::banz::dsv41::dspine2::target::DirectLane dspine2_target;  // the sidecar's view of this rank's target (target.hpp)
 #endif
     TapSink                       tap_sink;        // the DSpark hidden tap logger, set on rank 0 of a DSpark run
@@ -2151,8 +2186,8 @@ struct OwnStep : cs::FusedStep<StepFacts, Rank, dw::RankDriver> {
         expert_sum->halve(cb);
         expert_sum->sum_undrained(s.bufs, key_index->chain_mode, key_index->handled, s.saved, s.wrapped);
         banz::core::head_mark("lm_ar");
+        if (main_graph) cs::fuse_tail_prune(s.bufs, StepFacts::kOps.route, r.tail_prune_kern, tail_prune::rule().cumprob, tail_prune::rule().min_topk);
         hang_loop(s);
-        hang_tail_prune(s);
         banz::core::head_mark("moe");
         hang_expert_sum(s, cb);
         banz::core::head_mark("reduce");
@@ -2385,6 +2420,24 @@ inline const std::vector<uint32_t>& tight_buckets() {
 }
 
 inline const std::vector<uint32_t>& tight_rows(const Rank&) { return tight_buckets(); }
+
+#if defined(BANZ_CORE_DSPINE2) && BANZ_CORE_DSPINE2 == 1
+// The largest bucket a check of the sidecar runs at (hbm_slab): 9 rows a chat, for the chats the port takes
+// (BANZ_CORE_DSPINE2_MAX_CHATS, 8 to 16, 8 when unset) and the slots there are. 0 without the sidecar.
+inline uint32_t check_rows_most(uint64_t set_chats, uint32_t slots, std::span<const uint32_t> sizes, uint32_t max_bucket) {
+    const uint64_t rows = 9u * std::min<uint64_t>(set_chats == 0u ? 8u : set_chats, slots);
+    uint32_t       most = 0u;
+    for (const uint32_t b : sizes) {
+        if (b <= max_bucket && (most < rows || most == 0u)) most = b;
+    }
+    return most;
+}
+inline uint32_t check_most_rows(const Rank& r) {
+    if (!dspine2_host::replaces_mtp() || r.cfg == nullptr) return 0u;
+    static const uint64_t set = digits_switch("BANZ_CORE_DSPINE2_MAX_CHATS", 8u, 16u);
+    return check_rows_most(set, r.cfg->max_slots, cs::launch_sizes(r), r.max_bucket);
+}
+#endif
 
 inline std::span<const uint32_t> row_buckets() {
     return ::banz::core::tight::on() ? std::span<const uint32_t>(tight_buckets()) : cs::row_buckets(allowed_buckets());
@@ -2871,6 +2924,11 @@ inline bool try_step_launch_direct_decode(Rank& r, BucketPlan& bp, const Inputs&
                                           const Launch& l, const LmHeadHint* lm_hint, bool has_tree_meta,
                                           bool has_custom_rope_pos, const std::vector<int32_t>* rope_positions,
                                           std::string& err) {
+#if defined(BANZ_CORE_DSPINE2) && BANZ_CORE_DSPINE2 == 1
+    // DSpine2 reads the taps of layers 21, 37, 38 and 39 on every rank. This path copies taps on rank 0 only and takes the
+    // tapped layers for neighbours, so the drafter would read an earlier step's rows. The planned step writes them all.
+    if (r.committed) return false;
+#endif
     static const bool short_mla = dw::dd_short_mla_enabled() && !dw::kv_quant_on();
     if (short_mla && l.bucket == 6u)
         return cs::try_direct_step<ShortMlaFacts>(r, bp, in, rows, l, lm_hint, has_tree_meta, has_custom_rope_pos, rope_positions, err);
@@ -3306,6 +3364,46 @@ inline bool run_row(Rank& r, const BatchRow& w, const LmHeadHint& head, std::str
 
 inline bool run_launch_body(Rank& r, BucketPlan& b, const Inputs& in, cs::LaunchRun& run, std::string& err);
 
+#if defined(BANZ_CORE_DSPINE2) && BANZ_CORE_DSPINE2 == 1
+inline bool reads_back(const BatchRow& w) noexcept { return w.want_logits || w.want_greedy || w.want_topk; }
+
+// Before a launch of the sidecar's target. A chat whose rows here are prompt text (nothing read back), a picture's or
+// turned by another position starts anew for the drafter: what its slot kept, captured and published before goes, and the
+// last piece of its prompt publishes it again. A writer's rows all read back at their own positions, so it keeps its state.
+template <class R>
+inline void forget_prompt_chats(R& r, const cs::LaunchRun& run) {
+    uint32_t last = std::numeric_limits<uint32_t>::max();
+    for (const size_t i : run.l.at) {
+        const BatchRow& w      = run.rows[i];
+        const bool      turned = w.rope_position >= 0 && w.rope_position != w.position;
+        if (w.embed != nullptr) r.committed->saw_picture(w.token);
+        if ((reads_back(w) && w.embed == nullptr && !turned) || w.slot_id == last) continue;
+        last = w.slot_id;
+        r.dspine2_reuse(last);
+    }
+}
+
+// One launch under the sidecar, always on the generic plan: `planned` (cs::step_launch) gets the turned positions and the
+// pictures' rows. The direct decode, the flat chain and the dual halves go past the taps and lists the capture reads.
+template <class R, class Planned>
+inline bool sidecar_launch(R& r, cs::LaunchRun& run, const Planned& planned, std::string& err) {
+    forget_prompt_chats(r, run);
+    const auto no_direct = [](const LmHeadHint*, bool, const std::vector<int32_t>*, std::string&) { return false; };
+    return cs::step_launch(run, no_direct, planned, err);
+}
+
+// The legs of a launch (cs::launch_row_steps). Under the sidecar one with a row that is read back stays whole: the
+// capture reads the taps of layers 21 to 39 from one plan, and a later leg's plan holds an old tap of a layer below it.
+template <class R>
+inline bool whole_for_capture(const R& r, const BatchRow* rows, const Launch& l) {
+    return r.committed && std::any_of(l.at.begin(), l.at.end(), [&](size_t i) { return reads_back(rows[i]); });
+}
+inline std::vector<banz::core::LadderRowStep> launch_row_steps(const Rank& r, const BatchRow* rows, const Launch& l) {
+    if (whole_for_capture(r, rows, l)) return {{0u, l.bucket, 0u}};
+    return cs::launch_row_steps<Rank>(r, rows, l);
+}
+#endif
+
 // One launch timed as run_wait (BANZ_CORE_STEP_HOST_TRACE=1), its prep and copies inside taken out.
 inline bool run_launch(Rank& r, BucketPlan& b, const Inputs& in, cs::LaunchRun& run, std::string& err) {
     namespace tr = ::banz::core::pipe::trace;
@@ -3314,6 +3412,9 @@ inline bool run_launch(Rank& r, BucketPlan& b, const Inputs& in, cs::LaunchRun& 
         const tr::Span span(cs::host_trace_of(r), tr::kRunWait);
         ok = run_launch_body(r, b, in, run, err);
     }
+#if defined(BANZ_CORE_DSPINE2) && BANZ_CORE_DSPINE2 == 1
+    if (dspine2_host::replaces_mtp()) ::banz::core::hbm_slab::leave(r);  // the sidecar makes its own chains between launches
+#endif
     host_launch_done(r, run.l.at.size(), static_cast<uint32_t>(run.l.bucket));
     return ok;
 }
@@ -3326,15 +3427,14 @@ inline bool run_launch_body(Rank& r, BucketPlan& b, const Inputs& in, cs::Launch
         return false;
     }
 #if defined(BANZ_CORE_DSPINE2) && BANZ_CORE_DSPINE2 == 1
-    // A whole generic plan owns both the exported activation and list VAs.
-    // Dual halves, partial ladder legs and direct chains can bypass them.
+    // A cut launch or a later leg (a prompt piece) reads nothing back, so step_leg captures nothing of it.
     if (r.committed) {
-        if (run.later || run.cut) return (err = "DSpine2 requires whole target rows", false);
-        for (auto i : run.l.at)
-            if (run.rows[i].embed || (run.rows[i].rope_position >= 0 &&
-                run.rows[i].rope_position != run.rows[i].position))
-                return (err = "DSpine2 requires ordinary text positions", false);
-        return execute_on(r,b.driver,b.arena,in,collective_on(r,b.driver,b.arena),err);
+        return sidecar_launch(
+            r, run,
+            [&](const LmHeadHint*, const std::vector<int32_t>* rope, const cs::GivenRows* given, std::string& e) {
+                return execute_on(r, b.driver, b.arena, in, collective_on(r, b.driver, b.arena), e, nullptr, rope, false, given);
+            },
+            err);
     }
 #endif
     if (r.dual_mb != nullptr) {

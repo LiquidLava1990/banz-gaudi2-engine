@@ -20,6 +20,15 @@ struct DirectDecodeKernelEntry {
     bool     valid() const noexcept { return hbm_va != 0ULL; }
 };
 
+// Tail pruning of a row's expert picks inside the router's launch: the trailing picks go (id -1, weight 0) once the ones
+// before them hold `cumprob` of the row's weight, never below `min_topk` picks. The fused router takes both as two more
+// values behind the plain router's five; every reader of the picks skips a negative id.
+struct RouterTailPrune {
+    float    cumprob  = 0.0f;  // 0: off, the plain router
+    uint32_t min_topk = 4u;
+    bool     on() const noexcept { return cumprob > 0.0f; }
+};
+
 struct DirectDecodeKernelBank {
     // 6 fused <32 KiB decode ELFs
     DirectDecodeKernelEntry hc_fused_fp8;      // hc_fused_fp8 (10T, 5 SRF)
@@ -53,6 +62,7 @@ struct DirectDecodeKernelBank {
     bool                    rmw_inter_tail64 = false;
     uint32_t                kv_gather_vectors = 1u;   // index points a row of kv_gather_bf16 (core/attention/key_gather.hpp)
     DirectDecodeKernelEntry dd_kv_keylist_turn;     // the vector key list kernel, only while the two take turns
+    RouterTailPrune         router_prune{};         // on: `router_f32` is the fused router (6T, 7 SRF) and prunes by this
 
     bool core_complete() const noexcept {
         return hc_fused_fp8.valid() && attn_glue_bf16.valid() && dq_pcie_send_bf16.valid() &&

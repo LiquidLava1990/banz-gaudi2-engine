@@ -332,14 +332,15 @@ static inline uint64 key_at(tensor logits,tensor keep,int prefix,int u,int sourc
     if(prefix) x=as_float64(as_uint64(x)|as_uint64(v_i32_ld_tnsr_b((int5){u,0},keep)));
     return score_key(x);
 }
-// Each lane gets the sum of its 16 lanes.
+// Each lane gets the sum of its 16 lanes. Without index bit 5 a shuffle gives both groups of 8 lanes the picks of the
+// first, so the two are added before it.
 static inline float64 sum_quarter(float64 x){
+    x+=v_f32_mov_group_b(x,0xffffffffu,SWAP_PAIR,x);
     float64 part[4];
     #pragma clang loop unroll(full)
     for(int v=0;v<4;++v)
         part[v]=v_f32_shuffle_b(x,(uchar256)(128+2*v),0,x)+v_f32_shuffle_b(x,(uchar256)(129+2*v),0,x);
-    float64 sum=(part[0]+part[1])+(part[2]+part[3]);
-    return sum+v_f32_mov_group_b(sum,0xffffffffu,SWAP_PAIR,sum);
+    return (part[0]+part[1])+(part[2]+part[3]);
 }
 // Each lane gets the sum of all 64. Exact for the counts here, which stay below 2^24.
 static inline uint64 total(uint64 count){

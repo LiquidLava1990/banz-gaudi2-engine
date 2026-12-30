@@ -26,6 +26,11 @@
 //     right after `idx_allreduce`, controlled by `BANZ_DSV41_MME_IDX_FUSE_EMIT=1`, default on).
 //
 // Total SRAM footprint inside `d.slots()[0]`: <= 8.39 MiB (zero extra HBM scratch allocs).
+//
+// Keys stored as 4 bit pages (core/attention/kv_page_fp4.hpp): the quant kernel reads BF16 keys alone, so each S-tile
+// takes one more launch. The page build of the key gather unpacks the tile's keys to BF16 in SRAM (two banks above the
+// layout below, at most 1 MiB), then the quant kernel reads that bank as a pool of one block, through a block table
+// that holds one zero. The unpacked keys are the BF16 pool's bits, so the scores are too. BF16 pools: nothing changes.
 
 #include "banz/core/chain/launch_fields.hpp"
 #include "banz/core/switch_text.hpp"
@@ -38,6 +43,7 @@
 #include "banz/core/chain/part_kernel.hpp"
 #include "banz/core/chain/part_ops.hpp"
 #include "banz/core/chain_pool_budget.hpp"
+#include "banz/core/attention/kv_page_fp4.hpp"
 #include "banz/core/key_search/early_shard.hpp"
 #include "banz/core/key_search/list_form.hpp"
 #include "banz/core/scalar.hpp"
@@ -135,6 +141,33 @@ inline bool mme_idx_cand_probe_gpu_on() noexcept {
     return on;
 }
 
+inline constexpr uint32_t kMmeIdxUnpackModeGather  = 0u;  // the page gather: keys to a BF16 tile
+inline constexpr uint32_t kMmeIdxUnpackFlagUseCand = 1u << 0;
+inline constexpr uint64_t kMmeIdxZeroTableBytes    = 256ULL;
+
+// How a bound key pool holds its keys: rows a block, as BF16 rows of 128 or as 4 bit pages. 0 rows: neither.
+struct MmeIdxKeyPool {
+    uint32_t block_rows = 0u;
+    bool     code_pages = false;
+};
+
+inline MmeIdxKeyPool mme_idx_key_pool(const ::ge::BlockTpcTensor& t) noexcept {
+    const uint32_t dtype = t.tensor_config & 0xFu;
+    if (t.dim_0_size == kMmeIdxDim) return {t.dim_1_size, false};
+    if (t.dim_0_size != ::banz::core::attention::kKvqLine || dtype != ::ge::kTpcDtUint8) return {};
+    const uint32_t rows = ::banz::core::attention::kvq_key_rows(t.dim_1_size);
+    return {rows, rows != 0u};
+}
+
+// The page build of the key gather, named beside the quant kernel: `<family>q_to_f8` has `<family>k_gather_fp4`.
+// Empty when the quant kernel is not named so.
+inline std::string mme_idx_unpack_name(const std::string& quant_name) {
+    static constexpr const char* kQuant = "q_to_f8";
+    const size_t                 at     = quant_name.rfind(kQuant);
+    if (at == std::string::npos || at + std::strlen(kQuant) != quant_name.size()) return {};
+    return quant_name.substr(0u, at) + "k_gather_fp4";
+}
+
 struct MmeIdxLayerPlan {
     int32_t  layer_idx    = -1;
     uint32_t rows         = 0u;
@@ -142,7 +175,8 @@ struct MmeIdxLayerPlan {
     uint32_t full_slots   = 0u;
     uint32_t ratio        = 1u;
     uint32_t use_cand     = 0u;
-    uint32_t block_size   = 0u;
+    uint32_t block_size   = 0u;     // key rows a block, whatever the pages hold
+    bool     code_pages   = false;  // keys_t is 4 bit pages U8 [256, lines, 1, pages], not BF16 [128, rows, 1, blocks]
     uint32_t num_blocks   = 0u;
     uint32_t mb           = 0u;
     uint32_t bt_rows      = 0u;
@@ -260,6 +294,13 @@ struct MmeIdxCache {
     bool                  q2f8_sv              = false, reduce_sv = false;
     bool                  kernels_tried        = false;
     bool                  logged_temp_fallback = false;
+
+    // 4 bit key pages only: the page gather, its two BF16 tile banks and the block table of one zero.
+    ::banz::core::KernelText k_unpack{};
+    bool                     unpack_borrowed = false, unpack_sv = false, unpack_tried = false;
+    uint64_t                 unpack_va = 0ULL, unpack_hash = 0ULL;
+    uint64_t                 sram_k_bf_va[2] = {0ULL, 0ULL};
+    ::ge::HbmAlloc           zero_table_hbm{};
     std::vector<uint32_t> logged_rows;
 
     // On-die SRAM layout inside `d.slots()[0]` (<= 8.39 MiB total, zero HBM spill):
@@ -505,6 +546,45 @@ struct MmeIdxCache {
         return true;
     }
 
+    // The two BF16 tile banks behind the layout of ensure_resources, inside the SRAM window; false when they do not fit.
+    bool place_unpack_banks(uint64_t sram_base, uint64_t sram_end) noexcept {
+        const uint64_t bank  = ::banz::core::scalar::align_up_256(uint64_t(kMmeIdxDim) * sram_max_s * sizeof(uint16_t));
+        const uint64_t first = ::banz::core::scalar::align_up_256(sram_base) + ::banz::core::scalar::align_up_256(sram_used_bytes);
+        if (sram_max_s == 0u || first + 2ULL * bank > sram_end) return false;
+        sram_k_bf_va[0] = first;
+        sram_k_bf_va[1] = first + bank;
+        sram_used_bytes = first + 2ULL * bank - sram_base;
+        return true;
+    }
+
+    // What 4 bit key pages need on top of ensure_resources, once a card.
+    template <class Driver>
+    bool ensure_unpack(::ge::DirectScalCard& dev, Driver& d, const std::string& elfs_dir, std::string* err) {
+        if (unpack_va != 0ULL && sram_k_bf_va[0] != 0ULL && zero_table_hbm.valid()) return true;
+        const auto refuse = [err](const char* why) {
+            if (err != nullptr) *err = std::string("mme_idx: ") + why;
+            return false;
+        };
+        if (unpack_tried) return refuse("4 bit key pages were refused before");
+        unpack_tried = true;
+        const std::string name = mme_idx_unpack_name(names.quant.name), file = name + ".o";
+        if (name.empty()) return refuse("no page gather is named beside the quant kernel");
+        if (!load_one(dev, d, elfs_dir, {name.c_str(), file.c_str()}, k_unpack, unpack_borrowed, unpack_va, unpack_hash,
+                      unpack_sv, err)) {
+            return false;
+        }
+        if (dev.scratch_host_ptr() == nullptr || dev.scratch_bytes() < kMmeIdxZeroTableBytes) return refuse("no host scratch");
+        zero_table_hbm = dev.alloc_hbm(kMmeIdxZeroTableBytes, err);
+        if (!zero_table_hbm.valid()) return false;
+        const std::array<uint8_t, kMmeIdxZeroTableBytes> zeros{};
+        if (!::banz::core::chain::copy_h2d(dev, zero_table_hbm.dev_va, zeros.data(), zeros.size(), err)) return false;
+        const auto win = dev.query_sram_window();
+        if (!win.has_value() || !place_unpack_banks(d.slots()[0], win->base + win->bytes)) {
+            return refuse("no SRAM for the unpacked key tiles");
+        }
+        return true;
+    }
+
     void drain_async(::ge::DirectScalCard& dev) noexcept {
         if (pending_async_idx && dev.is_open()) {
             std::string we;
@@ -529,8 +609,15 @@ struct MmeIdxCache {
         if (dev.is_open()) {
             if (!q2f8_borrowed && k_q2f8.text_alloc.valid()) dev.free_hbm(k_q2f8.text_alloc);
             if (!reduce_borrowed && k_reduce.text_alloc.valid()) dev.free_hbm(k_reduce.text_alloc);
+            if (!unpack_borrowed && k_unpack.text_alloc.valid()) dev.free_hbm(k_unpack.text_alloc);
+            if (zero_table_hbm.valid()) dev.free_hbm(zero_table_hbm);
             if (cand_probe_hbm.valid()) dev.free_hbm(cand_probe_hbm);
         }
+        k_unpack        = {};
+        zero_table_hbm  = {};
+        unpack_va       = unpack_hash = 0ULL;
+        unpack_borrowed = unpack_sv = unpack_tried = false;
+        sram_k_bf_va[0] = sram_k_bf_va[1] = 0ULL;
         cand_probe_hbm = {};
         k_q2f8 = k_reduce = {};
         q2f8_va = reduce_va = 0ULL;
@@ -651,7 +738,8 @@ struct MmeIdxCache {
             if (p.tensors.size() < 7u || p.srfs.size() < 3u) continue;
             const uint32_t h_local = p.tensors[0].dim_1_size;
             if (p.tensors[0].dim_0_size != kMmeIdxDim || h_local == 0u || h_local > 32u) continue;
-            if (p.tensors[4].dim_0_size != kMmeIdxDim || p.tensors[4].dim_1_size == 0u) continue;
+            const MmeIdxKeyPool pool = mme_idx_key_pool(p.tensors[4]);
+            if (pool.block_rows == 0u) continue;
             if (p.tensors[6].dim_0_size < 128u || (p.tensors[6].dim_0_size % 128u) != 0u) continue;
             if (common_h == 0u) {
                 common_h = h_local;
@@ -667,7 +755,8 @@ struct MmeIdxCache {
             lp.ratio         = std::max(1u, p.srfs[0]);
             lp.use_cand      = p.srfs[1];
             lp.w_scale_bits  = p.srfs[2];
-            lp.block_size    = p.tensors[4].dim_1_size;
+            lp.block_size    = pool.block_rows;
+            lp.code_pages    = pool.code_pages;
             lp.num_blocks    = p.tensors[4].dim_3_size;
             lp.mb            = p.tensors[3].dim_0_size;
             lp.bt_rows       = p.tensors[3].dim_1_size;
@@ -689,6 +778,12 @@ struct MmeIdxCache {
         }
 
         if (pi.layers.empty() || common_h == 0u) return nullptr;
+        const bool code_pages = std::any_of(pi.layers.begin(), pi.layers.end(),
+                                            [](const auto& kv) { return kv.second.code_pages; });
+        if (code_pages && !ensure_unpack(dev, d, elfs_dir, &warn_err)) {
+            if (rank == 0u) std::fprintf(stderr, "[WARN] %s (falling back to TPC indexer)\n", warn_err.c_str());
+            return nullptr;
+        }
 
         uint32_t r_tile = 64u;
         if (common_h <= 8u) {
@@ -868,12 +963,13 @@ struct MmeIdxCache {
         if (rank == 0u && mark_rows_logged(rows)) {
             std::fprintf(stderr,
                          "[INFO] dsv41 mme_idx: enabled (rows=%u, H=%u, R_tile=%u, S_tile=%u, "
-                         "layers=%zu, cand=%u, b2b=%u, esob=%u, wproj=%zu, post_ar=%zu, fp8_143->bf16, sram<=%.1f MiB)\n",
+                         "layers=%zu, cand=%u, b2b=%u, esob=%u, wproj=%zu, post_ar=%zu, fp8_143->bf16, sram<=%.1f MiB%s)\n",
                          rows, common_h, r_tile, pi.s_tile_cap, pi.layers.size(),
                          mme_idx_cand_on() ? 1u : 0u, mme_idx_b2b_on() ? 1u : 0u,
                          mme_idx_explicit_sob_on() ? 1u : 0u,
                          wproj_layers, post_ar_layers,
-                         static_cast<double>(sram_used_bytes) / (1024.0 * 1024.0));
+                         static_cast<double>(sram_used_bytes) / (1024.0 * 1024.0),
+                         code_pages ? ", 4 bit key pages" : "");
         }
         return &pi;
     }
@@ -950,11 +1046,49 @@ struct MmeIdxCache {
         ops.push_back(std::move(op));
     }
 
+    // Launches append_gather_k_op makes for one S-tile.
+    static size_t gather_op_count(const MmeIdxLayerPlan& lp) noexcept { return lp.code_pages ? 2u : 1u; }
+
+    // The keys of slots [s0, s0 + st_len) from their 4 bit pages to BF16 [128, st_len] in unpack bank kb.
+    void append_unpack_op(const MmeIdxLayerPlan& lp, uint32_t s0, uint32_t st_len, uint32_t s_valid_max, uint32_t bt_row,
+                          uint32_t kb, ::ge::ChainBarrierMode wait_mode, std::vector<::ge::ChainOpSpec>& ops,
+                          bool use_explicit, uint8_t sig_slot, uint32_t wait_mask) const {
+        const uint32_t    tpcs = banz::kG2DefaultTpcCores;
+        ::ge::ChainOpSpec op{};
+        op.engine_group = ::ge::kScalGroupTpc;
+        op.wait_before  = wait_mode;
+        op.signal_after = true;
+        apply_explicit_sob(op, use_explicit, sig_slot, wait_mask);
+        ::banz::core::chain::put_kernel(op.tpc, unpack_va, unpack_hash, unpack_sv);
+        ::banz::core::chain::put_grid(op.tpc, {st_len, 1u}, {(st_len + tpcs - 1u) / tpcs, 1u});
+        op.tpc.tensors = {lp.keys_t, lp.bt_t, lp.cand_t,
+                          ::ge::make_tpc_tensor_2d(sram_k_bf_va[kb], ::ge::kTpcDtBf16, kMmeIdxDim, st_len)};
+        op.tpc.srfs    = {kMmeIdxUnpackModeGather, s0, st_len, s_valid_max, bt_row,
+                          lp.use_cand != 0u ? kMmeIdxUnpackFlagUseCand : 0u};
+        ops.push_back(std::move(op));
+    }
+
+    // The unpacked bank kb as the quant kernel's pool: one block of st_len rows, its table one zero.
+    ::ge::BlockTpcTensor unpacked_pool(uint32_t kb, uint32_t st_len) const noexcept {
+        ::ge::BlockTpcTensor t = ::ge::make_tpc_tensor_2d(sram_k_bf_va[kb], ::ge::kTpcDtBf16, kMmeIdxDim, st_len);
+        t.tensor_config        = (t.tensor_config & ~(7u << 16u)) | (3u << 16u);  // rank 4
+        t.dim_2_size = t.dim_3_size = 1u;
+        t.dim_2_stride = t.dim_3_stride = kMmeIdxDim * st_len;
+        return t;
+    }
+
     void append_gather_k_op(const MmeIdxLayerPlan& lp, uint32_t s0, uint32_t st_len, uint32_t s_valid_max,
                             uint32_t bt_row, uint32_t kb, ::ge::ChainBarrierMode wait_mode,
                             std::vector<::ge::ChainOpSpec>& ops,
                             bool use_explicit = false, uint8_t sig_slot = 0u, uint32_t wait_mask = 0u) const {
         const uint32_t tpcs  = banz::kG2DefaultTpcCores;
+        if (lp.code_pages) {
+            // Behind the caller's waits; the quant then waits on the unpack alone and signals the tile's slot again,
+            // so the matrix job, which waits on that slot's last signal, reads the finished FP8 keys.
+            append_unpack_op(lp, s0, st_len, s_valid_max, bt_row, kb, wait_mode, ops, use_explicit, sig_slot, wait_mask);
+            wait_mode = ::ge::ChainBarrierMode::kWaitTpc;
+            wait_mask = 1u << sig_slot;
+        }
         const auto     kf8_t = ::ge::make_tpc_tensor_2d(sram_k_f8_va[kb], ::ge::kTpcDtUint8, kMmeIdxDim, st_len);
         const auto     ksc_t = ::ge::make_tpc_tensor_2d(sram_k_sc_va[kb], ::ge::kTpcDtFp32, st_len, 1u);
 
@@ -965,9 +1099,15 @@ struct MmeIdxCache {
         apply_explicit_sob(op, use_explicit, sig_slot, wait_mask);
         ::banz::core::chain::put_kernel(op.tpc, q2f8_va, q2f8_hash, q2f8_sv);
         ::banz::core::chain::put_grid(op.tpc, {st_len, 1u}, {(st_len + tpcs - 1u) / tpcs, 1u});
-        op.tpc.tensors            = {lp.keys_t, lp.bt_t, lp.cand_t, kf8_t, ksc_t};
-        op.tpc.srfs               = {kMmeIdxQ2F8ModeGatherK, s0, st_len, s_valid_max, 0u, bt_row,
-                                     lp.use_cand != 0u ? kMmeIdxQ2F8FlagUseCand : 0u};
+        if (lp.code_pages) {
+            const auto zero_t = ::ge::make_tpc_tensor_2d(zero_table_hbm.dev_va, ::ge::kTpcDtInt32, 1u, 1u);
+            op.tpc.tensors    = {unpacked_pool(kb, st_len), zero_t, zero_t, kf8_t, ksc_t};
+            op.tpc.srfs       = {kMmeIdxQ2F8ModeGatherK, 0u, st_len, st_len, 0u, 0u, 0u};
+        } else {
+            op.tpc.tensors = {lp.keys_t, lp.bt_t, lp.cand_t, kf8_t, ksc_t};
+            op.tpc.srfs    = {kMmeIdxQ2F8ModeGatherK, s0, st_len, s_valid_max, 0u, bt_row,
+                              lp.use_cand != 0u ? kMmeIdxQ2F8FlagUseCand : 0u};
+        }
         ops.push_back(std::move(op));
     }
 
@@ -1170,7 +1310,7 @@ struct MmeIdxCache {
         const size_t   n_tiles     = (t_end > t_begin) ? (t_end - t_begin) : 0u;
         ops.clear();
         ops.reserve((include_wproj ? 1u : 0u) + (include_quant_q ? 1u : 0u) +
-                    n_tiles * (1u + 2u * size_t(n_rc)) + (include_emit ? post_ar_op_count(lp) : 0u));
+                    n_tiles * (gather_op_count(lp) + 2u * size_t(n_rc)) + (include_emit ? post_ar_op_count(lp) : 0u));
 
         if (mme_idx_explicit_sob_on()) {
             static constexpr uint8_t  kSobTpcQuantQ   = 0u;
@@ -1260,7 +1400,9 @@ struct MmeIdxCache {
                     // all `Reduce(t-1, *)` (and therefore `MME(t-1, *)`) have already finished on `next_kb`.
                     if (rc == 0u && has_nx) {
                         uint32_t gk_wait_mask = 0u;
-                        if (local_t > 0u && !prev_tile_all24) {
+                        // 4 bit pages wait for the reduces always: each still reads the key scales of its bank, and queue
+                        // order alone proves only that every TPC has started the last one, not that it is over.
+                        if (local_t > 0u && (lp.code_pages || !prev_tile_all24)) {
                             if (red_signaled[0]) gk_wait_mask |= kMaskTpcReduceD0;
                             if (red_signaled[1]) gk_wait_mask |= kMaskTpcReduceD1;
                         }
@@ -1871,7 +2013,7 @@ struct MmeIdxCache {
         // Decompose S-tiles into cached PreparedChain chunks of <= kMmeIdxMaxChunkOps ops so
         // arbitrary context lengths (e.g. 8K..128K+) run purely from cached PreparedChains
         // via batched async CCB submission with zero CPU ECB recompilation or per-tile sync.
-        const size_t ops_per_tile = 1u + 2u * size_t(n_rc);
+        const size_t ops_per_tile = gather_op_count(lp) + 2u * size_t(n_rc);
         const size_t emit_ops     = fuse_emit ? post_ar_op_count(lp) : 0u;
         std::vector<const ::ge::PreparedChain*> batch_ch;
         const uint64_t pinned_tick = use_tick;

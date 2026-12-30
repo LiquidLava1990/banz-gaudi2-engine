@@ -104,10 +104,10 @@ CANONICAL_KV_BLOCK_TOKENS: int = 128
 # round 14; rope_tail_bf16_v2 and banz_fp32_sumw_ordered since round 15; ep4_join6_ccv since cand3; banz_key_list_emit_i32
 # since idx40k; cand_union, cand_compact, idx_pick, list_route ops and the corecalls3 r4 merge variant since release 11; four pair walk ops since release 13;
 # the three fused launches of core/step_fusions and the row decoder's kernels; the block quant and hc_norm variants on the BF16 block grid since actquant; the dealt softmax since attn40, its vector mask form since vmaskbuild; the lean sink over FP4 pages since fp4fast; the vector key list since veclist; the squeeze key list since idxemit2; the scaled and the plain row quant since musefast2; the dense split-KV attention since q4two). W23 adds the 7 standalone kernels.
-ELF_CATALOG_TOTAL: int = 296
+ELF_CATALOG_TOTAL: int = 297
 ELF_CATALOG_TOTAL_W16: int = 85
 ELF_CATALOG_TOTAL_W20: int = 98
-ELF_CATALOG_TOTAL_W23: int = 303
+ELF_CATALOG_TOTAL_W23: int = 304
 DEFAULT_TPC_KERNELS_DIR = REPO_ROOT / "tpc_kernels"
 
 # Standalone Direct-SCAL TPC-C kernels in tpc_kernels/.
@@ -323,6 +323,7 @@ OP_TO_KERNEL: Dict[str, Tuple[str, str]] = {
     "dsv4_hc_norm_q32": ("banz_dsv4_hc_norm_q32_bf16.c",
                          "mHC pre mix plus RMSNorm rounded once, and the per-32 ue8m0 FP8 input of the next linear"),
     "dsv4_router": ("banz_dsv4_router_f32.c", "FP32 router top-k with a bias per row class (text or image)"),
+    "dsv4_router_prune": ("banz_dsv4_router_prune_f32.c", "Opt-in MoE tail pruning after top-k normalization"),
     "dsv4_engram_gate": ("banz_dsv4_engram_gate_bf16.c", "Engram gate over the 4 hc streams after wkv"),
     "dsv4_moe_combine": ("banz_dsv4_moe_combine_f32.c", "FP32 MoE combine, the shared expert added after the all-reduce"),
     "dsv4_argmax_part": ("banz_dsv4_argmax_part_f32.c", "FP32 argmax partials over this rank's vocab shard"),

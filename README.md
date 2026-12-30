@@ -1,7 +1,7 @@
 # Banz Gaudi 2 Engine
 
 [![CI](https://github.com/LiquidLava1990/banz-gaudi2-engine/actions/workflows/ci.yml/badge.svg)](https://github.com/LiquidLava1990/banz-gaudi2-engine/actions/workflows/ci.yml)
-[![Release](https://img.shields.io/github/v/release/LiquidLava1990/banz-gaudi2-engine?display_name=tag)](https://github.com/LiquidLava1990/banz-gaudi2-engine/releases/tag/v1.5.0)
+[![Release](https://img.shields.io/github/v/release/LiquidLava1990/banz-gaudi2-engine?display_name=tag)](https://github.com/LiquidLava1990/banz-gaudi2-engine/releases/tag/v1.6.0)
 [![License: AGPL-3.0 + Commercial](https://img.shields.io/badge/License-AGPL--3.0%20%2B%20Commercial-blue.svg)](./COMMERCIAL_LICENSE.md)
 [![Hardware: Intel Gaudi 2](https://img.shields.io/badge/Hardware-Intel%20Gaudi%202-0071C5.svg)](#verified-intel-gaudi-2-silicon-benchmarks)
 
@@ -21,7 +21,7 @@ The engine and compiler are completely **weight-agnostic**. Live Wave 48 benchma
 
 | Model | Topology | Packed Size | Context & Vision | Highlight Live Silicon Result |
 | :--- | :--- | :--- | :--- | :--- |
-| **DeepSeek-V4.1-Flash-1214** | 4x Gaudi 2 (TP4/EP4) | ~73.5 GiB/rank packed + Engram + Vision | `262K` ctx, `64 GiB` host KV offload, **Vision 4/4 PASS** | **`159.3 tok/s`** 4K 1c (`+8.0%`, `0.62s` TTFT), **`235.6 tok/s`** 4K 4c (`+16.5%`), **`373.3 tok/s`** 4K 8c, **`525.9 tok/s`** 4K 16c, **`130.5 tok/s`** 40K 2c (`+10.5%`) |
+| **DeepSeek-V4.1-Flash-1214** | 4x Gaudi 2 (TP4/EP4) | ~73.5 GiB/rank packed + Engram + Vision | `262K` ctx, `64 GiB` host KV offload, **Vision 4/4 PASS** | **`160.3 tok/s`** 4K 1c (`+8.7%`, `0.62s` TTFT), **`232.7 tok/s`** 4K 4c (`+15.0%`), **`379.7 tok/s`** 4K 8c, **`486.6 tok/s`** 4K 12c, **`570.1 tok/s`** 4K 16c, **`90.4 tok/s`** 40K 1c (`+29.1%`), **`133.5 tok/s`** 40K 2c (`+13.0%`) |
 | **Muse-Glimmer-1.5-30B** | 4x Gaudi 2 (DP4, TP1/card) | `27.2 GiB`/card FP8 (`per_nblk128`) + 5-layer DFlash2 block drafter + Vision | `262K` ctx, `rows=2049`, `prompt-rows=512`, **Vision 5/5 PASS** (`358-1142 ms`) | **`853.3 tok/s`** 4K 16c, **`715.3 tok/s`** 4K 8c, **`525.0 tok/s`** 14K 8c DP4 (`+22.8%` 40K 1c and `-42.9%` 4K 4c TTFT vs prior baseline) |
 | **Qwen4-35B-A3B** | 1x Gaudi 2/worker (TP1/DP4) | FP8 + DFlash2 + Vision | `524K` served ctx, **Vision PASS** | **`357.3 tok/s`** greedy math, **`305.9 tok/s`** sampled math, **`256.5 tok/s`** sampled code (`1,342.8 tok/s` bare `B=32`) |
 | **GLM-5.3-Flash / GLM-5.3** | 4x Gaudi 2 (TP4) | FP8 / W4A16 | `256K` served ctx (`high` thinking) | **`237.8 / 204.0 tok/s`** live DFlash2 solo, **`796.1 tok/s`** bare `B=32`, **`212.4 / 195.8 tok/s`** sparse 4K/8K (`B=16`) |
@@ -32,14 +32,14 @@ The engine and compiler are completely **weight-agnostic**. Live Wave 48 benchma
 
 Measured directly on real Intel Gaudi 2 silicon (`96 GiB HBM2E/card`, `2.45 TB/s` peak HBM2E bandwidth/card, `0/8` uncorrected volatile ECC). See [BENCHMARKS.md](./BENCHMARKS.md) for full tables and reproduction commands.
 
-### Live Production Summary (`ds52` DeepSeek TP4 & Wave 48 Glimmer DP4, `0/8` ECC)
+### Live Production Summary (`ds53` DeepSeek TP4 & Wave 48 Glimmer DP4, `0/8` ECC)
 
 | Workload | `4K` | `14K` | `40K` | Health & Parity |
 | :--- | :--- | :--- | :--- | :--- |
-| **DeepSeek-V4.1-Flash-1214 TP4** (`ds52`, `arm_champ_full`, live on `:18275`) | `1c 159.3`, `4c 235.6`, `8c 373.3`, `12c 459.7`, `16c 525.9 tok/s` | `1c 94.7`, `4c 179.6 tok/s` | `1c 71.8`, `2c 130.5 tok/s` | `8/8` exact parity, Vision `4/4 PASS`, `reruns=0`, `0/8` ECC |
+| **DeepSeek-V4.1-Flash-1214 TP4** (`ds53`, `arm_champ_full`, live) | `1c 160.3`, `4c 232.7`, `8c 379.7`, `12c 486.6`, `16c 570.1 tok/s` | `1c 92.7`, `4c 183.6 tok/s` | `1c 90.4`, `2c 133.5 tok/s` | `8/8` exact parity, Vision `4/4 PASS`, `reruns=0`, `0/8` ECC |
 | **Muse-Glimmer-1.5-30B DP4** (`G4`, graded `real-work-llm-bench`, `0` faults) | `1c 73.6`, `4c 154.8`, `8c 715.3`, `16c 853.3 tok/s` | `1c 35.1`, `4c 109.2`, `8c 525.0 tok/s` | `1c 14.4`, `4c 82.2 tok/s` | Vision `5/5 PASS`, `30.2-33.1 GiB/card` free HBM, `0` router errors, `0` failovers, `20/47` graded |
 
-> **Promoted `ds52` defaults (`deploy/dsv41/ds52_tp4.env`):** Enables `BANZ_CORE_TIGHT_STEP_BUCKETS=1` (`200 MiB` `hbm_shared` LRU, `0` forbidden host spills), `BANZ_CORE_CM_ECB_PATCH=1` (`6.1-14.2 us` patch vs `793-868 us` build on live silicon), `BANZ_CORE_MULTISTEP_CHAIN=1` (flat decode chain, `25 -> 4` doorbells at `b=6`), and the Rust warm-turn tokenize cache fix (`90.5 -> 5.4 ms` at `16c`, `16.8x`). Experimental switches tested on real silicon (`DSpine2-b8`, `BANZ_CORE_MOE_ONCARD_ROUTE`, `BANZ_CORE_HOT_SKEW_ALLOC`, `BANZ_DSV41_MOE_TAIL_PRUNE_CUMPROB`, `BANZ_DSV41_DSA_TOPK`, `BANZ_DSV41_MME_ATTN_FP8`) remain **off by default** (see [BENCHMARKS.md](./BENCHMARKS.md)).
+> **Promoted `ds53` defaults (`deploy/dsv41/ds53_tp4.env`):** Enables `BANZ_CORE_TIGHT_STEP_BUCKETS=1` (`200 MiB` `hbm_shared` LRU, `0` forbidden host spills), `BANZ_CORE_CM_ECB_PATCH=1` (`6.1-14.2 us` patch vs `793-868 us` build on live silicon), `BANZ_CORE_MULTISTEP_CHAIN=1` (flat decode chain, `25 -> 4` doorbells at `b=6`), and the Rust warm-turn tokenize cache fix (`90.5 -> 5.4 ms` at `16c`, `16.8x`). Wave-5 opt-in switches verified on real silicon (`DSpine2-b8` `0.142 -> 2.948` mean accept + Vision `4/4`, `BANZ_DSV41_KV_QUANT=1` + `BANZ_DSV41_MME_IDX=1` + `BANZ_CORE_HOT_SKEW_ALLOC=1`, and fused `banz_route_rows4_prune_f32.o` hitting `4K 4c 245.1 / 8c 385.7 tok/s`) remain **off by default** (see [BENCHMARKS.md](./BENCHMARKS.md)).
 
 ---
 

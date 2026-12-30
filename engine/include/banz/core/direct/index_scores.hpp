@@ -25,6 +25,7 @@
 #include <utility>
 #include <vector>
 
+#include "banz/core/attention/kv_page_fp4.hpp"
 #include "banz/core/key_search/idx_exec.hpp"
 #include "banz/core/key_search/idx_small_matrix.hpp"
 #include "banz/core/key_search/idx_score_mme_check.hpp"
@@ -203,13 +204,22 @@ inline const DdIdxSram* dd_idx_setup(DdIdxHook& h, const DdIdxCard& c, uint32_t 
     return it->second.why.empty() ? &it->second : nullptr;
 }
 
+// Compressed rows a block of the bound key pool: BF16 rows, or 4 bit pages, for which the card loads the gather that
+// unpacks them; 0 for any other pool.
+inline uint32_t dd_idx_key_rows(const ::ge::BlockTpcTensor& keys) noexcept {
+    namespace at = ::banz::core::attention;
+    if (idx_exec_dtype(keys) == ::ge::kTpcDtBf16) return keys.dim_1_size;
+    const bool pages = idx_exec_dtype(keys) == ::ge::kTpcDtUint8 && keys.dim_0_size == at::kKvqLine;
+    return pages ? at::kvq_key_rows(keys.dim_1_size) : 0u;
+}
+
 // The dense launch the records see: one block table row a slot (distinct values a slot, shared by its rows).
 inline IdxMmeLaunch dd_idx_launch(const DdIdxHook& h, const DdIdxLayer& li) {
     IdxMmeLaunch l;
     l.world       = 1u;
     l.index_heads = li.heads;
     l.ratio       = li.ratio;
-    l.block_rows  = li.in.keys.dim_1_size;
+    l.block_rows  = dd_idx_key_rows(li.in.keys);
     l.slots       = li.in.scores.dim_0_size;
     l.use_cand    = li.use_cand != 0u;
     l.table_width = li.in.block_tables.dim_0_size;
@@ -230,7 +240,7 @@ inline std::string dd_idx_bind_refusal(const ::ge::TpcLaunchParams& tp, const Dd
     if (q_va >= c.win_base && q_va < c.win_base + c.win_bytes) return "q in SRAM (the template reads q from HBM)";
     if (!::banz::core::key_search::small_matrix::dense_q(q, kIdxMmeDim, rows))
         return "q not a dense [128, H, R] tensor";
-    if (idx_exec_dtype(tp.tensors[4]) != ::ge::kTpcDtBf16) return "keys not BF16";
+    if (dd_idx_key_rows(tp.tensors[4]) == 0u) return "keys neither BF16 rows nor 4 bit pages";
     if (rows == 0u || uint64_t(rows) * 4u > kDdIdxBoundsLayerB) return "rows outside the bound slab";
     return {};
 }

@@ -229,13 +229,13 @@ float64 mov_quarters(const float64& x, const Quarters& q) {
     for (int i = 0; i < 64; ++i) r.lane[i] = x.lane[16 * q.from[i / 16] + i % 16];
     return r;
 }
-// The kernels only ever shuffle one lane of each group of eight over that whole group.
+// Index bits 0 to 2 pick one of 8 lanes and bit 5 the group of 8 they are in, of the lane's own 16.
 float64 v_f32_shuffle_b(const float64& x, const uchar256& pick, int, const float64&) {
-    const int from = pick.lane[0] & 7;
+    const int from = (pick.lane[0] & 7) + ((pick.lane[0] & 32) >> 2);
     demand(pick.lane[0] == pick.lane[255], "unexpected shuffle control");
     float64 r;
-    for (int g = 0; g < 64; g += 8)
-        for (int i = 0; i < 8; ++i) r.lane[g + i] = x.lane[g + from];
+    for (int g = 0; g < 64; g += 16)
+        for (int i = 0; i < 16; ++i) r.lane[g + i] = x.lane[g + from];
     return r;
 }
 

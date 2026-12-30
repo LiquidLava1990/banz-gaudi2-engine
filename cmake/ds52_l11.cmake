@@ -10,8 +10,10 @@ if(BANZ_BUILD_TESTS)
     target_link_libraries(test_dspine2_5bug_fixes PRIVATE banz_f1 pthread)
     set(scratch ${CMAKE_CURRENT_BINARY_DIR}/dspine2_fixes_scratch)
     add_test(NAME dspine2_5bug_fixes COMMAND test_dspine2_5bug_fixes fixes ${scratch})
-    add_test(NAME dspine2_5bug_replay COMMAND test_dspine2_5bug_fixes replay ${scratch}_replay ${BANZ_DSPINE2_PACK_DIR}
-        "${BANZ_DSPINE2_RECORDINGS_DIR}")
-    # About a minute a recorded position.
-    set_tests_properties(dspine2_5bug_replay PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 3600)
+    if(BANZ_DSPINE2_PACK_DIR)
+        add_test(NAME dspine2_5bug_replay COMMAND test_dspine2_5bug_fixes replay ${scratch}_replay ${BANZ_DSPINE2_PACK_DIR}
+            "${BANZ_DSPINE2_RECORDINGS_DIR}")
+        # About a minute a recorded position.
+        set_tests_properties(dspine2_5bug_replay PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 3600)
+    endif()
 endif()

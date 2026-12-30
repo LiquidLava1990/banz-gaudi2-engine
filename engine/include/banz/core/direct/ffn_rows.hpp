@@ -125,18 +125,22 @@ inline bool ffn_stage_supports_q32(const DirectDecodeKernelBank& kb, const Direc
 }
 
 // `router_f32` (6T, 5 SRF): the router's logits to the top experts and their weights.
-// `image_va` stands in when the step has no image flags.
+// `image_va` stands in when the step has no image flags. With `router_prune` on, the fused router (6T, 7 SRF) in the same
+// launch: the picks it drops never reach the route behind it, and no launch or wait is added.
 inline uint32_t router_row(StepRows& r, const auto& a, uint64_t image_va, uint32_t after, const RowPlace& at) {
     const auto&    d  = a.d;
     const auto&    lw = a.lw;
     const uint32_t E  = d.num_routed_experts, R = a.rows;
     const uint64_t bias_vl = lw.gate_bias_vl_va != 0ULL ? lw.gate_bias_vl_va : lw.gate_bias_va;
+    ::banz::core::chain::RowWords srfs{d.topk, 1.0f / d.gate_temp, d.route_scale, bias_vl != lw.gate_bias_va, 1u /*renorm*/};
+    if (const RouterTailPrune& prune = a.kb.router_prune; prune.on()) {
+        srfs.words.insert(srfs.words.end(), {::banz::core::scalar::f32_bits(prune.cumprob), prune.min_topk});
+    }
     return r.tpc(a.kb.router_f32,
                  {rw::fp32(a.S.router_logits, E, R), rw::fp32(lw.gate_bias_va, E), rw::fp32(bias_vl, E),
                   rw::i32(a.ws.is_image_va != 0ULL ? a.ws.is_image_va : image_va, R), rw::i32(a.ws.topk_idx_va, d.topk, R),
                   rw::fp32(a.ws.topk_w_va, d.topk, R)},
-                 {d.topk, 1.0f / d.gate_temp, d.route_scale, bias_vl != lw.gate_bias_va, 1u /*renorm*/}, RowGrid::over(R), after,
-                 at);
+                 std::move(srfs), RowGrid::over(R), after, at);
 }
 
 // The head of the FFN stage. Its collapse reads this block's attention Sinkhorn pre (`ws.attn_hc_pre_va`), the pairing

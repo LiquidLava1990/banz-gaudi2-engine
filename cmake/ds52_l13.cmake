@@ -19,9 +19,12 @@ if(BANZ_BUILD_TESTS)
     endforeach()
 
     add_test(NAME dspine2_mme_head_fixes COMMAND test_dspine2_5bug_fixes fixes ${scratch}_fixes)
-    add_test(NAME dspine2_mme_head_replay COMMAND test_dspine2_5bug_fixes replay ${scratch}_replay ${BANZ_DSPINE2_PACK_DIR}
-        "${BANZ_DSPINE2_RECORDINGS_DIR}")
-    set_tests_properties(dspine2_mme_head_fixes dspine2_mme_head_replay PROPERTIES ENVIRONMENT "BANZ_CORE_DSPINE2_MME=1")
-    # Up to a minute a recorded position.
-    set_tests_properties(dspine2_mme_head_replay PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 3600)
+    if(BANZ_DSPINE2_PACK_DIR)
+        add_test(NAME dspine2_mme_head_replay COMMAND test_dspine2_5bug_fixes replay ${scratch}_replay ${BANZ_DSPINE2_PACK_DIR}
+            "${BANZ_DSPINE2_RECORDINGS_DIR}")
+        set_tests_properties(dspine2_mme_head_fixes dspine2_mme_head_replay PROPERTIES ENVIRONMENT "BANZ_CORE_DSPINE2_MME=1")
+        # Up to a minute a recorded position.
+        set_tests_properties(dspine2_mme_head_replay PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 3600)
+    endif()
+    set_tests_properties(dspine2_mme_head_fixes PROPERTIES ENVIRONMENT "BANZ_CORE_DSPINE2_MME=1")
 endif()

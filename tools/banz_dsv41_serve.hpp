@@ -201,17 +201,18 @@ struct KvQuantSetup {
     bool quant          = false;  // BANZ_DSV41_KV_QUANT=1
     bool split          = false;  // the read split (the session's Config::split)
     bool indexer        = false;  // --indexer-on-card 1
-    bool mme_idx        = false;  // BANZ_DSV41_MME_IDX=1
+    bool mme_idx        = false;  // BANZ_DSV41_MME_IDX=1: reads 4 bit key pages too, so it refuses nothing
     bool attn_fp8       = false;  // BANZ_DSV41_MME_ATTN_FP8=1
     bool cascade_prefix = false;  // BANZ_DSV41_CASCADE_PREFIX_ATTN=1
 };
 
-// Empty when the start may run; else why not: the last three read stored KV rows as BF16, which 4 bit pages do not hold.
+// Empty when the start may run; else why not: the last two read stored KV rows as BF16, which 4 bit pages do not hold.
+// The matrix key index (mme_idx) unpacks the pages, on the card's own indexer alone, which every start here needs.
 inline std::string kv_quant_refusal(const KvQuantSetup& s) {
     if (!s.quant) return {};
-    const bool bf16_reader = s.mme_idx || s.attn_fp8 || s.cascade_prefix;
+    const bool bf16_reader = s.attn_fp8 || s.cascade_prefix;
     if (s.split && s.indexer && !bf16_reader) return {};
-    return "BANZ_DSV41_KV_QUANT=1 needs --indexer-on-card 1, with BANZ_DSV41_MME_IDX, BANZ_DSV41_MME_ATTN_FP8 and "
+    return "BANZ_DSV41_KV_QUANT=1 needs --indexer-on-card 1, with BANZ_DSV41_MME_ATTN_FP8 and "
            "BANZ_DSV41_CASCADE_PREFIX_ATTN off";
 }
 

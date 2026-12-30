@@ -709,6 +709,15 @@ struct MmeIndexerKernels {
     bool code_pages = false;                  // the stored keys are 4 bit codes with scales, not BF16 rows
 };
 
+// Rows a block of the bound key pool `t`, read as the loaded gather reads it: 4 bit pages U8 [256, lines, 1, pages]
+// (`code_pages`) or BF16 rows [128, rows, 1, blocks]. 0: the gather would leave its tile unwritten, so the layer must
+// keep the score kernel.
+inline uint32_t mme_indexer_key_rows(const ::ge::BlockTpcTensor& t, bool code_pages) noexcept {
+    if (!code_pages) return t.dim_0_size == kMmeIndexerDim ? t.dim_1_size : 0u;
+    return t.dim_0_size == ::banz::core::attention::kKvqLine && (t.tensor_config & 0xFu) == ::ge::kTpcDtUint8
+               ? ::banz::core::attention::kvq_key_rows(t.dim_1_size) : 0u;
+}
+
 struct MmeIndexerCache {
     MmeIndexerKernels names{};
 
@@ -913,6 +922,7 @@ struct MmeIndexerCache {
             if (p.tensors.size() < 7u || p.srfs.size() < 3u) continue;
             const uint32_t h_local = p.tensors[0].dim_1_size;
             if (p.tensors[0].dim_0_size != kMmeIndexerDim || h_local == 0u || h_local > 32u) continue;
+            if (mme_indexer_key_rows(p.tensors[4], names.code_pages) == 0u) continue;
             if (small) {
                 const auto& t = p.tensors;
                 const uint64_t q = tensor_va(t[0]);
@@ -1204,7 +1214,7 @@ struct MmeIndexerCache {
     // The gather op: dense [s_d, rows] -> the layer's candidate scores [eff_s_act, rows], after every reduce op.
     ::ge::ChainOpSpec cand_gather_op(const MmeIndexerLayerPlan& lp, uint32_t s_d, uint32_t eff_s_act,
                                      uint64_t out_va) const {
-        const uint32_t blk = names.code_pages ? ::banz::core::attention::kvq_key_rows(lp.keys_t.dim_1_size) : lp.keys_t.dim_1_size;
+        const uint32_t blk = mme_indexer_key_rows(lp.keys_t, names.code_pages);
         const uint32_t st = eff_s_act / 128u, d1 = std::min(lp.rows, 24u), d0 = std::max(1u, 24u / d1);
         ::ge::ChainOpSpec op{};
         op.engine_group = ::ge::kScalGroupTpc;
@@ -1436,8 +1446,7 @@ struct MmeIndexerCache {
         if (pi.small) {
             const small_matrix::Step step{positions, positions_count, row_slots, row_slots_count};
             const auto shape = small_matrix::layout(small_matrix::on(), lp.rows, step);
-            const uint32_t block = names.code_pages ? ::banz::core::attention::kvq_key_rows(lp.keys_t.dim_1_size)
-                                                    : lp.keys_t.dim_1_size;
+            const uint32_t block = mme_indexer_key_rows(lp.keys_t, names.code_pages);
             std::vector<uint32_t> reach;
             if (lp.use_cand || active_rows > lp.rows || s_act > lp.full_slots || block % 8u ||
                 !small_matrix::valid_run(shape, pi.r_tile, r_real, lp.bt_t.dim_1_size, eff_s_act, lp.full_slots) ||

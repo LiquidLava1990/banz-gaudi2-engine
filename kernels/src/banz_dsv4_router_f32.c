@@ -19,6 +19,7 @@
 //   5 topk_w   F32 [K, N]  routing weights
 // SRFs: top_k (6), inv_temp (1.0f), route_scale (1.5f), use_vl, renorm (1)
 // Index space: {N}; one member per row.
+// RT_TAIL_PRUNE (build flag, banz_route_rows4_prune_f32): the row's trailing picks are dropped before the store; see below.
 #include "tpc_math_safe.h"
 #include "banz_dsv4_lanes.h"
 
@@ -92,8 +93,82 @@ static inline rt_row rt_take(rt_row r, int nvec) {
 // The picked weights over their sum.
 static inline float64 rt_renormed(float64 ws, float64 sum) { return dsv4_div(ws, sum + 1e-20f); }
 
+// RT_TAIL_PRUNE: tail pruning of a row's picks inside the router's launch, so no second launch waits for the first. Two
+// more SRFs: cumprob (F32, in (0, 1)) and min_topk (I32, from 1); anything else prunes nothing. With w the weights as the
+// plain router stores them, in rank order, and every sum taken in that order:
+//   total = w[0] + .. + w[K - 1]
+//   keep  = the smallest n >= min_topk with w[0] + .. + w[n - 1] >= cumprob * total, K when there is none
+// the picks from `keep` on get id -1 and weight 0 and the others are scaled by total / (w[0] + .. + w[keep - 1]): the bytes
+// of the plain router followed by the pruning kernel. A row that drops nothing, or whose total is not a finite value above 0
+// (a NaN or infinite weight, all weights 0), keeps the plain router's bytes.
+// The picks lie in lanes 0..15, so every value below holds in the first dual group; the other lanes are never stored.
+#ifdef RT_TAIL_PRUNE
+typedef struct { float cumprob; int least; } rt_rule;  // least: picks that always stay, at most top_k
+typedef struct { int64 ids; float64 ws; } rt_picks;
+typedef struct {
+  float64 total, kept, need;  // sum of all weights, of the picks that stay, and the sum that is enough
+  int64 keep;                 // picks that stay
+} rt_cut;
+#define RT_RULE_PARAM , rt_rule rule
+#define RT_RULE_ARG , rule
+
+// Every lane of a dual group reads its lane k.
+static inline uchar256 rt_lane_mask(int k) {
+  return (uchar256)((uint64)((0x80u | (((unsigned int)k & 8u) << 2u) | ((unsigned int)k & 7u)) * 0x01010101u));
+}
+static inline rt_cut rt_cut_begin(int least) {
+  rt_cut c;
+  c.total = 0.0f;
+  c.kept = 0.0f;
+  c.need = 0.0f;
+  c.keep = least;
+  return c;
+}
+// First pass, one pick: the total; the first `least` picks stay.
+static inline rt_cut rt_cut_sum(rt_cut c, float64 w, int stays) {
+  c.total = c.total + w;
+  if (stays) c.kept = c.total;
+  return c;
+}
+// Between the passes. NaN, which no sum reaches, when the total is 0, negative, infinite or NaN.
+static inline rt_cut rt_cut_need(rt_cut c, float cumprob) {
+  c.need = v_f32_sel_less_u32_b((uint64)c.total - 1u, 0x7F7FFFFFu, c.total * cumprob, (float64)(uint64)0x7FC00000u);
+  return c;
+}
+// Second pass, one pick behind the least ones: it stays while the picks before it are not enough.
+static inline rt_cut rt_cut_next(rt_cut c, float64 w) {
+  const float64 more = c.kept + w;
+  c.keep = v_i32_sel_geq_f32_b(c.kept, c.need, c.keep, c.keep + 1);
+  c.kept = v_f32_sel_geq_f32_b(c.kept, c.need, c.kept, more);
+  return c;
+}
+// a / b for a and b finite above 0: the steps of the pruning kernel's division, whose guards only act on other values.
+static inline float64 rt_ratio(float64 a, float64 b) {
+  const float64 r = tpc_rcp_nonneg_f32(b);
+  const float64 q = a * r;
+  return v_f32_mac_b(v_f32_mac_b(-q, b, a, 0), r, q, 0);
+}
+static inline rt_picks rt_cut_done(rt_picks p, rt_cut c, int top_k) {
+  const int64 lane = (int64)read_lane_id_4b_b();
+  const float64 up = v_f32_sel_less_i32_b(c.keep, top_k, p.ws * rt_ratio(c.total, c.kept), p.ws);
+  p.ws = v_f32_sel_less_i32_b(lane, c.keep, up, 0.0f);
+  p.ids = v_i32_sel_less_i32_b(lane, c.keep, p.ids, -1);
+  return p;
+}
+static inline rt_picks rt_prune(rt_picks p, int top_k, rt_rule rule) {
+  rt_cut c = rt_cut_begin(rule.least);
+  for (int k = 0; k < top_k; ++k) c = rt_cut_sum(c, v_f32_shuffle_b(p.ws, rt_lane_mask(k), 0, 0), k < rule.least);
+  c = rt_cut_need(c, rule.cumprob);
+  for (int k = rule.least; k < top_k; ++k) c = rt_cut_next(c, v_f32_shuffle_b(p.ws, rt_lane_mask(k), 0, 0));
+  return rt_cut_done(p, c, top_k);
+}
+#else
+#define RT_RULE_PARAM
+#define RT_RULE_ARG
+#endif
+
 static inline void rt_select(rt_row r, tensor ids_out, tensor w_out, int row, int top_k, int nvec, float scale,
-                             int renorm) {
+                             int renorm RT_RULE_PARAM) {
   const int64 lane = (int64)read_lane_id_4b_b();
   int64 ids = 0;
   float64 ws = 0.0f, sum = 0.0f;
@@ -105,6 +180,14 @@ static inline void rt_select(rt_row r, tensor ids_out, tensor w_out, int row, in
   }
   if (renorm && top_k > 1) ws = rt_renormed(ws, sum);
   ws = ws * scale;
+#ifdef RT_TAIL_PRUNE
+  rt_picks p;
+  p.ids = ids;
+  p.ws = ws;
+  p = rt_prune(p, top_k, rule);
+  ids = p.ids;
+  ws = p.ws;
+#endif
   const int5 at = {0, row, 0, 0, 0};
   v_i32_st_tnsr_partial(at, ids_out, ids, (char)(top_k - 1), 0, 0);
   v_f32_st_tnsr_partial(at, w_out, ws, (char)(top_k - 1), 0, 0);
@@ -212,8 +295,30 @@ static inline rt_took4 rt_take4(rt_i4 top, int nvec) {
   return out;
 }
 
+#ifdef RT_TAIL_PRUNE
+typedef struct { rt_picks r[RT_G]; } rt_picks4;
+typedef struct { rt_cut r[RT_G]; } rt_cut4;
+
+// rt_prune of four rows, one step of all of them after the other.
+static inline rt_picks4 rt_prune4(rt_picks4 p, int top_k, rt_rule rule) {
+  rt_cut4 c;
+  RT_EACH(g) c.r[g] = rt_cut_begin(rule.least);
+  RT_ONE_TRIP for (int k = 0; k < top_k; ++k) {
+    const uchar256 at = rt_lane_mask(k);
+    RT_EACH(g) c.r[g] = rt_cut_sum(c.r[g], v_f32_shuffle_b(p.r[g].ws, at, 0, 0), k < rule.least);
+  }
+  RT_EACH(g) c.r[g] = rt_cut_need(c.r[g], rule.cumprob);
+  RT_ONE_TRIP for (int k = rule.least; k < top_k; ++k) {
+    const uchar256 at = rt_lane_mask(k);
+    RT_EACH(g) c.r[g] = rt_cut_next(c.r[g], v_f32_shuffle_b(p.r[g].ws, at, 0, 0));
+  }
+  RT_EACH(g) p.r[g] = rt_cut_done(p.r[g], c.r[g], top_k);
+  return p;
+}
+#endif
+
 static inline void rt_select4(tensor ids_out, tensor w_out, rt_who4 who, rt_i4 top, int top_k, int nvec, float scale,
-                              int renorm) {
+                              int renorm RT_RULE_PARAM) {
   const int64 lane = (int64)read_lane_id_4b_b();
   rt_i4 ids;
   rt_f4 ws, sum;
@@ -231,6 +336,19 @@ static inline void rt_select4(tensor ids_out, tensor w_out, rt_who4 who, rt_i4 t
 #if RT_ROWS4_CTL
   ws.r[RT_G - 1] = ws.r[0];  // planted fault: the last row of a group takes the first one's weights
 #endif
+#ifdef RT_TAIL_PRUNE
+  rt_picks4 p;
+  RT_EACH(g) {
+    p.r[g].ids = ids.r[g];
+    p.r[g].ws = ws.r[g] * scale;
+  }
+  p = rt_prune4(p, top_k, rule);
+  RT_EACH(g) {
+    ids.r[g] = p.r[g].ids;
+    ws.r[g] = p.r[g].ws;
+  }
+  scale = 1.0f;  // already in the weights
+#endif
   RT_EACH(g) {
     const int5 at = {0, who.row[g], 0, 0, 0};
     v_i32_st_tnsr_partial(at, ids_out, ids.r[g], (char)(top_k - 1), 0, 0);
@@ -240,7 +358,11 @@ static inline void rt_select4(tensor ids_out, tensor w_out, rt_who4 who, rt_i4 t
 #endif
 
 void main(tensor logits, tensor bias, tensor bias_vl, tensor is_image, tensor topk_ids, tensor topk_w, int top_k,
-          float inv_temp, float route_scale, int use_vl, int renorm) {
+          float inv_temp, float route_scale, int use_vl, int renorm
+#ifdef RT_TAIL_PRUNE
+          , float cumprob, int min_topk
+#endif
+          ) {
   const int5 begin = get_index_space_offset();
   const int5 end = begin + get_index_space_size();
   const int experts = get_dim_size(logits, 0);
@@ -256,6 +378,11 @@ void main(tensor logits, tensor bias, tensor bias_vl, tensor is_image, tensor to
   }
   const int cap = experts < 16 ? experts : 16;
   const int k = top_k < 1 ? 1 : (top_k > cap ? cap : top_k);
+#ifdef RT_TAIL_PRUNE
+  rt_rule rule;
+  rule.cumprob = cumprob;
+  rule.least = cumprob > 0.0f && cumprob < 1.0f && min_topk >= 1 && min_topk < k ? min_topk : k;
+#endif
   int next = begin[0];
 #if RT_ROWS4
   const int groups = r_end - next >= RT_ROWS4_MIN;
@@ -267,13 +394,13 @@ void main(tensor logits, tensor bias, tensor bias_vl, tensor is_image, tensor to
       who.image[g] = use_vl ? s_i32_ld_g(gen_addr(at_i, is_image)) : 0;
     }
     const rt_i4 top = rt_scores4(logits, who, experts, nvec, inv_temp);
-    rt_select4(topk_ids, topk_w, who, top, k, nvec, route_scale, renorm);
+    rt_select4(topk_ids, topk_w, who, top, k, nvec, route_scale, renorm RT_RULE_ARG);
   }
 #endif
   for (int row = next; row < r_end; ++row) {
     const int5 at_m = {row, 0, 0, 0, 0};
     const int image = use_vl ? s_i32_ld_g(gen_addr(at_m, is_image)) : 0;
     rt_select(rt_scores(logits, image, row, experts, nvec, inv_temp), topk_ids, topk_w, row, k, nvec,
-              route_scale, renorm);
+              route_scale, renorm RT_RULE_ARG);
   }
 }

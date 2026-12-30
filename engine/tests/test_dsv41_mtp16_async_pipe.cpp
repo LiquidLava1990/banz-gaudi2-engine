@@ -654,22 +654,25 @@ void quant_rule() {
         const auto             on = [bits](uint32_t i) { return ((bits >> i) & 1u) != 0u; };
         const sv::KvQuantSetup s{on(0u), on(1u), on(2u), on(3u), on(4u), on(5u)};
         const std::string      why = sv::kv_quant_refusal(s);
-        // 4 bit pages run in one setup alone: read split and card indexer on, all three BF16 readers off.
-        const bool may = (bits & 1u) == 0u || bits == 0b000111u;
+        // 4 bit pages run with the read split and the card indexer on and both BF16 readers off, the matrix key index
+        // (bit 3) on or off.
+        const bool may = (bits & 1u) == 0u || (bits & 0b110111u) == 0b000111u;
         check(why.empty() == may, "setup " + std::to_string(bits) + ": " + why);
         check(may || why.find("BANZ_DSV41_KV_QUANT=1 needs") == 0u, "the refusal names the switch");
         ++(why.empty() ? runs : refused);
     }
-    check(runs == 33u && refused == 31u, std::to_string(runs) + " of 64 setups start");
+    check(runs == 34u && refused == 30u, std::to_string(runs) + " of 64 setups start");
 }
 
 void quant_switches(const Env& ds52) {
     const auto why = [&](const Env& more) { return run_part("quant", with(ds52, more)).text; };
     check(why({}).empty(), "ds52 starts: " + why({}));
-    check(!why({{"BANZ_DSV41_KV_QUANT", "1"}}).empty(), "ds52 with 4 bit pages is refused");
-    const Env quant = {{"BANZ_DSV41_KV_QUANT", "1"}, {"BANZ_DSV41_MME_IDX", "0"}, {"BANZ_DSV41_MME_ATTN_FP8", "0"}};
-    check(why(quant).empty(), "4 bit pages alone start");
-    for (const char* reader : {"BANZ_DSV41_MME_IDX", "BANZ_DSV41_MME_ATTN_FP8", "BANZ_DSV41_CASCADE_PREFIX_ATTN"}) {
+    const Env quant = {{"BANZ_DSV41_KV_QUANT", "1"}};
+    check(why(quant).empty(), "ds52 with 4 bit pages starts: " + why(quant));
+    for (const char* index : {"0", "1"}) {
+        check(why(with(quant, {{"BANZ_DSV41_MME_IDX", index}})).empty(), std::string("4 bit pages start, MME_IDX=") + index);
+    }
+    for (const char* reader : {"BANZ_DSV41_MME_ATTN_FP8", "BANZ_DSV41_CASCADE_PREFIX_ATTN"}) {
         check(!why(with(quant, {{reader, "1"}})).empty(), std::string(reader) + " beside 4 bit pages is refused");
     }
 }

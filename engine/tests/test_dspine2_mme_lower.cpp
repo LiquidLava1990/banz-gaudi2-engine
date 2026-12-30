@@ -218,9 +218,10 @@ float64 v_f32_mov_dual_group_all_b(const float64& x, unsigned, int a, int b, int
     for (int i = 0; i < 64; ++i) r.d[i] = x.d[16 * src[i / 16] + i % 16];
     return r;
 }
+// Index bits 0 to 2 pick one of 8 lanes and bit 5 the group of 8 they are in, of the lane's own 16.
 float64 v_f32_shuffle_b(const float64& x, const uchar256& sel, int, const float64&) {
     float64 r;
-    for (int i = 0; i < 64; ++i) r.d[i] = x.d[(i & ~7) + (sel.d[4 * i] & 7)];
+    for (int i = 0; i < 64; ++i) r.d[i] = x.d[(i & ~15) + ((sel.d[4 * i] & 32) >> 2) + (sel.d[4 * i] & 7)];
     return r;
 }
 
