@@ -1909,7 +1909,7 @@ private:
             wire_.put(io::format_error_jsonl(req.id, seat_err, req.is_v2_enqueue));
             return true;
         }
-        if ((radix_checkpoints_ || host_ != nullptr || keep_ended_) && resume_pos == 0u && store_ == nullptr) {
+        if ((radix_checkpoints_ || host_ != nullptr || keep_ended_ || prefix_reuse_on()) && resume_pos == 0u && store_ == nullptr) {
             affinity = pick_cold_slot_affinity(req.slot_affinity);
         }
         uint32_t                 sid = 0u;

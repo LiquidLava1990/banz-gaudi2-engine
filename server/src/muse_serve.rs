@@ -49,18 +49,32 @@ pub fn day_of(since_1970: Duration) -> String {
     format!("{year:04}-{:02}-{:02}", month + 1, days + 1)
 }
 
-/// The prompt of a request; `directive` (a forced tool choice) goes in front of the instructions.
-pub fn render(req: &ConversationRequest, effort: ReasoningEffortLevel, directive: Option<&str>) -> Result<Prompt, String> {
+/// The prompt of a request; `lock_effort` prevents caller system prompts from overriding server effort.
+pub fn render_with_lock(
+    req: &ConversationRequest,
+    effort: ReasoningEffortLevel,
+    lock_effort: bool,
+    directive: Option<&str>,
+) -> Result<Prompt, String> {
     let mut messages = req.messages.clone();
     if let Some(text) = directive {
         crate::http_server::prepend_system_header(&mut messages, text);
     }
     let today = day_of(SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default());
     let date = req.chat_template_kwargs.as_ref().and_then(|k| k.get("current_date")).cloned().unwrap_or(json!(today));
-    let recipe = MuseRecipe { reasoning_effort: Some(effort_name(effort).into()), current_date: None };
+    let recipe = MuseRecipe {
+        reasoning_effort: Some(effort_name(effort).into()),
+        current_date: None,
+        lock_effort,
+    };
     recipe
         .render(&json!({"messages": messages, "tools": req.tools, "current_date": date}))
         .map_err(|e| format!("Muse chat template render failed: {e}"))
+}
+
+/// The prompt of a request; `directive` (a forced tool choice) goes in front of the instructions.
+pub fn render(req: &ConversationRequest, effort: ReasoningEffortLevel, directive: Option<&str>) -> Result<Prompt, String> {
+    render_with_lock(req, effort, false, directive)
 }
 
 /// The hot path's decoder: text without the source spans nobody reads here.

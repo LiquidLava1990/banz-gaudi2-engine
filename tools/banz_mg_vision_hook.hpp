@@ -91,7 +91,6 @@ inline std::string stage_digest(std::span<const uint8_t>) { return {}; }  // emp
 
 using PutFn      = std::function<bool(uint64_t va, const void* host, uint64_t bytes, std::string* err)>;
 using StreamFn   = std::function<bool(int32_t layer, uint64_t va, uint64_t bytes, std::string* err)>;
-using MakeStream = std::function<StreamFn(const PutFn& put)>;  // empty: the step has no picture row
 using SeatFn     = std::function<bool(int32_t slot, const std::string& stage_path, std::string* err)>;
 template <class Watch>
 using MakeWatch = std::function<Watch(const PutFn& put)>;
@@ -251,9 +250,13 @@ public:
     bool stage_file(const std::string& path, uint32_t* n_tokens, std::string* err);
     // The chat in `slot` reads the pictures of `path` from now on; an empty path ends its pictures.
     bool seat(int32_t slot, const std::string& path, std::string* err);
-    // The layer -1 callback maker of a step, empty when no row of it is a picture position of a seated chat.
+    // Fast check: whether any row in `rows` is a picture position of a currently seated chat.
     template <class Row>
-    MakeStream stream_maker(std::span<const Row> rows) const;
+    bool has_picture_rows(std::span<const Row> rows) const;
+    // Splices picture rows using the actual laid-out/padded row slice run on the card.
+    template <class Row>
+    bool splice_step_rows(int32_t layer, uint64_t va, uint64_t bytes, std::span<const Row> laid_rows,
+                          const PutFn& put, std::string* err) const;
     // Stages answered from the cache of encoded pictures, and the pictures it holds now.
     uint64_t cache_hits() const noexcept { return hits_.load(std::memory_order_relaxed); }
     size_t   cached() const { return cache_.size(); }
@@ -396,14 +399,31 @@ inline bool BasicVisionHook<TowerT, RowsT>::seat(int32_t slot, const std::string
 
 template <class TowerT, class RowsT>
 template <class Row>
-MakeStream BasicVisionHook<TowerT, RowsT>::stream_maker(std::span<const Row> rows) const {
-    if (seated_.load(std::memory_order_relaxed) == 0u) return {};
+bool BasicVisionHook<TowerT, RowsT>::has_picture_rows(std::span<const Row> rows) const {
+    if (seated_.load(std::memory_order_relaxed) == 0u) return false;
+    const std::lock_guard<std::mutex> lock(mu_);
+    for (size_t i = 0u; i < rows.size(); ++i) {
+        [[maybe_unused]] const auto& [token, position, slot] = rows[i];
+        const auto seat = seats_.find(static_cast<int32_t>(slot));
+        if (seat == seats_.end() || position < 0) continue;
+        if (seat->second->find(static_cast<uint32_t>(position)) != nullptr) return true;
+    }
+    return false;
+}
+
+template <class TowerT, class RowsT>
+template <class Row>
+bool BasicVisionHook<TowerT, RowsT>::splice_step_rows(int32_t layer, uint64_t va, uint64_t bytes,
+                                                      std::span<const Row> laid_rows, const PutFn& put,
+                                                      std::string* err) const {
+    if (layer != -1) return true;
+    if (seated_.load(std::memory_order_relaxed) == 0u) return true;
     std::vector<Write> writes;
-    std::vector<Held>  held;  // the rows the writes point into stay alive while the step runs
+    std::vector<Held>  held;
     {
         const std::lock_guard<std::mutex> lock(mu_);
-        for (size_t i = 0u; i < rows.size(); ++i) {
-            [[maybe_unused]] const auto& [token, position, slot] = rows[i];
+        for (size_t i = 0u; i < laid_rows.size(); ++i) {
+            [[maybe_unused]] const auto& [token, position, slot] = laid_rows[i];
             const auto seat = seats_.find(static_cast<int32_t>(slot));
             if (seat == seats_.end() || position < 0) continue;
             const uint16_t* src = seat->second->find(static_cast<uint32_t>(position));
@@ -412,12 +432,8 @@ MakeStream BasicVisionHook<TowerT, RowsT>::stream_maker(std::span<const Row> row
             if (held.empty() || held.back() != seat->second) held.push_back(seat->second);
         }
     }
-    if (writes.empty()) return {};
-    return [writes = std::move(writes), held = std::move(held), lm = lm_dim_](const PutFn& put) -> StreamFn {
-        return [writes, held, lm, put](int32_t layer, uint64_t va, uint64_t bytes, std::string* err) {
-            return layer != -1 || splice(writes, lm, put, va, bytes, err);
-        };
-    };
+    if (writes.empty()) return true;
+    return splice(writes, lm_dim_, put, va, bytes, err);
 }
 
 // The one hook of a process, and the captureless reader the core Inbox takes.

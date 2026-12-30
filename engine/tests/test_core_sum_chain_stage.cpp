@@ -37,8 +37,10 @@ constexpr uint64_t kTotal = kHbm + 0x3800000ull;
 
 struct Chain {
     std::vector<uint8_t> tpc_cpu_copy;
-    uint8_t*             tpc_host_ptr = nullptr;
-    uint8_t*             mme_host_ptr = nullptr;
+    banz::core::HostEcbSlice tpc_host_slice{};
+    banz::core::HostEcbSlice mme_host_slice{};
+    uint8_t*                 tpc_host_ptr = nullptr;
+    uint8_t*                 mme_host_ptr = nullptr;
     ge::PreparedChain    prepared{};
     sc::StepListNoPatch  patches{};
     uint32_t             op_count = 0u, tpc_op_count = 0u, mme_op_count = 0u, barrier_count = 0u;

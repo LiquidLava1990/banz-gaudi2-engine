@@ -984,6 +984,87 @@ void timed_launches(const Shape& m) {
     }
 }
 
+// Mixed step with row_buckets + matrix attention shifts prompt rows in `laid_rows` and fires layer -1 before layer 0's norm.
+void watched_stream_rows_laid_out(const Shape& m) {
+    const MemorySource w(m);
+    const auto         t0 = text_of(16u, 31u, m.vocab);
+    const auto         t1 = text_of(16u, 32u, m.vocab);
+    const auto         t2 = text_of(16u, 33u, m.vocab);
+    const auto         tp = text_of(16u, 34u, m.vocab);
+    std::vector<dec::StepRow> mixed;
+    mixed.push_back({t0[0], 0, 0});
+    mixed.push_back({t1[0], 0, 1});
+    mixed.push_back({t2[0], 0, 2});
+    for (uint32_t i = 0u; i < 8u; ++i) mixed.push_back({tp[i], static_cast<int32_t>(i), 3});
+
+    auto run_once = [&](bool overwrite_slot3, std::vector<dec::StepRow>& got_laid, std::vector<float>& got_l0, bool& saw_emb) {
+        Rig              rig;
+        std::string      err;
+        dec::RankOptions o;
+        o.context     = 256u;
+        o.slots       = 4u;
+        o.max_rows    = 32u;
+        o.row_buckets = true;
+        setenv("BANZ_CORE_DECODER_MATRIX_ATTN", "1", 1);
+        const bool started = rig.start(spec_text(m), w, o, err);
+        unsetenv("BANZ_CORE_DECODER_MATRIX_ATTN");
+        if (!started) {
+            check(false, "watched_stream_rows_laid_out start: " + err);
+            return false;
+        }
+        dec::StepWatch watch;
+        watch.stream_rows = [&](int32_t layer, uint64_t va, uint64_t bytes, std::span<const dec::StepRow> laid, std::string* e) {
+            if (layer == -1) {
+                saw_emb = true;
+                got_laid.assign(laid.begin(), laid.end());
+                if (overwrite_slot3) {
+                    const size_t row_elems = m.hidden;
+                    const size_t row_bytes = row_elems * 2u;
+                    if (bytes < laid.size() * row_bytes) {
+                        if (e) *e = "stream smaller than laid_rows";
+                        return false;
+                    }
+                    uint8_t* dst = const_cast<uint8_t*>(rig.hbm.at(va, bytes));
+                    std::vector<uint16_t> patch(row_elems, banz::patch::f32_to_bf16_rtne(2.5f));
+                    for (size_t i = 0u; i < laid.size(); ++i) {
+                        if (laid[i].slot == 3) std::memcpy(dst + i * row_bytes, patch.data(), row_bytes);
+                    }
+                }
+            } else if (layer == 0) {
+                got_l0 = rig.values(va, bytes / 2u);
+            }
+            return true;
+        };
+        const bool ok = rig.rank.step(mixed, 3u, rig.port, {}, watch, &err);
+        if (!ok) check(false, "watched_stream_rows_laid_out step: " + err);
+        return ok;
+    };
+
+    std::vector<dec::StepRow> laid_base, laid_mod;
+    std::vector<float>        l0_base, l0_mod;
+    bool                      emb_base = false, emb_mod = false;
+    if (!run_once(false, laid_base, l0_base, emb_base)) return;
+    if (!run_once(true, laid_mod, l0_mod, emb_mod)) return;
+
+    check(emb_base && emb_mod, "stream_rows fired layer -1 before layer 0");
+    check(laid_base.size() > mixed.size(), "grouped_rows padded mixed step: " + std::to_string(laid_base.size()) + " > " + std::to_string(mixed.size()));
+    check(laid_base.size() > 3u && laid_base[3].slot != 3, "slot 3 shifted past row 3 in laid_rows");
+    check(l0_base.size() == l0_mod.size() && !l0_base.empty(), "layer 0 stream sizes match");
+    size_t slot3_changed = 0u, slot012_changed = 0u;
+    const size_t width = m.hidden;
+    for (size_t i = 0u; i < laid_base.size(); ++i) {
+        double d = 0.0;
+        for (size_t j = 0u; j < width; ++j) {
+            d += std::abs(double(l0_mod[i * width + j]) - double(l0_base[i * width + j]));
+        }
+        if (laid_base[i].slot == 3 && d > 1.0) ++slot3_changed;
+        if (laid_base[i].slot >= 0 && laid_base[i].slot < 3 && d > 1e-5) ++slot012_changed;
+    }
+    check(slot3_changed == static_cast<size_t>(std::count_if(laid_base.begin(), laid_base.end(), [](const dec::StepRow& r) { return r.slot == 3; })),
+          "every slot 3 row changed at layer 0: " + std::to_string(slot3_changed));
+    check(slot012_changed == 0u, "slots 0..2 untouched by slot 3 splice: " + std::to_string(slot012_changed));
+}
+
 // Two chats: one decodes while the other's prompt runs in the same step, slots swapped against the order of arrival.
 void two_chats(const Shape& m) {
     const MemorySource w(m);
@@ -1274,6 +1355,7 @@ int main(int argc, char** argv) {
     sixteen.window = full.window;
     matrix_attention(sixteen, "whole pieces beside merges by lines", "pick", {.lines = true, .pieces = true});
     timed_launches(full);
+    watched_stream_rows_laid_out(full);
     two_chats(full);
     four_cards(full);
     rounding(full);

@@ -181,21 +181,47 @@ bool StepChains::build(StepRecorder& rec, ChainLink& link, uint32_t world, uint3
     chain::StepListOptions how{};
     how.order          = form.own_order ? form.order : chain::step_list_order_of(link.mode);
     how.sums_per_chain = link.sums_per_chain;
-    const bool small   = rec.sums().empty() && chain_delta_compaction() && !form.whole;
-    if (small) how.launches_per_chain = kSmallImageLaunches;
-    if (form.submit > 0u) how.launches_per_chain = form.submit;
+    const bool small      = rec.sums().empty() && chain_delta_compaction() && !form.whole;
+    const bool auto_split = !form.lay && form.submit == 0u;
+    uint32_t   limit      = small ? kSmallImageLaunches : 0u;
+    if (form.submit > 0u) limit = form.submit;
     std::vector<chain::StepListChain> chains;
-    const bool laid = form.lay ? form.lay(pieces, how.launches_per_chain, chains, err) : chain::build_step_list_chains(pieces, plan, link.card, how, chains, err);
-    if (!laid ||
-        !chain::stage_step_list_chains(chains, link.backend, link.arena, chain_options(small, form), world, staged_, err)) {
+    for (;;) {
+        how.launches_per_chain = limit;
+        chains.clear();
+        staged_.clear();
+        std::string attempt_err;
+        const bool laid = form.lay
+                              ? form.lay(pieces, how.launches_per_chain, chains, &attempt_err)
+                              : chain::build_step_list_chains(pieces, plan, link.card, how, chains, &attempt_err);
+        const bool staged =
+            laid && chain::stage_step_list_chains(chains, link.backend, link.arena, chain_options(small, form), world,
+                                                  staged_, &attempt_err);
+        if (staged) break;
+        const bool ecb_overflow = attempt_err.find("64MiB") != std::string::npos ||
+                                  attempt_err.find("static ECB") != std::string::npos ||
+                                  attempt_err.find("ecb_list overflow") != std::string::npos;
+        if (auto_split && ecb_overflow) {
+            const uint32_t next_limit = (limit == 0u) ? (kSmallImageLaunches / 2u) : (limit / 2u);
+            if (next_limit >= 80u) {
+                std::fprintf(stderr, "[INFO] decoder chain: %u rows: splitting chain limit %u -> %u after %s\n",
+                             rows, limit, next_limit, attempt_err.c_str());
+                limit = next_limit;
+                continue;
+            }
+        }
+        if (err != nullptr) *err = attempt_err;
         return false;
     }
     for (const chain::StepListChain& c : chains) launches_ += c.launches, sums_ += c.sums;
     return true;
 }
 
-void StepChains::drop(const ChainLink& link) noexcept {
-    for (chain::StepListStaged& s : staged_) chain::release_hbm_images(link.backend, s.chain);
+void StepChains::drop(ChainLink& link) noexcept {
+    for (chain::StepListStaged& s : staged_) {
+        chain::release_hbm_images(link.backend, s.chain);
+        chain::release_host_images(link.arena, s.chain);
+    }
     *this = StepChains{};
 }
 

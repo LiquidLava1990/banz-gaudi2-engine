@@ -76,6 +76,20 @@ void release_hbm_images(const ChainBackend& b, Chain& ch) noexcept {
     }
 }
 
+template <typename Chain>
+void release_host_images(::banz::core::HostEcbArena& arena, Chain& ch) noexcept {
+    if (ch.tpc_host_slice.valid()) {
+        arena.release(ch.tpc_host_slice);
+        ch.tpc_host_slice = {};
+        ch.tpc_host_ptr   = nullptr;
+    }
+    if (ch.mme_host_slice.valid()) {
+        arena.release(ch.mme_host_slice);
+        ch.mme_host_slice = {};
+        ch.mme_host_ptr   = nullptr;
+    }
+}
+
 namespace chain_stage_detail {
 
 template <typename Chain>
@@ -88,6 +102,7 @@ bool stage_tpc_image(const ::ge::CompiledChainImages& c, const ChainBackend& b, 
     if (c.dyn_hbm_tpc_count == 0u && c.tpc_rw_qman_hbm_va == 0ULL) {
         ::banz::core::HostEcbSlice s{};
         if (!stage_host_image(arena, c.tpc_img, "TPC", s, err)) return false;
+        ch.tpc_host_slice             = s;
         ch.tpc_host_ptr               = s.host_ptr;
         ch.prepared.tpc_exec_dev_va   = s.dev_va;
         ch.prepared.tpc_dyn_core_addr = s.core_addr;
@@ -116,6 +131,7 @@ bool stage_mme_image(const ::ge::CompiledChainImages& c, const ChainBackend& b, 
     if (c.dyn_hbm_qman_count == 0u && c.mme_rw_qman_hbm_va == 0ULL) {
         ::banz::core::HostEcbSlice s{};
         if (!stage_host_image(arena, c.mme_img, "MME", s, err)) return false;
+        ch.mme_host_slice             = s;
         ch.mme_host_ptr               = s.host_ptr;
         ch.prepared.mme_exec_dev_va   = s.dev_va;
         ch.prepared.mme_dyn_core_addr = s.core_addr;
@@ -148,14 +164,15 @@ bool stage_mme_image(const ::ge::CompiledChainImages& c, const ChainBackend& b, 
 
 }  // namespace chain_stage_detail
 
-// Stages the TPC and then the MME image of `c` into `ch`; on a refusal every hbm_shared image staged so far is given
-// back and `err` names the image.
+// Stages the TPC and then the MME image of `c` into `ch`; on a refusal every hbm_shared and host-arena image staged
+// so far is given back and `err` names the image.
 template <typename Chain>
 bool stage_compiled_images(const ::ge::CompiledChainImages& c, const ChainBackend& b,
                            ::banz::core::HostEcbArena& arena, Chain& ch, std::string* err) {
     if (!c.tpc_img.empty() && !chain_stage_detail::stage_tpc_image(c, b, arena, ch, err)) return false;
     if (!c.mme_img.empty() && !chain_stage_detail::stage_mme_image(c, b, arena, ch, err)) {
         release_hbm_images(b, ch);
+        release_host_images(arena, ch);
         return false;
     }
     return true;

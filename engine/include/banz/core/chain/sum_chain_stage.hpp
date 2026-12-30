@@ -143,6 +143,7 @@ bool stage_sum_segment(const std::vector<::ge::ChainOpSpec>& ops, uint32_t credi
     seg.chain.valid = seg.chain.prepared.valid();
     if (!seg.chain.valid || (patched && seg.chain.tpc_mutable_ptr() == nullptr)) {
         release_hbm_images(b, seg.chain);
+        release_host_images(arena, seg.chain);
         seg.chain.valid = false;
         return refuse(err, "the staged chain is empty or its TPC image is not host patched");
     }
@@ -168,6 +169,7 @@ bool stage_sum_chain(const std::vector<SumChainPlannedSegment>& planned, const S
         Segment       seg{};
         if (!build_sum_segment(ps, plan, card, model, ops, seg, err) ||
             !stage_sum_segment(ops.ops, card.min_fifo_usable_credits, b, arena, model, seg, err)) {
+            for (Segment& old : out) release_host_images(arena, old.chain);
             release_sum_chain(b, out);
             return false;
         }

@@ -214,7 +214,20 @@ private:
     std::atomic<bool>                                       up_{false};
 };
 
-inline constexpr size_t kChainSlabBytes = 4u << 20u, kChainMaxBytes = 768u << 20u;  // under it the pool's own size and budget rule
+inline constexpr size_t kChainSlabBytes = 16u << 20u, kChainMaxBytes = 768u << 20u;  // under it the pool's own size and budget rule
+
+inline size_t chain_max_bytes() noexcept {
+    static const size_t v = []() -> size_t {
+        const char* s = std::getenv("BANZ_CORE_DECODER_CHAIN_MAX_MIB");
+        if (s == nullptr || s[0] < '0' || s[0] > '9') return kChainMaxBytes;
+        char*               end = nullptr;
+        const unsigned long mib = std::strtoul(s, &end, 10);
+        if (end == s || *end != '\0') return kChainMaxBytes;
+        const unsigned long clamped = mib < 256ul ? 256ul : (mib > 4096ul ? 4096ul : mib);
+        return static_cast<size_t>(clamped) << 20u;
+    }();
+    return v;
+}
 
 // Binds the chains of one rank to its card and to its exchange.
 inline bool bind_chain(dec::ChainLink& l, ge::DirectScalCard& dev, dsv41::Dsv41KsobAllReduce* sums, uint32_t world,
@@ -228,7 +241,7 @@ inline bool bind_chain(dec::ChainLink& l, ge::DirectScalCard& dev, dsv41::Dsv41K
         return false;
     }
     l.arena.set_budget(l.backend.chain_pool_budget);
-    return l.arena.init_scal(l.backend.owner_scal, kChainSlabBytes, err, kChainMaxBytes);
+    return l.arena.init_scal(l.backend.owner_scal, kChainSlabBytes, err, chain_max_bytes());
 }
 
 // The forms of the folder the environment names, for a rank whose steps run as chains (core/decoder/step_forms.hpp).

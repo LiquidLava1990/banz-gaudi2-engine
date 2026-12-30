@@ -303,7 +303,7 @@ server/src/continue_chat_tests.rs 2
 server/src/curve_k.rs 59
 server/src/engram_prefetch.rs 21
 server/src/host_kv_offload.rs 18
-server/src/http_server.rs 537
+server/src/http_server.rs 549
 server/src/lib.rs 12
 server/src/main.rs 15
 server/src/model_registry.rs 121

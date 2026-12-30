@@ -297,18 +297,39 @@ public:
 template <class Crew>
 bool carry_steps(Cards& cards, Crew& crew) {
     using Logits = std::vector<std::vector<float>>;
-    if constexpr (requires(std::span<const dec::StepRow> rows, Logits& logits, const mgv::MakeWatch<dec::StepWatch>& make,
-                           std::string* e) { { crew.step_watched(rows, 0u, logits, make, e) } -> std::same_as<bool>; }) {
+    if constexpr (requires(std::span<const dec::StepRow> rows, std::span<const uint8_t> full, Logits& logits,
+                           std::vector<int32_t>& picks, const mgv::MakeWatch<dec::StepWatch>& make, std::string* e) {
+                      { crew.step_watched(rows, 0u, logits, make, e) } -> std::same_as<bool>;
+                      { crew.step_picked_watched(rows, 0u, full, logits, picks, make, e) } -> std::same_as<bool>;
+                  }) {
         cards.step = [&crew, plain = cards.step](std::span<const dec::StepRow> rows, uint32_t want, Logits& logits, std::string* e) {
-            const mgv::MakeStream make = mgv::process_hook().stream_maker(rows);
-            if (!make) return plain(rows, want, logits, e);
-            const mgv::MakeWatch<dec::StepWatch> watch = [&make](const mgv::PutFn& put) {
+            if (!mgv::process_hook().has_picture_rows(rows)) return plain(rows, want, logits, e);
+            const mgv::MakeWatch<dec::StepWatch> watch = [](const mgv::PutFn& put) {
                 dec::StepWatch w;
-                w.stream = make(put);
+                w.stream_rows = [put](int32_t layer, uint64_t va, uint64_t bytes,
+                                      std::span<const dec::StepRow> laid_rows, std::string* err) {
+                    return mgv::process_hook().splice_step_rows(layer, va, bytes, laid_rows, put, err);
+                };
                 return w;
             };
             return crew.step_watched(rows, want, logits, watch, e);
         };
+        if (cards.picked) {
+            cards.picked = [&crew, plain = std::move(cards.picked)](
+                               std::span<const dec::StepRow> rows, uint32_t want, std::span<const uint8_t> full,
+                               Logits& logits, std::vector<int32_t>& picks, std::string* e) {
+                if (!mgv::process_hook().has_picture_rows(rows)) return plain(rows, want, full, logits, picks, e);
+                const mgv::MakeWatch<dec::StepWatch> watch = [](const mgv::PutFn& put) {
+                    dec::StepWatch w;
+                    w.stream_rows = [put](int32_t layer, uint64_t va, uint64_t bytes,
+                                          std::span<const dec::StepRow> laid_rows, std::string* err) {
+                        return mgv::process_hook().splice_step_rows(layer, va, bytes, laid_rows, put, err);
+                    };
+                    return w;
+                };
+                return crew.step_picked_watched(rows, want, full, logits, picks, watch, e);
+            };
+        }
         return true;
     } else {
         return false;

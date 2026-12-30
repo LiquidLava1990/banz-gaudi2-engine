@@ -375,13 +375,45 @@ void test_steer_field_reaches_every_row() {
     check(all(true) && stepper.card.resume_calls.size() == 1u, "steer true: goes on from the steered chat's rows");
     chat(4u, ",\"steer\":false");
     check(all(false), "steer false again: no row is steered");
-    check(stepper.card.resume_calls.empty() && stepper.seen.size() >= 106u,
-          "steer false again: the steered chats' rows are not taken, the prompt is read whole");
+    // With 2 slots and prefix reuse enabled, chat(2)/chat(3) stay on the steered slot so chat(4)
+    // resumes chat(1)'s plain slot instead of being clobbered or reading steered rows.
+    check(stepper.card.resume_calls.size() == 1u && stepper.card.resume_calls[0].first == 0u &&
+              stepper.card.resume_calls[0].second == 100u,
+          "steer false again (2 slots): resumes the plain chat slot without reading steered rows");
     chat(5u, ",\"steer\":false");
     check(all(false) && stepper.card.resume_calls.size() == 1u, "steer false twice: goes on from the plain chat's rows");
     frames.clear();
     inbox.line(enqueue_v2(6u, prompt, 1u, ",\"steer\":\"yes\""));
     check(any_frame_has(frames, "Invalid 'steer'"), "a steer field that is no true or false is refused");
+
+    // 1-slot check: steer=false after steer=true must NEVER reuse the steered slot's rows.
+    {
+        std::vector<std::string>        frames1;
+        sv::Wire                        wire1([&](const std::string& l) { frames1.push_back(l); });
+        sv::Inbox                       inbox1(wire1, true, false);
+        FakeSteerStepper                stepper1;
+        banz::dsv41::sched::SchedConfig cfg1{};
+        cfg1.max_slots     = 1u;
+        cfg1.max_positions = 256u;
+        sv::BatchLoop        loop1(stepper1, wire1, inbox1, kVocab, cfg1);
+        std::vector<int32_t> prompt1 = run_of(1, 100);
+        auto run1 = [&](uint64_t id, const std::string& extra) {
+            stepper1.seen.clear();
+            stepper1.card.resume_calls.clear();
+            inbox1.line(enqueue_v2(id, prompt1, 4u, extra));
+            drain_loop(loop1);
+            prompt1.push_back(int32_t(id) + 1);
+        };
+        auto all1 = [&stepper1](bool on) {
+            return !stepper1.seen.empty() && std::all_of(stepper1.seen.begin(), stepper1.seen.end(),
+                                                         [on](const auto& s) { return s.second == on; });
+        };
+        run1(1u, ",\"steer\":true");
+        check(all1(true) && stepper1.seen.size() >= 103u, "1-slot steer true: all rows steered");
+        run1(2u, ",\"steer\":false");
+        check(all1(false) && stepper1.card.resume_calls.empty() && stepper1.seen.size() >= 104u,
+              "1-slot steer false after true: steered slot never reused, prompt read whole");
+    }
 }
 
 void test_radix_checkpoints_pin_reuse_evict_lru() {

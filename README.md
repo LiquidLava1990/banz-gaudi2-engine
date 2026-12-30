@@ -1,7 +1,7 @@
 # Banz Gaudi 2 Engine
 
 [![CI](https://github.com/LiquidLava1990/banz-gaudi2-engine/actions/workflows/ci.yml/badge.svg)](https://github.com/LiquidLava1990/banz-gaudi2-engine/actions/workflows/ci.yml)
-[![Release](https://img.shields.io/github/v/release/LiquidLava1990/banz-gaudi2-engine?display_name=tag)](https://github.com/LiquidLava1990/banz-gaudi2-engine/releases/tag/v1.6.0)
+[![Release](https://img.shields.io/github/v/release/LiquidLava1990/banz-gaudi2-engine?display_name=tag)](https://github.com/LiquidLava1990/banz-gaudi2-engine/releases/tag/v1.6.1)
 [![License: AGPL-3.0 + Commercial](https://img.shields.io/badge/License-AGPL--3.0%20%2B%20Commercial-blue.svg)](./COMMERCIAL_LICENSE.md)
 [![Hardware: Intel Gaudi 2](https://img.shields.io/badge/Hardware-Intel%20Gaudi%202-0071C5.svg)](#verified-intel-gaudi-2-silicon-benchmarks)
 
@@ -99,7 +99,7 @@ python3 tools/banz_pack.py --model /data/models/My-Model --spec models/my_model.
 - [QUICKSTART.md](./QUICKSTART.md) - Fresh Gaudi 2 setup, build, packing, DeepSeek TP4 & Muse-Glimmer DP4 launch recipes
 - [BENCHMARKS.md](./BENCHMARKS.md) - Complete Wave 47-48 `real-work-llm-bench`, Vision, single-card lift, and historical roofline tables
 - [ARCHITECTURE.md](./ARCHITECTURE.md) - Common Core, compiler, unified decoder, Rust control plane, DP4 router, and lever registry
-- [CHANGELOG.md](./CHANGELOG.md) - Versioned release history (`v1.4.0`, `v1.3.0`, `v1.2.0`, `v1.1.0`, `v1.0.0`)
+- [CHANGELOG.md](./CHANGELOG.md) - Versioned release history (`v1.6.1`, `v1.6.0`, `v1.5.0`, `v1.4.0`, `v1.3.0`, `v1.2.0`, `v1.1.0`, `v1.0.0`)
 - [SPEED_LEVERS.md](./SPEED_LEVERS.md) and [levers/SPEED_LEVERS.md](./levers/SPEED_LEVERS.md) - Generated 985-switch lever index (`levers/register.json`)
 - [docs/DESK.md](./docs/DESK.md), [docs/FOUNDRY.md](./docs/FOUNDRY.md), [docs/NEW_MODEL.md](./docs/NEW_MODEL.md)
 - [SECURITY.md](./SECURITY.md) - Vulnerability reporting policy

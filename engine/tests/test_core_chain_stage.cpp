@@ -516,6 +516,37 @@ int main() {
     check_host_refusal();
     check_hbm_path();
     check_per_layer();
+    {
+        banz::core::HostEcbArena arena;
+        expect(arena.init_cpu(4u * 1024u * 1024u, 0x10000000ULL, 0x20000000u, 4u * 1024u * 1024u), "release test init");
+        const auto a = arena.alloc(1024u * 1024u);
+        const auto b = arena.alloc(1024u * 1024u);
+        const auto c = arena.alloc(1024u * 1024u);
+        expect(a.valid() && b.valid() && c.valid() && arena.slab_count() == 1u, "release test 3x1M fit");
+        arena.release(a);
+        arena.release(b);
+        const auto d = arena.alloc(2u * 1024u * 1024u);
+        expect(d.valid() && d.dev_va == a.dev_va && arena.slab_count() == 1u, "release test coalesced 2M reuse");
+    }
+    {
+        banz::core::HostEcbArena arena;
+        expect(arena.init_cpu(4u * 1024u * 1024u, 0x10000000ULL, 0x20000000u, 4u * 1024u * 1024u),
+               "partial failure init");
+        cc::ChainBackend b{};
+        b.stage_hbm_mme_fn = [](const std::vector<uint8_t>&, ::ge::PreparedChain&, std::string* err) {
+            if (err != nullptr) *err = "injected mme failure";
+            return false;
+        };
+        ::ge::CompiledChainImages c{};
+        c.tpc_img.assign(4096u, 0x11u);
+        c.mme_img.assign(4096u, 0x22u);
+        c.dyn_hbm_qman_count = 1u;
+        Chain ch{};
+        std::string err;
+        const bool ok = cc::stage_compiled_images(c, b, arena, ch, &err);
+        expect(!ok && arena.used_bytes() == 0u && !ch.tpc_host_slice.valid(),
+               "partial mme failure releases tpc host slice");
+    }
     std::printf("core_chain_stage: %d checks, %d failures\n", g_checks, g_failures);
     return g_failures == 0 ? 0 : 1;
 }

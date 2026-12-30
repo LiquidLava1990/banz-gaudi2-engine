@@ -90,6 +90,16 @@ ANNOUNCED = {
         "cm_loop", ["2", "3", "4", "5", "6"], "4", "the fewest experts a pruned row keeps", text="changes"),
     "BANZ_DSV41_DSA_TOPK": announced(
         "key_search", ["256", "384", "512"], "512", "keys the DeepSeek key index keeps a row", text="changes"),
+    "BANZ_CORE_CM_ECB_POOL_MIB": announced(
+        "cm_loop", [], "", "host ECB pool size in MiB for patched compact MoE chains"),
+    "BANZ_CORE_DECODER_CHAIN_MAX_MIB": announced(
+        "ops", [], "", "maximum host ECB arena bytes in MiB for cached decoder chains"),
+    "BANZ_CORE_LAUNCH_KEEP_MAIN_CAP": announced(
+        "ops", [], "", "maximum main cached launch count retained by launch_keep"),
+    "BANZ_CORE_LAUNCH_KEEP_PARK_CAP": announced(
+        "ops", [], "", "maximum parked launch count retained by launch_keep"),
+    "BANZ_LOCK_REASONING_EFFORT": announced(
+        "ops", ["0", "1"], "0", "1 locks server-side reasoning effort globally against client overrides"),
 }
 
 

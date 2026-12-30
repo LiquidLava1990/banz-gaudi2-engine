@@ -19,7 +19,10 @@
 #include <algorithm>
 #include <chrono>
 #include <cstdlib>
+#include <cstring>
+#if defined(__x86_64__) || defined(_M_X64) || defined(__i386__)
 #include <immintrin.h>
+#endif
 
 namespace {
 
@@ -225,11 +228,17 @@ void to_ring(const Images& i) {
     if (at + i.tpc_img.size() + i.mme_img.size() + 8192u > (64u << 20u)) at = 0u;
     for (const auto* v : {&i.tpc_img, &i.mme_img}) {
         for (size_t o = 0u; o + 64u <= v->size(); o += 64u) {
+#if defined(__AVX512F__)
             _mm512_stream_si512(reinterpret_cast<__m512i*>(ring + at + o), _mm512_loadu_si512(v->data() + o));
+#else
+            std::memcpy(ring + at + o, v->data() + o, 64u);
+#endif
         }
         at += (v->size() + 255u) & ~size_t(255u);
     }
+#if defined(__SSE2__)
     _mm_sfence();
+#endif
 }
 
 // One card of the replay: a chain is done one launch after it, as the route wait of the next layer proves in live.

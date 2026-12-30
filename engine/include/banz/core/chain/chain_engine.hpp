@@ -206,9 +206,12 @@ protected:
             if (kv.second) fn(*kv.second);
     }
 
-    // Gives the card images of staged chains back and forgets the chains.
+    // Gives the card and host-arena images of staged chains back and forgets the chains.
     void release_chains(std::vector<Chain>& chains) noexcept {
-        for (Chain& ch : chains) release_hbm_images(backend_, ch);
+        for (Chain& ch : chains) {
+            release_hbm_images(backend_, ch);
+            release_host_images(host_ecb_, ch);
+        }
         chains.clear();
     }
 

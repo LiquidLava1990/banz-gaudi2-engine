@@ -52,6 +52,10 @@ public:
     // rank has no writer, so every rank's rings stay as they were.
     bool step_watched(std::span<const StepRow> rows, uint32_t logit_rows, std::vector<std::vector<float>>& logits,
                       const WatchMaker<StepWatch>& make, std::string* err);
+    // The same watched step with on-card greedy picks (step_picked + watch on every rank, e.g. picture splicing).
+    bool step_picked_watched(std::span<const StepRow> rows, uint32_t logit_rows, std::span<const uint8_t> full,
+                             std::vector<std::vector<float>>& logits, std::vector<int32_t>& picks,
+                             const WatchMaker<StepWatch>& make, std::string* err);
     // Builds the chains of `steps` on every rank until one finds no more room; nothing is launched. Before the first step.
     bool warm(const std::vector<WarmStep>& steps, std::string* err);
     // `depth` drafts after each seat's last token, from the ranks' block drafter (DecoderRank::draft).

@@ -4,6 +4,7 @@
 // values to the table so it writes only what changed. A model adds its own fields by deriving. Header only.
 #pragma once
 
+#include "banz/core/chain/host_ecb_arena.hpp"
 #include "banz/hw_direct_scal.hpp"
 
 #include <cstddef>
@@ -29,8 +30,10 @@ template <typename Table, typename Values, bool kDelta = false>
 struct PatchedHostChain : chain_patch::LastValues<Values, kDelta> {
     std::vector<uint8_t> tpc_cpu_copy;
     std::vector<uint8_t> mme_cpu_copy;
-    uint8_t*             tpc_host_ptr  = nullptr;
-    uint8_t*             mme_host_ptr  = nullptr;
+    uint8_t*                     tpc_host_ptr   = nullptr;
+    uint8_t*                     mme_host_ptr   = nullptr;
+    ::banz::core::HostEcbSlice   tpc_host_slice{};
+    ::banz::core::HostEcbSlice   mme_host_slice{};
     ::ge::PreparedChain  prepared{};
     Table                patches{};
     uint32_t             op_count      = 0u;

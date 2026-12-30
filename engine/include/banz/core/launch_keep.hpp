@@ -35,9 +35,31 @@ inline constexpr uint64_t kLinePieces = 1000u;  // steps between two counter lin
 
 inline bool read_on(const char* v) noexcept { return v != nullptr && v[0] == '1' && v[1] == '\0'; }
 
+inline size_t read_clamped_cap(const char* v, size_t fallback, size_t lo, size_t hi) noexcept {
+    if (v == nullptr || v[0] < '0' || v[0] > '9') return fallback;
+    char*               end = nullptr;
+    const unsigned long n   = std::strtoul(v, &end, 10);
+    if (end == v || *end != '\0') return fallback;
+    if (n < lo) return lo;
+    if (n > hi) return hi;
+    return static_cast<size_t>(n);
+}
+
 // BANZ_CORE_LAUNCH_KEEP=1, read once a process.
 inline bool on() noexcept {
     static const bool v = read_on(std::getenv("BANZ_CORE_LAUNCH_KEEP"));
+    return v;
+}
+
+// Main pool cap (default 512, clamped 512..16384), read once a process.
+inline size_t main_cap() noexcept {
+    static const size_t v = read_clamped_cap(std::getenv("BANZ_CORE_LAUNCH_KEEP_MAIN_CAP"), kMainCap, kMainCap, 16384u);
+    return v;
+}
+
+// Parked launch cap before wait (default 256, clamped 256..4096), read once a process.
+inline size_t park_cap() noexcept {
+    static const size_t v = read_clamped_cap(std::getenv("BANZ_CORE_LAUNCH_KEEP_PARK_CAP"), kParkCap, kParkCap, 4096u);
     return v;
 }
 
@@ -114,7 +136,7 @@ bool throw_out(Map& m, typename Map::iterator victim, std::vector<Launch>& parke
     ++c.throw_outs;
     if (!pl.valid()) return true;
     parked.push_back(std::move(pl));
-    return parked.size() < kParkCap || flush(parked, card, c, err);
+    return parked.size() < park_cap() || flush(parked, card, c, err);
 }
 
 // Drops an entry of the key whose launch is gone (its slot is prepared again).
@@ -131,7 +153,7 @@ template <class Map, class Launch, class Card>
 bool make_room(Map& m, bool range, std::vector<Launch>& parked, Card& card, Counts& c, std::string* err) {
     reap(parked, card, c);
     const size_t held = range ? c.ranges : m.size() - c.ranges;
-    if (held < (range ? kRangeCap : kMainCap)) return true;
+    if (held < (range ? kRangeCap : main_cap())) return true;
     const auto victim = least_used(m, range, false);
     return victim == m.end() || throw_out(m, victim, parked, card, c, err);
 }

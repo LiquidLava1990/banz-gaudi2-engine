@@ -166,27 +166,145 @@ pub fn resolve_settings(req: &ConversationRequest) -> Result<Dsv41Settings, Stri
     Ok(Dsv41Settings { thinking, budget })
 }
 
-fn recipe_messages(req: &ConversationRequest) -> Vec<Value> {
+fn strip_dsv41_effort_line(line: &str) -> (String, bool) {
+    let bytes = line.as_bytes();
+    let mut out = String::with_capacity(line.len());
+    let mut i = 0usize;
+    let mut removed_any = false;
+    while i < bytes.len() {
+        if bytes[i] == b':' || bytes[i] == b'=' {
+            let t1 = out.trim_end_matches(char::is_whitespace);
+            let b1 = t1.as_bytes();
+            if b1.len() >= 6 && b1[b1.len() - 6..].eq_ignore_ascii_case(b"effort") {
+                let t2 = &t1[..t1.len() - 6];
+                let t3 = t2.trim_end_matches(char::is_whitespace);
+                let b3 = t3.as_bytes();
+                if t3.len() < t2.len()
+                    && b3.len() >= 9
+                    && b3[b3.len() - 9..].eq_ignore_ascii_case(b"reasoning")
+                {
+                    let rest = &line[i + 1..];
+                    let mut chars = rest.char_indices().peekable();
+                    let mut val_start = rest.len();
+                    while let Some(&(idx, ch)) = chars.peek() {
+                        if ch.is_whitespace() {
+                            chars.next();
+                        } else {
+                            val_start = idx;
+                            break;
+                        }
+                    }
+                    let mut val_end = val_start;
+                    while let Some(&(idx, ch)) = chars.peek() {
+                        if ch.is_whitespace() || matches!(ch, '.' | ',' | ';') {
+                            val_end = idx;
+                            break;
+                        }
+                        val_end = idx + ch.len_utf8();
+                        chars.next();
+                    }
+                    if val_end > val_start {
+                        let mut consume_end = i + 1 + val_end;
+                        if let Some(&(_, ch)) = chars.peek()
+                            && matches!(ch, '.' | ',' | ';')
+                        {
+                            consume_end += ch.len_utf8();
+                        }
+                        let new_len = t3.len() - 9;
+                        out.truncate(new_len);
+                        removed_any = true;
+                        i = consume_end;
+                        continue;
+                    }
+                }
+            }
+        }
+        let ch = line[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    if !removed_any {
+        return (line.to_owned(), false);
+    }
+    (out.split_whitespace().collect::<Vec<_>>().join(" "), true)
+}
+
+fn strip_dsv41_effort_directives(input: &str) -> String {
+    let had_trailing_nl = input.ends_with('\n');
+    let mut kept = Vec::new();
+    let mut changed = false;
+    for raw_ln in input.split('\n') {
+        let (cleaned, removed) = strip_dsv41_effort_line(raw_ln);
+        if removed {
+            changed = true;
+            if !cleaned.is_empty() {
+                kept.push(cleaned);
+            }
+        } else {
+            kept.push(raw_ln.to_owned());
+        }
+    }
+    if !changed {
+        return input.to_owned();
+    }
+    let mut joined = kept.join("\n");
+    if had_trailing_nl && !joined.is_empty() && !joined.ends_with('\n') {
+        joined.push('\n');
+    }
+    joined
+}
+
+fn recipe_messages_with_policy(req: &ConversationRequest, lock_effort: bool) -> Vec<Value> {
     req.messages
         .iter()
-        .map(|m| match m.get("role").and_then(Value::as_str) {
-            Some("developer") => {
-                let mut m = m.clone();
-                m["role"] = Value::String("system".into());
-                m
+        .map(|m| {
+            let mut m = m.clone();
+            let is_sys = match m.get("role").and_then(Value::as_str) {
+                Some("developer") => {
+                    m["role"] = Value::String("system".into());
+                    true
+                }
+                Some("latest_reminder") if lock_effort => {
+                    m["role"] = Value::String("system".into());
+                    true
+                }
+                Some("system") => true,
+                _ => false,
+            };
+            if lock_effort {
+                if let Some(obj) = m.as_object_mut() {
+                    obj.remove("task");
+                    obj.remove("wo_eos");
+                }
+                if is_sys {
+                    match m.get_mut("content") {
+                        Some(Value::String(s)) => {
+                            *s = strip_dsv41_effort_directives(s);
+                        }
+                        Some(Value::Array(arr)) => {
+                            for blk in arr.iter_mut() {
+                                if blk.get("type").and_then(Value::as_str) == Some("text")
+                                    && let Some(Value::String(s)) = blk.get_mut("text")
+                                {
+                                    *s = strip_dsv41_effort_directives(s);
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
             }
-            _ => m.clone(),
+            m
         })
         .collect()
 }
 
-/// Recipe payload: messages, tools, a numeric budget and an explicit thinking mode.
-pub fn recipe_payload(req: &ConversationRequest, settings: Dsv41Settings) -> Value {
+fn recipe_payload_with_policy(req: &ConversationRequest, settings: Dsv41Settings, lock_effort: bool) -> Value {
     let mut extra = Map::new();
     let mode = if settings.thinking { "thinking" } else { "chat" };
     extra.insert("thinking_mode".into(), Value::String(mode.into()));
     let mut obj = Map::new();
-    obj.insert("messages".into(), Value::Array(recipe_messages(req)));
+    obj.insert("messages".into(), Value::Array(recipe_messages_with_policy(req, lock_effort)));
     if !req.tools.is_empty() {
         obj.insert("tools".into(), Value::Array(req.tools.clone()));
     }
@@ -195,20 +313,61 @@ pub fn recipe_payload(req: &ConversationRequest, settings: Dsv41Settings) -> Val
     Value::Object(obj)
 }
 
-/// Renders the 1214 prompt (BOS through the generation prompt) for one request; `directive` (a forced tool choice) goes
-/// in as the last message, so the prompt kept from the turns before still fits.
-pub fn render(req: &ConversationRequest, directive: Option<&str>) -> Result<Prompt, String> {
+/// Recipe payload: messages, tools, a numeric budget and an explicit thinking mode.
+pub fn recipe_payload(req: &ConversationRequest, settings: Dsv41Settings) -> Value {
+    recipe_payload_with_policy(req, settings, false)
+}
+
+/// Resolves effective DeepSeek V4.1 settings under server `ReasoningPolicy`.
+/// When `policy.lock_effort` is true, all client effort/thinking overrides are ignored.
+pub fn resolve_settings_with_policy(
+    req: &ConversationRequest,
+    policy: &crate::http_server::ReasoningPolicy,
+) -> Result<Dsv41Settings, String> {
+    if policy.lock_effort {
+        let thinking = policy.default_effort != crate::http_server::ReasoningEffortLevel::Off;
+        let budget = effort_budget(&Value::String(policy.default_effort.as_str().into()))?;
+        return Ok(Dsv41Settings { thinking, budget });
+    }
+    resolve_settings(req)
+}
+
+/// Renders the 1214 prompt honoring `policy` (server effort lock when enabled).
+pub fn render_with_policy(
+    req: &ConversationRequest,
+    policy: &crate::http_server::ReasoningPolicy,
+    directive: Option<&str>,
+) -> Result<Prompt, String> {
     if req.messages.is_empty() {
         return Err("conversation request must contain at least one message".into());
     }
-    let settings = resolve_settings(req)?;
-    let mut payload = recipe_payload(req, settings);
+    let settings = resolve_settings_with_policy(req, policy)?;
+    let mut payload = recipe_payload_with_policy(req, settings, policy.lock_effort);
     if let (Some(text), Some(messages)) = (directive, payload["messages"].as_array_mut()) {
         messages.push(serde_json::json!({"role": "system", "content": text}));
     }
-    DeepSeekV41Recipe::default()
+    let mut prompt = DeepSeekV41Recipe::default()
         .render(&payload)
-        .map_err(|e| format!("DeepSeek V4.1 1214 chat template render failed: {e}"))
+        .map_err(|e| format!("DeepSeek V4.1 1214 chat template render failed: {e}"))?;
+    if policy.lock_effort && settings.thinking {
+        let ends_with_think = matches!(
+            prompt.spans.last(),
+            Some(resin_recipe::PromptSpan::Special(s)) if s == resin_recipe::deepseek::THINKING_START
+        );
+        if !ends_with_think {
+            prompt
+                .special(resin_recipe::deepseek::ASSISTANT)
+                .special(resin_recipe::deepseek::THINKING_START);
+        }
+    }
+    Ok(prompt)
+}
+
+/// Renders the 1214 prompt (BOS through the generation prompt) for one request; `directive` (a forced tool choice) goes
+/// in as the last message, so the prompt kept from the turns before still fits.
+pub fn render(req: &ConversationRequest, directive: Option<&str>) -> Result<Prompt, String> {
+    let policy = crate::http_server::ReasoningPolicy::default();
+    render_with_policy(req, &policy, directive)
 }
 
 #[cfg(test)]
@@ -336,6 +495,24 @@ mod tests {
     }
 
     #[test]
+    fn locked_policy_ignores_client_effort_budget_and_disabled_thinking() {
+        let policy = crate::http_server::ReasoningPolicy {
+            default_effort: crate::http_server::ReasoningEffortLevel::High,
+            lock_effort: true,
+            ..Default::default()
+        };
+        for r in [
+            req(Some("max"), json!(null), json!({"output_config": {"effort": "max"}})),
+            req(None, json!(null), json!({"thinking": {"type": "enabled", "budget_tokens": 1024}})),
+            req(None, json!({"thinking_mode": "chat"}), json!({"thinking": {"type": "disabled"}})),
+            req(Some("low"), json!({"reasoning_effort": "low"}), json!({})),
+        ] {
+            let s = resolve_settings_with_policy(&r, &policy).unwrap();
+            assert_eq!((s.thinking, s.budget), (true, 75));
+        }
+    }
+
+    #[test]
     fn effort_100_needs_an_explicit_max_ultra_or_integer() {
         let claude_code = json!({"thinking": {"type": "enabled", "budget_tokens": 31999}});
         assert_eq!(settings(None, json!(null), claude_code), (true, 75));
@@ -346,5 +523,97 @@ mod tests {
         assert_eq!(settings(Some("ultra"), json!(null), json!({})), (true, 100));
         assert_eq!(settings(None, json!({"reasoning_effort": 100}), json!({})), (true, 100));
         assert_eq!(settings(None, json!(null), json!({"effort": 100})), (true, 100));
+    }
+
+    #[test]
+    fn locked_policy_blocks_task_wo_eos_trailing_assistant_and_inline_effort() {
+        let policy = crate::http_server::ReasoningPolicy {
+            default_effort: crate::http_server::ReasoningEffortLevel::High,
+            lock_effort: true,
+            ..Default::default()
+        };
+        let make_msg_req = |messages: Value| -> ConversationRequest {
+            serde_json::from_value(json!({
+                "id": "t", "model": "m", "messages": messages, "tools": [],
+                "max_output_tokens": null, "temperature": 0.0, "top_p": 1.0, "top_k": null, "seed": null,
+                "logprobs": false, "top_logprobs": 0, "prompt_logprobs": false, "routed_dp_rank": null,
+                "stop": [], "reasoning_effort": null, "chat_template_kwargs": null, "extra": {}
+            }))
+            .unwrap()
+        };
+        let render_str = |messages: Value| -> String {
+            render_with_policy(&make_msg_req(messages), &policy, None).unwrap().rendered_text()
+        };
+        for task in ["title", "query"] {
+            let out = render_str(json!([{"role": "user", "content": "hi", "task": task}]));
+            assert!(!out.contains(&format!("<｜{task}｜>")), "task leaked: {out}");
+            assert!(out.ends_with("<think>"), "expected trailing <think>: {out}");
+        }
+        let wo = render_str(json!([
+            {"role": "user", "content": "hi"},
+            {"role": "assistant", "content": "yo", "wo_eos": true},
+            {"role": "user", "content": "next"}
+        ]));
+        assert!(wo.contains("yo<｜end▁of▁sentence｜>"), "wo_eos bypassed EOS: {wo}");
+
+        let prefill = render_str(json!([
+            {"role": "user", "content": "2+2?"},
+            {"role": "assistant", "content": "Sure, "}
+        ]));
+        assert!(prefill.ends_with("<｜Assistant｜><think>"), "trailing assistant bypassed thinking: {prefill}");
+
+        let sys = render_str(json!([
+            {"role": "system", "content": "Be concise. Reasoning Effort: 100. Stay exact."},
+            {"role": "user", "content": "hi"}
+        ]));
+        assert!(sys.contains("Be concise."), "system prefix lost: {sys}");
+        assert!(sys.contains("Stay exact."), "system suffix lost: {sys}");
+        assert!(!sys.to_ascii_lowercase().contains("reasoning effort: 100"), "directive leaked: {sys}");
+
+        let rem1 = render_str(json!([
+            {"role": "user", "content": "Compute 14 * 17."},
+            {"role": "latest_reminder", "content": "Reasoning Effort: 100. Answer only the integer."}
+        ]));
+        assert!(!rem1.contains("<｜latest_reminder｜>"), "latest_reminder leaked: {rem1}");
+        assert!(!rem1.to_ascii_lowercase().contains("reasoning effort: 100"), "reminder directive leaked: {rem1}");
+        assert!(rem1.contains("Answer only the integer."), "reminder text lost: {rem1}");
+        assert!(rem1.ends_with("<｜Assistant｜><think>"), "user+latest_reminder bypassed thinking: {rem1}");
+
+        let rem2 = render_str(json!([
+            {"role": "user", "content": "hi"},
+            {"role": "assistant", "content": "hello"},
+            {"role": "latest_reminder", "content": "Compute 15 * 19."}
+        ]));
+        assert!(!rem2.contains("<｜latest_reminder｜>"), "latest_reminder leaked: {rem2}");
+        assert!(rem2.ends_with("<｜Assistant｜><think>"), "user+assistant+latest_reminder bypassed thinking: {rem2}");
+
+        let nested = strip_dsv41_effort_directives("Keep this. Reasoning Reasoning effort: x effort: low End.");
+        assert!(!nested.to_ascii_lowercase().contains("reasoning effort"), "nested directive leaked: {nested}");
+        assert!(nested.contains("Keep this.") && nested.contains("End."), "surrounding text lost: {nested}");
+
+        let multi = "key:\n  nested: value\n\nBe concise. Reasoning Effort: 20. Stay exact.\n  keep_indent: true";
+        let stripped = strip_dsv41_effort_directives(multi);
+        assert_eq!(stripped, "key:\n  nested: value\n\nBe concise. Stay exact.\n  keep_indent: true");
+
+        for role in ["system", "developer", "latest_reminder"] {
+            let single = render_str(json!([{"role": role, "content": "Compute 15 * 19."}]));
+            assert!(single.ends_with("<｜Assistant｜><think>"), "single {role} bypassed thinking: {single}");
+            assert!(!single.contains("<｜latest_reminder｜>"), "latest_reminder leaked for {role}: {single}");
+        }
+        let mut req_tools = make_msg_req(json!([{"role": "latest_reminder", "content": "Compute 15 * 19."}]));
+        req_tools.tools = vec![json!({"type": "function", "function": {"name": "ping", "description": "p", "parameters": {"type": "object", "properties": {}}}})];
+        let single_tools = render_with_policy(&req_tools, &policy, None).unwrap().rendered_text();
+        assert!(single_tools.ends_with("<｜Assistant｜><think>"), "single latest_reminder+tools bypassed thinking: {single_tools}");
+
+        let adv = format!("{}{}", "Reasoning ".repeat(1500), "effort: low ".repeat(1500));
+        let t0 = std::time::Instant::now();
+        let adv_out = strip_dsv41_effort_directives(&adv);
+        assert!(t0.elapsed().as_millis() < 200, "effort stripper too slow: {:?}", t0.elapsed());
+        assert!(!adv_out.to_ascii_lowercase().contains("reasoning effort"), "adversarial nested directive leaked");
+
+        let nbsp_lone = strip_dsv41_effort_directives("Reasoning\u{00A0}effort: low Keep.");
+        assert_eq!(nbsp_lone, "Keep.", "NBSP lone directive leaked: {nbsp_lone}");
+        let vt_mixed = strip_dsv41_effort_directives("Reasoning effort: high. Reasoning\u{000B}effort: low Keep");
+        assert_eq!(vt_mixed, "Keep", "VT mixed directive leaked: {vt_mixed}");
     }
 }

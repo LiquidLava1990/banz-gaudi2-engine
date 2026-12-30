@@ -63,6 +63,7 @@ fn print_usage() {
            --levers <k1=v1,k2=v2>         Override multiple speed levers (CSV)\n  \
            --strict-levers                Reject experimental levers (strict production policy)\n  \
            --reasoning-effort <level>     Default reasoning effort: high|xhigh|max|low|off\n  \
+           --lock-reasoning-effort        Lock all requests (including disabled) to server --reasoning-effort\n  \
            --force-thinking [mode]        Enforce thinking-always mode: reject (default) or upgrade\n  \
            --preserve-thinking            Preserve prior-turn reasoning traces across turns\n  \
            --no-preserve-thinking         Do not preserve prior-turn reasoning traces\n  \
@@ -666,6 +667,10 @@ fn parse_cli_args(args: &[String]) -> Result<ParsedCli, String> {
                 cfg.reasoning_effort = Some(val.to_owned());
                 i += 2;
             }
+            "--lock-reasoning-effort" => {
+                cfg.lock_reasoning_effort = true;
+                i += 1;
+            }
             "--force-thinking" => {
                 cfg.force_thinking = true;
                 if let Some(next) = args.get(i + 1)
@@ -1018,6 +1023,7 @@ mod tests {
             ]
         );
         assert_eq!(parsed.cfg.reasoning_effort.as_deref(), Some("xhigh"));
+        assert!(!parsed.cfg.lock_reasoning_effort);
         assert!(parsed.cfg.force_thinking);
         assert_eq!(
             parsed.cfg.force_thinking_action,
@@ -1025,6 +1031,16 @@ mod tests {
         );
         assert_eq!(parsed.cfg.preserve_thinking, Some(true));
         assert_eq!(parsed.cfg.clear_thinking, Some(true));
+
+        let locked = parse_cli_args(&to_strings(&[
+            "--serve",
+            "--reasoning-effort",
+            "high",
+            "--lock-reasoning-effort",
+        ]))
+        .expect("parse --lock-reasoning-effort");
+        assert_eq!(locked.cfg.reasoning_effort.as_deref(), Some("high"));
+        assert!(locked.cfg.lock_reasoning_effort);
     }
 
     #[test]

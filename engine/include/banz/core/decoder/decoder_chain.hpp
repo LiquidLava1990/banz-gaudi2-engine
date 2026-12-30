@@ -135,7 +135,7 @@ public:
     // Compiles and stages what `rec` recorded. `rows` is the step's row count, `world` the ranks.
     bool build(StepRecorder& rec, ChainLink& link, uint32_t world, uint32_t rows, std::string* err, const ChainForm& form = {});
     // Forgets the chains and gives their images in card memory back; those in the arena go with the arena.
-    void drop(const ChainLink& link) noexcept;
+    void drop(ChainLink& link) noexcept;
     // One step: a submit a chain, then one wait. A failure aborts the ranks' collective.
     bool run(ChainLink& link, std::string* err);
 

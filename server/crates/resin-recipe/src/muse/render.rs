@@ -87,17 +87,118 @@ fn recipients(tools: &[Value]) -> String {
     )
 }
 
+fn strip_effort_line(line: &str) -> (String, bool) {
+    let keys: [&[u8]; 2] = [b"strength", b"effort"];
+    let bytes = line.as_bytes();
+    let mut out = String::with_capacity(line.len());
+    let mut i = 0usize;
+    let mut removed_any = false;
+    while i < bytes.len() {
+        if bytes[i] == b':' || bytes[i] == b'=' {
+            let t1 = out.trim_end_matches(char::is_whitespace);
+            let b1 = t1.as_bytes();
+            let mut key_len = 0usize;
+            for key in keys {
+                if b1.len() >= key.len() && b1[b1.len() - key.len()..].eq_ignore_ascii_case(key) {
+                    key_len = key.len();
+                    break;
+                }
+            }
+            if key_len > 0 {
+                let t2 = &t1[..t1.len() - key_len];
+                let t3 = t2.trim_end_matches(char::is_whitespace);
+                let b3 = t3.as_bytes();
+                if t3.len() < t2.len()
+                    && b3.len() >= 9
+                    && b3[b3.len() - 9..].eq_ignore_ascii_case(b"reasoning")
+                {
+                    let rest = &line[i + 1..];
+                    let mut chars = rest.char_indices().peekable();
+                    let mut val_start = rest.len();
+                    while let Some(&(idx, ch)) = chars.peek() {
+                        if ch.is_whitespace() {
+                            chars.next();
+                        } else {
+                            val_start = idx;
+                            break;
+                        }
+                    }
+                    let mut val_end = val_start;
+                    while let Some(&(idx, ch)) = chars.peek() {
+                        if ch.is_whitespace() || matches!(ch, '.' | ',' | ';') {
+                            val_end = idx;
+                            break;
+                        }
+                        val_end = idx + ch.len_utf8();
+                        chars.next();
+                    }
+                    if val_end > val_start {
+                        let mut consume_end = i + 1 + val_end;
+                        if let Some(&(_, ch)) = chars.peek()
+                            && matches!(ch, '.' | ',' | ';')
+                        {
+                            consume_end += ch.len_utf8();
+                        }
+                        let new_len = t3.len() - 9;
+                        out.truncate(new_len);
+                        removed_any = true;
+                        i = consume_end;
+                        continue;
+                    }
+                }
+            }
+        }
+        let ch = line[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    if !removed_any {
+        return (line.to_owned(), false);
+    }
+    (out.split_whitespace().collect::<Vec<_>>().join(" "), true)
+}
+
+fn strip_effort_directives(input: &str) -> String {
+    let had_trailing_nl = input.ends_with('\n');
+    let mut kept = Vec::new();
+    let mut changed = false;
+    for raw_ln in input.split('\n') {
+        let (cleaned, removed) = strip_effort_line(raw_ln);
+        if removed {
+            changed = true;
+            if !cleaned.is_empty() {
+                kept.push(cleaned);
+            }
+        } else {
+            kept.push(raw_ln.to_owned());
+        }
+    }
+    if !changed {
+        return input.to_owned();
+    }
+    let mut joined = kept.join("\n");
+    if had_trailing_nl && !joined.is_empty() && !joined.ends_with('\n') {
+        joined.push('\n');
+    }
+    joined
+}
+
 fn system(recipe: &MuseRecipe, instructions: &str, tools: &[Value]) -> Result<String, Error> {
     let mut parts = vec![ABOUT.to_owned(), CUTOFF.to_owned()];
     parts.extend(recipe.current_date.as_deref().filter(|d| !d.is_empty()).map(|d| format!("Current date: {d}.")));
-    if !instructions.is_empty() {
-        parts.push(instructions.to_owned());
+    let cleaned_instructions = if recipe.lock_effort {
+        strip_effort_directives(instructions)
+    } else {
+        instructions.to_owned()
+    };
+    if !cleaned_instructions.is_empty() {
+        parts.push(cleaned_instructions.clone());
     }
     if !tools.is_empty() {
         parts.push(tool_part(tools)?);
     }
     let budget = strength(recipe.reasoning_effort.as_deref())?;
-    if !instructions.to_lowercase().contains("reasoning strength:") {
+    if recipe.lock_effort || !cleaned_instructions.to_lowercase().contains("reasoning strength:") {
         parts.push(format!("Reasoning strength: {budget}."));
     }
     parts.push(recipients(tools));
@@ -175,7 +276,12 @@ pub(super) fn prompt(recipe: &MuseRecipe, request: &Value) -> Result<Prompt, Err
         let role = text(&m["role"]);
         let more = rest.get(i + 1).is_some_and(|next| next["role"] == role);
         match role {
-            "system" | "developer" | "user" => message(&mut prompt, role, &content(&m["content"])?, "<|eot|>"),
+            "system" | "developer" => {
+                let raw = content(&m["content"])?;
+                let body = if recipe.lock_effort { strip_effort_directives(&raw) } else { raw };
+                message(&mut prompt, role, &body, "<|eot|>");
+            }
+            "user" => message(&mut prompt, role, &content(&m["content"])?, "<|eot|>"),
             "tool" => tool_result(&mut prompt, m, all)?,
             "assistant" => assistant(&mut prompt, m, if more { "<|eom|>" } else { "<|eot|>" })?,
             other => return Err(Error::new(format!("a message of role {other:?} is not known"))),

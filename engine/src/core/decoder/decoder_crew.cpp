@@ -72,6 +72,26 @@ bool DecoderCrew::step_picked(std::span<const StepRow> rows, uint32_t logit_rows
     return true;
 }
 
+bool DecoderCrew::step_picked_watched(std::span<const StepRow> rows, uint32_t logit_rows, std::span<const uint8_t> full,
+                                      std::vector<std::vector<float>>& logits, std::vector<int32_t>& picks,
+                                      const WatchMaker<StepWatch>& make, std::string* err) {
+    if (!make) return step_picked(rows, logit_rows, full, logits, picks, err);
+    if (!every_rank_puts(std::span<const CrewRank>(ranks_), err)) return false;
+    if (full.size() != logit_rows) {
+        if (err != nullptr) *err = "decoder crew: a mark for every row with logits";
+        return false;
+    }
+    peaks_.resize(ranks_.size());
+    if (!run_step(rows, logit_rows, {full, true, &make}, logits, err)) return false;
+    picks.assign(logit_rows, -1);
+    std::vector<RowPeak> row(peaks_.size());
+    for (uint32_t r = 0u; r < logit_rows; ++r) {
+        for (size_t k = 0u; k < row.size(); ++k) row[k] = peaks_[k][r];
+        picks[r] = picked(row);
+    }
+    return true;
+}
+
 bool DecoderCrew::run_step(std::span<const StepRow> rows, uint32_t logit_rows, const ReadBack& read,
                            std::vector<std::vector<float>>& logits, std::string* err) {
     if (crew_ == nullptr) {

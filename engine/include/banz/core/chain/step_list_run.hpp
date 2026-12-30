@@ -115,6 +115,7 @@ inline bool stage_step_list_chains(const std::vector<StepListChain>& chains, con
         s.ar_dst_vas = c.ar_dst_vas;
         s.sum_elems  = c.sum_elems;
         if (!stage_sum_segment(c.ops, /*credits=*/0u, b, arena, parts, s, err)) {
+            for (StepListStaged& old : out) release_host_images(arena, old.chain);
             release_sum_chain(b, out);
             return false;
         }

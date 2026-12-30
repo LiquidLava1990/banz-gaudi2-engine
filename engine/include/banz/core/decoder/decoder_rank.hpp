@@ -69,9 +69,11 @@ struct StepWatch {
     // The stream after `layer` (the embedding for -1), {rows, hidden} BF16 on the card at `va`. The last layer's holds
     // only the rows with logits, the first of the step: nothing reads the others, so their last sum is not made.
     std::function<bool(int32_t layer, uint64_t va, uint64_t bytes, std::string* err)> stream;
+    // Like `stream`, but receives the actual laid-out/padded row slice run on the card.
+    std::function<bool(int32_t layer, uint64_t va, uint64_t bytes, std::span<const StepRow> laid_rows, std::string* err)> stream_rows;
     // The step's records, timed with RankOptions::time_launches. A step watched in either way runs launch by launch.
     std::function<void(const StepExecTrace& done)> trace;
-    bool any() const noexcept { return stream != nullptr || trace != nullptr; }
+    bool any() const noexcept { return stream != nullptr || stream_rows != nullptr || trace != nullptr; }
 };
 
 // The kernels a row decoder needs beside the canonical ones, from their files in `elf_dir`, by image (`reg` places them
@@ -270,12 +272,13 @@ private:
                            binders::TensorTable& t) const;
     bool   external(const Side& side, const OpDispatchRecord& rec, const ge::LayerOpNode& node, binders::OpBindInput& in,
                     binders::TensorTable& t, std::string* err) const;
-    LiveStepBuffers buffers(const Shape& s, const SumOverRanks& sum, const StepWatch& watch) const;
+    LiveStepBuffers buffers(const Shape& s, const SumOverRanks& sum, const StepWatch& watch, std::span<const StepRow> laid_rows = {}) const;
     bool   bind_edma(Shape& s, LaunchPort& port, LiveStepBuffers& b, std::span<const StepRow> rows,
                      std::shared_ptr<ge::edma_sram::LiveRun>& run, std::string* err);
     // Launches a step on `port`, or records it when `rec` is that port.
     bool   launch_all(Shape& s, LaunchPort& port, const SumOverRanks& sum, const StepWatch& watch, std::string* err,
-                      StepRecorder* rec = nullptr, std::span<const StepRow> rows = {});
+                      StepRecorder* rec = nullptr, std::span<const StepRow> rows = {},
+                      std::span<const StepRow> laid_rows = {});
     // `tables`, when given, gets the address of every table the form uploads, and must outlive it.
     std::unique_ptr<MatrixAttention> matrix_attention(const AttentionRows& reads, std::string* err, std::vector<uint64_t>* tables = nullptr);
     bool   piece_kernels(MatrixAttention::Card& card, std::string* err) const;

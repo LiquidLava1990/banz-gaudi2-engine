@@ -237,6 +237,7 @@ pub enum ForceThinkingAction {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct ReasoningPolicy {
     pub default_effort: ReasoningEffortLevel,
+    pub lock_effort: bool,
     pub force_thinking: bool,
     pub force_action: ForceThinkingAction,
     pub preserve_thinking: bool,
@@ -247,6 +248,7 @@ impl Default for ReasoningPolicy {
     fn default() -> Self {
         Self {
             default_effort: ReasoningEffortLevel::High,
+            lock_effort: false,
             force_thinking: false,
             force_action: ForceThinkingAction::Reject,
             preserve_thinking: true,
@@ -275,6 +277,7 @@ impl ReasoningPolicy {
     pub fn for_spec(spec: &ModelSpec) -> Self {
         Self {
             default_effort: ReasoningEffortLevel::High,
+            lock_effort: false,
             force_thinking: false,
             force_action: ForceThinkingAction::Reject,
             preserve_thinking: is_qwen4_spec(spec) || is_glm_spec(spec),
@@ -287,6 +290,10 @@ impl ReasoningPolicy {
     pub fn from_server_config(cfg: &ServerConfig, spec: &ModelSpec) -> Result<Self, String> {
         let mut policy = Self::for_spec(spec);
         let is_glm = is_glm_spec(spec);
+        policy.lock_effort = cfg.lock_reasoning_effort
+            || std::env::var("BANZ_LOCK_REASONING_EFFORT")
+                .ok()
+                .is_some_and(|v| v.trim() == "1");
         policy.force_thinking = cfg.force_thinking;
         policy.force_action = cfg.force_thinking_action;
         if let Some(preserve) = cfg.preserve_thinking {
@@ -473,6 +480,9 @@ impl ReasoningPolicy {
         kw_enable_thinking: Option<bool>,
         anthropic_enable_thinking: Option<bool>,
     ) -> Result<ReasoningEffortLevel, String> {
+        if self.lock_effort {
+            return Ok(self.default_effort);
+        }
         let is_glm = is_glm_spec(spec);
         let fallback_effort = if self.default_effort == ReasoningEffortLevel::Off {
             ReasoningEffortLevel::High
@@ -738,6 +748,8 @@ pub struct ServerConfig {
     /// Optional server default reasoning effort (`--reasoning-effort xhigh|high|low|off`).
     /// When `None`, defaults explicitly to `high` for both Qwen4 and GLM-5.3-Flash (never silent GLM `'max'`).
     pub reasoning_effort: Option<String>,
+    /// When true (`--lock-reasoning-effort` / `BANZ_LOCK_REASONING_EFFORT=1`), client effort overrides are ignored.
+    pub lock_reasoning_effort: bool,
     /// Enforces thinking-always mode (`--force-thinking`), rejecting or upgrading `off` / `enable_thinking=false`.
     pub force_thinking: bool,
     /// Conflict handling policy when `force_thinking == true` (default: `Reject`).
@@ -815,6 +827,7 @@ impl Default for ServerConfig {
             eos_token_ids: Vec::new(),
             enable_prefix_prefill_skip: false,
             reasoning_effort: None,
+            lock_reasoning_effort: false,
             force_thinking: false,
             force_thinking_action: ForceThinkingAction::Reject,
             preserve_thinking: None,
@@ -7334,9 +7347,14 @@ pub fn render_chat_prompt_with_policy(
             .text("\n");
         Ok(prompt)
     } else if mt.starts_with(crate::dsv41_serve::MODEL_TYPE_PREFIX) {
-        crate::dsv41_serve::render(req, forced_tool_directive.as_deref())
+        crate::dsv41_serve::render_with_policy(req, policy, forced_tool_directive.as_deref())
     } else if crate::muse_serve::is_muse_spec(spec) {
-        crate::muse_serve::render(req, policy.resolve_for_request(spec, req)?, forced_tool_directive.as_deref())
+        crate::muse_serve::render_with_lock(
+            req,
+            policy.resolve_for_request(spec, req)?,
+            policy.lock_effort,
+            forced_tool_directive.as_deref(),
+        )
     } else if mt.starts_with("deepseek") {
         let mut prompt = Prompt::new();
         prompt.special(resin_recipe::deepseek::BOS);
@@ -7425,6 +7443,18 @@ fn find_first_user_turn_span(
                 && txt.starts_with("user\n")
             {
                 return Some((idx, Some((idx + 1, "user\n".len()))));
+            }
+        }
+        None
+    } else if crate::muse_serve::is_muse_spec(spec) {
+        for (idx, span) in spans.iter().enumerate() {
+            if matches!(span, PromptSpan::Special(tok) if tok == "<|start|>")
+                && matches!(spans.get(idx + 1), Some(PromptSpan::Text(role)) if role == "user")
+                && matches!(spans.get(idx + 2), Some(PromptSpan::Special(tok)) if tok == "<|message|>")
+            {
+                let text_info = matches!(spans.get(idx + 3), Some(PromptSpan::Text(_)))
+                    .then_some((idx + 3, 0usize));
+                return Some((idx, text_info));
             }
         }
         None
@@ -8967,6 +8997,7 @@ mod tests {
 
         let force_reject = ReasoningPolicy {
             default_effort: ReasoningEffortLevel::XHigh,
+            lock_effort: false,
             force_thinking: true,
             force_action: ForceThinkingAction::Reject,
             preserve_thinking: true,
@@ -8986,6 +9017,7 @@ mod tests {
         // 5) `--force-thinking` (UpgradeToDefault): upgrades `off` / `enable_thinking=false` to `default_effort` (`xhigh`).
         let force_upgrade = ReasoningPolicy {
             default_effort: ReasoningEffortLevel::XHigh,
+            lock_effort: false,
             force_thinking: true,
             force_action: ForceThinkingAction::UpgradeToDefault,
             preserve_thinking: true,
@@ -9961,6 +9993,7 @@ for raw in sys.stdin:
 
         let upgrade = ReasoningPolicy {
             default_effort: ReasoningEffortLevel::XHigh,
+            lock_effort: false,
             force_thinking: true,
             force_action: ForceThinkingAction::UpgradeToDefault,
             preserve_thinking: true,
@@ -9970,6 +10003,94 @@ for raw in sys.stdin:
             upgrade.resolve_for_request(&qwen_spec, &top_off_req).unwrap(),
             ReasoningEffortLevel::XHigh
         );
+    }
+
+    #[test]
+    fn reasoning_policy_lock_effort_ignores_client_overrides() {
+        let qwen_spec = ModelSpec::preset_qwen4_35b_a3b();
+        let make_req = |effort: Option<&str>, out_cfg: Option<Value>| {
+            let mut extra = std::collections::BTreeMap::new();
+            if let Some(oc) = out_cfg {
+                extra.insert("output_config".into(), oc);
+            }
+            ConversationRequest {
+                id: "lock_eff".into(),
+                model: "qwen4_35b_a3b".into(),
+                priority: None,
+                messages: vec![json!({"role": "user", "content": "Hi"})],
+                tools: Vec::new(),
+                max_output_tokens: Some(32),
+                temperature: 0.0,
+                top_p: 1.0,
+                top_k: None,
+                seed: None,
+                logprobs: false,
+                top_logprobs: 0,
+                prompt_logprobs: false,
+                routed_dp_rank: None,
+                stop: Vec::new(),
+                reasoning_effort: effort.map(str::to_owned),
+                cache_salt: None,
+                chat_template_kwargs: None,
+                extra,
+            }
+        };
+
+        let unlocked = ReasoningPolicy::for_spec(&qwen_spec);
+        assert_eq!(
+            unlocked.resolve_for_request(&qwen_spec, &make_req(None, Some(json!({"effort": "xhigh"})))).unwrap(),
+            ReasoningEffortLevel::XHigh
+        );
+
+        let locked = ReasoningPolicy {
+            default_effort: ReasoningEffortLevel::High,
+            lock_effort: true,
+            force_thinking: false,
+            force_action: ForceThinkingAction::Reject,
+            preserve_thinking: true,
+            clear_thinking: false,
+        };
+        assert_eq!(
+            locked.resolve_for_request(&qwen_spec, &make_req(None, Some(json!({"effort": "xhigh"})))).unwrap(),
+            ReasoningEffortLevel::High
+        );
+        assert_eq!(
+            locked.resolve_for_request(&qwen_spec, &make_req(Some("max"), None)).unwrap(),
+            ReasoningEffortLevel::High
+        );
+        assert_eq!(
+            locked.resolve_for_request(&qwen_spec, &make_req(Some("low"), None)).unwrap(),
+            ReasoningEffortLevel::High
+        );
+        // validate_raw_json_request honors lock_effort too.
+        let raw_obj = json!({"output_config": {"effort": "xhigh"}}).as_object().cloned().unwrap();
+        assert_eq!(locked.validate_raw_json_request(&qwen_spec, &raw_obj).unwrap(), ReasoningEffortLevel::High);
+        // Locked server ignores enable_thinking=false, thinking.type=disabled, and conflicting flags.
+        let raw_off = json!({"thinking": {"type": "disabled"}, "output_config": {"effort": "xhigh"}})
+            .as_object().cloned().unwrap();
+        assert_eq!(locked.validate_raw_json_request(&qwen_spec, &raw_off).unwrap(), ReasoningEffortLevel::High);
+        let raw_conflict = json!({"enable_thinking": false, "chat_template_kwargs": {"enable_thinking": true}})
+            .as_object().cloned().unwrap();
+        assert_eq!(locked.validate_raw_json_request(&qwen_spec, &raw_conflict).unwrap(), ReasoningEffortLevel::High);
+
+        // Muse-Glimmer first user turn span discovery enables cross-session sys_ckpt_ends.
+        let mut muse_spec = qwen_spec.clone();
+        muse_spec.model_id = "muse_glimmer_1.5_30b".into();
+        muse_spec.hf_model_type = Some("muse_glimmer_text".into());
+        let muse_spans = vec![
+            PromptSpan::Special("<|begin_of_text|>".into()),
+            PromptSpan::Special("<|start|>".into()),
+            PromptSpan::Text("system".into()),
+            PromptSpan::Special("<|message|>".into()),
+            PromptSpan::Text("System instructions".into()),
+            PromptSpan::Special("<|eot|>".into()),
+            PromptSpan::Special("<|start|>".into()),
+            PromptSpan::Text("user".into()),
+            PromptSpan::Special("<|message|>".into()),
+            PromptSpan::Text("Hello".into()),
+            PromptSpan::Special("<|eot|>".into()),
+        ];
+        assert_eq!(find_first_user_turn_span(&muse_spec, &muse_spans), Some((6, Some((9, 0)))));
     }
 
     #[tokio::test]

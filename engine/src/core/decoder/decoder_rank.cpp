@@ -20,6 +20,7 @@
 #include <cstring>
 #include <initializer_list>
 #include <limits>
+#include <optional>
 #include <set>
 #include <string_view>
 
@@ -1098,7 +1099,7 @@ void DecoderRank::prepare_side(std::span<const StepRow> asked, uint32_t logit_ro
     next_side_->start(std::move(next), [this](const RowPlaces& at, std::vector<uint8_t>& out) { return side_image(at, out), true; });
 }
 
-LiveStepBuffers DecoderRank::buffers(const Shape& s, const SumOverRanks& sum, const StepWatch& watch) const {
+LiveStepBuffers DecoderRank::buffers(const Shape& s, const SumOverRanks& sum, const StepWatch& watch, std::span<const StepRow> laid_rows) const {
     LiveStepBuffers b{};
     b.op_weight_vas = weights_.vas;
     b.act_in_va     = s.arena_va;  // A and C come from mme_addrs_cb; the readiness check wants both set
@@ -1126,14 +1127,42 @@ LiveStepBuffers DecoderRank::buffers(const Shape& s, const SumOverRanks& sum, co
             return sum(s.arena_va + x.offset, uint64_t(rec.rows) * x.row_elems, e);
         };
     }
-    if (watch.stream) {
+    if (watch.stream || watch.stream_rows) {
         const uint64_t va     = s.arena_va + s.plan.find(kStream)->offset;
         const uint64_t bytes  = uint64_t(s.rows) * graph_.spec().hidden_size * 2u;
         const auto     before = layer_ends(s);
-        b.op_hooks.sync_after = [before](const OpDispatchRecord& rec) { int32_t l = 0; return before(rec, l); };
-        b.op_hooks.after = [before, va, bytes, &watch](const OpDispatchRecord& rec, std::string* e) {
+        std::optional<uint32_t> embed_done_idx;
+        if (watch.stream_rows && !s.trace.executed_layer_ids.empty()) {
+            const int32_t first_layer = static_cast<int32_t>(s.trace.executed_layer_ids.front());
+            for (size_t k = 0u; k < s.trace.ops.size(); ++k) {
+                const auto& op = s.trace.ops[k];
+                if (op.op_name == "pre_mixer_norm" && op.layer_idx == first_layer) {
+                    if (k > 0u && s.trace.ops[k - 1u].layer_idx < 0) {
+                        embed_done_idx = s.trace.ops[k - 1u].dispatch_idx;
+                    }
+                    break;
+                }
+            }
+        }
+        const bool has_plain = static_cast<bool>(watch.stream);
+        const bool has_rows  = static_cast<bool>(watch.stream_rows);
+        const bool split_emb = has_rows && embed_done_idx.has_value();
+        b.op_hooks.sync_after = [before, embed_done_idx, has_plain, has_rows, split_emb](const OpDispatchRecord& rec) {
+            if (split_emb && rec.dispatch_idx == *embed_done_idx) return true;
+            int32_t l = 0;
+            if (!before(rec, l)) return false;
+            return has_plain || (has_rows && (!split_emb || l >= 0));
+        };
+        b.op_hooks.after = [before, embed_done_idx, has_plain, has_rows, split_emb, va, bytes, laid_rows, &watch](
+                               const OpDispatchRecord& rec, std::string* e) {
+            if (split_emb && rec.dispatch_idx == *embed_done_idx) {
+                return watch.stream_rows(-1, va, bytes, laid_rows, e);
+            }
             int32_t layer = 0;
-            return !before(rec, layer) || watch.stream(layer, va, bytes, e);
+            if (!before(rec, layer)) return true;
+            if (has_plain && !watch.stream(layer, va, bytes, e)) return false;
+            if (has_rows && (!split_emb || layer >= 0) && !watch.stream_rows(layer, va, bytes, laid_rows, e)) return false;
+            return true;
         };
     }
     return b;
@@ -1153,9 +1182,13 @@ std::function<bool(const OpDispatchRecord&, int32_t&)> DecoderRank::layer_ends(c
 // The block drafter's launches in a step: it takes the stream after each layer it reads.
 void DecoderRank::add_taps(LiveStepBuffers& b, const Shape& s, LaunchPort& port) const {
     const uint64_t va     = s.arena_va + s.plan.find(kStream)->offset;
-    const auto     before = layer_ends(s);
-    const auto     watch  = b.op_hooks.after;
-    b.op_hooks.sync_after = [before](const OpDispatchRecord& rec) { int32_t l = 0; return before(rec, l); };
+    const auto     before    = layer_ends(s);
+    const auto     prev_sync = b.op_hooks.sync_after;
+    const auto     watch     = b.op_hooks.after;
+    b.op_hooks.sync_after = [prev_sync, before](const OpDispatchRecord& rec) {
+        int32_t l = 0;
+        return (prev_sync && prev_sync(rec)) || before(rec, l);
+    };
     b.op_hooks.after = [this, before, watch, va, rows = s.rows, &port](const OpDispatchRecord& rec, std::string* e) {
         int32_t layer = 0;
         if (before(rec, layer) && drafter_->reads(layer) && !drafter_->tap(layer, va, rows, port, e)) return false;
@@ -1347,9 +1380,10 @@ static bool distinct_decode_writes(std::span<const StepRow> rows, uint32_t count
 }
 
 bool DecoderRank::launch_all(Shape& s, LaunchPort& port, const SumOverRanks& sum, const StepWatch& watch,
-                             std::string* err, StepRecorder* rec, std::span<const StepRow> rows) {
+                             std::string* err, StepRecorder* rec, std::span<const StepRow> rows,
+                             std::span<const StepRow> laid_rows) {
     s.exec->set_launch_port(&port);
-    LiveStepBuffers with = buffers(s, sum, watch);
+    LiveStepBuffers with = buffers(s, sum, watch, laid_rows);
     if (drafter_ != nullptr) add_taps(with, s, port);
     if (s.attention != nullptr) add_matrix_attention(with, s, port, rec);
     if (!s.joins.empty()) add_joins(with, s, port);
@@ -1420,6 +1454,7 @@ KernelWrites DecoderRank::kernel_writes() const {
 // Records the step of a size and stages its chains; s.chained says whether every rank has them. False: the step itself
 // cannot be recorded.
 bool DecoderRank::try_chains(Shape& s, const LaunchPort& port, std::string& why, std::string* err) {
+    why.clear();
     StepRecorder       rec(port, {matrix_cut_, step_levels_, step_levels_ ? kernel_writes() : KernelWrites{}});
     const SumOverRanks keep = [&rec](uint64_t va, uint64_t n, std::string* e) { return rec.sum(va, n, e); };
     if (!launch_all(s, rec, opts_.world > 1u ? keep : SumOverRanks{}, {}, err, &rec)) return false;
@@ -1459,13 +1494,102 @@ bool DecoderRank::drop_chains() {
 // those and try once more: the ranks run the same steps, so they drop at the same one. Every rank must have the chains,
 // or all launch one by one.
 bool DecoderRank::make_chains(Shape& s, const LaunchPort& port, std::string* err) {
+    if (opts_.world == 1u && link_ != nullptr && link_->arena.max_bytes() > 0u) {
+        const size_t soft_cap = (link_->arena.max_bytes() * 78u) / 100u;
+        const auto   held     = [&](const Shape* cand) {
+            return cand == &s || cand == last_ || cand->formed || warmed_.count(cand) > 0u || !cand->chained;
+        };
+        while (link_->arena.used_bytes() > soft_cap) {
+            const Shape* const* oldest = shape_use_.oldest(held);
+            if (oldest == nullptr) {
+                size_t dropped_drafts = 0u;
+                for (auto& [dsize, d] : draft_chains_) {
+                    if (!d.chained) continue;
+                    d.chains.drop(*link_);
+                    d.chained = false;
+                    d.asked   = false;
+                    ++dropped_drafts;
+                }
+                if (dropped_drafts > 0u) {
+                    std::fprintf(stderr, "[INFO] decoder chain: rank %u, trimmed %zu draft chains for headroom\n",
+                                 opts_.rank, dropped_drafts);
+                }
+                break;
+            }
+            const Shape* gone = *oldest;
+            shape_use_.gone(gone);
+            for (auto it = shapes_.begin(); it != shapes_.end(); ++it) {
+                if (it->second.get() != gone) continue;
+                let_go(*it->second);
+                shapes_.erase(it);
+                break;
+            }
+        }
+    }
     std::string why;
     if (!try_chains(s, port, why, err)) return false;
-    if (!s.chained && drop_chains()) {
-        std::fprintf(stderr, "[INFO] decoder chain: rank %u, the images of the other step sizes are dropped: %s\n",
-                     opts_.rank, why.c_str());
-        if (!try_chains(s, port, why, err)) return false;
-        if (!s.chained) drop_chains();
+    const auto is_arena_full = [](const std::string& msg) {
+        return msg.find("HostEcbArena") != std::string::npos || msg.find("exhaust") != std::string::npos ||
+               msg.find("no room") != std::string::npos || msg.find("out of room") != std::string::npos;
+    };
+    const auto any_rank = [&](bool mine) {
+        return link_->all_agree ? !link_->all_agree(!mine) : mine;
+    };
+    bool arena_full = !s.chained && any_rank(is_arena_full(why));
+    if (arena_full) {
+        // First evict oldest non-warmed, non-formed shapes in batches of 4 in rank lockstep.
+        size_t evicted_total = 0u;
+        const auto held = [&](const Shape* cand) {
+            return cand == &s || cand == last_ || cand->formed || warmed_.count(cand) > 0u || !cand->chained;
+        };
+        while (!s.chained && arena_full && evicted_total < 32u) {
+            size_t evicted_batch = 0u;
+            while (evicted_batch < 4u && evicted_total < 32u) {
+                const Shape* const* oldest = shape_use_.oldest(held);
+                if (oldest == nullptr) break;
+                const Shape* gone = *oldest;
+                shape_use_.gone(gone);
+                for (auto it = shapes_.begin(); it != shapes_.end(); ++it) {
+                    if (it->second.get() != gone) continue;
+                    let_go(*it->second);
+                    shapes_.erase(it);
+                    break;
+                }
+                ++evicted_batch;
+                ++evicted_total;
+            }
+            if (evicted_batch == 0u) {
+                // Also reclaim cached draft chains when no evictable decoder shapes remain.
+                size_t dropped_drafts = 0u;
+                for (auto& [dsize, d] : draft_chains_) {
+                    if (!d.chained) continue;
+                    d.chains.drop(*link_);
+                    d.chained = false;
+                    d.asked   = false;
+                    ++dropped_drafts;
+                }
+                const bool any_dropped = any_rank(dropped_drafts > 0u);
+                if (!any_dropped) break;
+                std::fprintf(stderr, "[INFO] decoder chain: rank %u, reclaimed %zu draft chains for room\n",
+                             opts_.rank, dropped_drafts);
+                if (!try_chains(s, port, why, err)) return false;
+                arena_full = !s.chained && any_rank(is_arena_full(why));
+                break;
+            }
+            std::fprintf(stderr, "[INFO] decoder chain: rank %u, evicted %zu LRU shapes for room (%zu total): %s\n",
+                         opts_.rank, evicted_batch, evicted_total, why.c_str());
+            if (!try_chains(s, port, why, err)) return false;
+            arena_full = !s.chained && any_rank(is_arena_full(why));
+        }
+        // Only fall back to full drop if LRU eviction and draft reclamation could not satisfy an arena-full refusal.
+        if (!s.chained && arena_full && evicted_total == 0u) {
+            const bool dropped = drop_chains();
+            if (any_rank(dropped)) {
+                std::fprintf(stderr, "[INFO] decoder chain: rank %u, the images of the other step sizes are dropped: %s\n",
+                             opts_.rank, why.c_str());
+                if (!try_chains(s, port, why, err)) return false;
+            }
+        }
     }
     if (s.chained) {
         std::fprintf(stderr, "[INFO] decoder chain: rank %u, %u rows, %u with logits: %u launches and %u sums in %u chains\n",
@@ -1666,7 +1790,7 @@ bool DecoderRank::step(std::span<const StepRow> rows, uint32_t logit_rows, Launc
     const bool chained = may_chain && s->chained;
     prepare_side(rows, logit_rows, run.rows);  // before the wait: its tables are made while the card runs this step
     laps.skip();
-    if (!(chained ? s->chains.run(*link_, err) : launch_all(*s, port, sum, watch, err, nullptr, rows))) return false;
+    if (!(chained ? s->chains.run(*link_, err) : launch_all(*s, port, sum, watch, err, nullptr, rows, run.rows))) return false;
     laps.add(StepHostTrace::kSubmitWait);
     chained_ = chained;
     last_    = s;
@@ -1680,17 +1804,89 @@ bool DecoderRank::step(std::span<const StepRow> rows, uint32_t logit_rows, Launc
 bool DecoderRank::make_draft_chains(DraftChains& c, const DraftSize& size, const LaunchPort& port, std::string* err) {
     const auto [seats, depth, keys] = size;
     std::string why;
-    const auto  record = [&] {
+    const auto  is_arena_full = [](const std::string& msg) {
+        return msg.find("HostEcbArena") != std::string::npos || msg.find("exhaust") != std::string::npos ||
+               msg.find("no room") != std::string::npos || msg.find("out of room") != std::string::npos;
+    };
+    const auto record = [&] {
+        why.clear();
         StepRecorder rec(port);
         if (!draft_launches(c, size, rec, &rec, err)) return false;
         c.chained = c.chains.build(rec, *link_, opts_.world, seats * drafter_->block(), &why);
         c.asked   = true;
         return true;
     };
-    if (!record() || (!c.chained && drop_chains() && !record())) return false;
-    if (!c.chained) drop_chains();
+    if (opts_.world == 1u && link_ != nullptr && link_->arena.max_bytes() > 0u) {
+        const size_t soft_cap = (link_->arena.max_bytes() * 78u) / 100u;
+        const auto   held     = [&](const Shape* cand) {
+            return cand == last_ || cand->formed || warmed_.count(cand) > 0u || !cand->chained;
+        };
+        while (link_->arena.used_bytes() > soft_cap) {
+            const Shape* const* oldest = shape_use_.oldest(held);
+            if (oldest == nullptr) {
+                size_t dropped_drafts = 0u;
+                for (auto& [dsize, d] : draft_chains_) {
+                    if (&d == &c || !d.chained) continue;
+                    d.chains.drop(*link_);
+                    d.chained = false;
+                    d.asked   = false;
+                    ++dropped_drafts;
+                }
+                if (dropped_drafts > 0u) {
+                    std::fprintf(stderr, "[INFO] draft chain: rank %u, trimmed %zu draft chains for headroom\n",
+                                 opts_.rank, dropped_drafts);
+                }
+                break;
+            }
+            const Shape* gone = *oldest;
+            shape_use_.gone(gone);
+            for (auto it = shapes_.begin(); it != shapes_.end(); ++it) {
+                if (it->second.get() != gone) continue;
+                let_go(*it->second);
+                shapes_.erase(it);
+                break;
+            }
+        }
+    }
+    if (!record()) return false;
+    if (!c.chained && is_arena_full(why)) {
+        size_t dropped_drafts = 0u;
+        for (auto& [dsize, d] : draft_chains_) {
+            if (&d == &c || !d.chained) continue;
+            d.chains.drop(*link_);
+            d.chained = false;
+            d.asked   = false;
+            ++dropped_drafts;
+        }
+        if (dropped_drafts > 0u) {
+            if (!record()) return false;
+        }
+        size_t evicted = 0u;
+        const auto held = [&](const Shape* cand) {
+            return cand == last_ || cand->formed || warmed_.count(cand) > 0u || !cand->chained;
+        };
+        while (!c.chained && is_arena_full(why) && evicted < 16u) {
+            size_t batch = 0u;
+            while (batch < 4u && evicted < 16u) {
+                const Shape* const* oldest = shape_use_.oldest(held);
+                if (oldest == nullptr) break;
+                const Shape* gone = *oldest;
+                shape_use_.gone(gone);
+                for (auto it = shapes_.begin(); it != shapes_.end(); ++it) {
+                    if (it->second.get() != gone) continue;
+                    let_go(*it->second);
+                    shapes_.erase(it);
+                    break;
+                }
+                ++batch;
+                ++evicted;
+            }
+            if (batch == 0u) break;
+            if (!record()) return false;
+        }
+    }
     std::fprintf(stderr, "[%s] draft chain: %u chats, %u drafts each%s%s\n", c.chained ? "INFO" : "WARN", seats, depth,
-                 c.chained ? "" : ", launch by launch: ", why.c_str());
+                 c.chained ? "" : ", launch by launch: ", c.chained ? "" : why.c_str());
     if (c.attention != nullptr) std::fprintf(stderr, "[INFO] draft matrix attention: %u keys: %s\n", keys, c.attention->shape().c_str());
     return true;
 }

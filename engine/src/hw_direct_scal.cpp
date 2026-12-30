@@ -8520,6 +8520,7 @@ bool compile_chain_stage1(const std::vector<ChainOpSpec>& ops,
         }
     };
 
+    std::string tpc_plan_why;
     auto plan_tpc_group_img = [&](uint16_t& out_stat_ch,
                                   uint16_t& out_eng_off_ch,
                                   bool& out_single_stat) -> bool {
@@ -8531,14 +8532,17 @@ bool compile_chain_stage1(const std::vector<ChainOpSpec>& ops,
         uint32_t max_ch = 1u;
         if (use_fast_broadcast) {
             cur_rel = static_cast<uint64_t>(shared_tpc_blob.size());
-            if (cur_rel > 0xFFFFFFFFULL) return false;
+            if (cur_rel > 0xFFFFFFFFULL) { tpc_plan_why = "fast_broadcast shared_blob>4G"; return false; }
             for (size_t e = 0u; e < ne; ++e) {
-                if (cur_rel > 0xFFFFFFFFULL) return false;
+                if (cur_rel > 0xFFFFFFFFULL) { tpc_plan_why = "fast_broadcast cur_rel>4G"; return false; }
                 scratch.plan_tpc_eng_priv_base[e] = static_cast<uint32_t>(cur_rel);
                 cur_rel += static_cast<uint64_t>(tpc_priv_bytes[e].size()) + shared_stream.bytes();
                 const uint64_t ch64 =
                     (static_cast<uint64_t>(tpc_fast_steps[e].size()) + shared_stream.steps() + 32ULL) / 32ULL;
-                if (ch64 > 0xFFFFULL || ch64 * kEcbChunkBytes > kMaxEngEcbListBytes) return false;
+                if (ch64 > 0xFFFFULL || ch64 * kEcbChunkBytes > kMaxEngEcbListBytes) {
+                    tpc_plan_why = "fast_broadcast ecb_list overflow ch=" + std::to_string(ch64) + " eng=" + std::to_string(e);
+                    return false;
+                }
                 max_ch = std::max(max_ch, static_cast<uint32_t>(ch64));
             }
         } else if (use_tpc_steps) {
@@ -8547,6 +8551,7 @@ bool compile_chain_stage1(const std::vector<ChainOpSpec>& ops,
             for (size_t si = 0u; si < shared_tpc_spans.size(); ++si) {
                 const uint32_t slen = shared_tpc_spans[si].length;
                 if (slen == 0u || slen > kMaxChunk || cur_rel > 0xFFFFFFFFULL) {
+                    tpc_plan_why = "delta shared_span len=" + std::to_string(slen) + " idx=" + std::to_string(si);
                     return false;
                 }
                 shared_rel_off[si] = static_cast<uint32_t>(cur_rel);
@@ -8573,7 +8578,7 @@ bool compile_chain_stage1(const std::vector<ChainOpSpec>& ops,
                         if (step.byte_end == step.byte_beg) continue;
                         const size_t step_len = step.byte_end - step.byte_beg;
                         if (step_len <= kMaxChunk) {
-                            if (cur_rel > 0xFFFFFFFFULL) return false;
+                            if (cur_rel > 0xFFFFFFFFULL) { tpc_plan_why = "delta cur_rel>4G"; return false; }
                             chunks[e].push_back(DeltaChunk{
                                 false, false, static_cast<uint32_t>(cur_rel), st_i, step.byte_beg, step_len});
                             cur_rel = align_up_u64(cur_rel + step_len, 64ULL);
@@ -8585,23 +8590,35 @@ bool compile_chain_stage1(const std::vector<ChainOpSpec>& ops,
                                     end_pos = bd[bi];
                                     ++bi;
                                 }
-                                if (end_pos == pos || cur_rel > 0xFFFFFFFFULL) return false;
+                                if (end_pos == pos || cur_rel > 0xFFFFFFFFULL) {
+                                    tpc_plan_why = "delta split stuck eng=" + std::to_string(e) + " pos=" + std::to_string(pos);
+                                    return false;
+                                }
                                 chunks[e].push_back(DeltaChunk{
                                     false, false, static_cast<uint32_t>(cur_rel), st_i, pos, end_pos - pos});
                                 cur_rel = align_up_u64(cur_rel + (end_pos - pos), 64ULL);
                                 pos = end_pos;
                             }
-                            if (pos != step.byte_end) return false;
+                            if (pos != step.byte_end) {
+                                tpc_plan_why = "delta split mismatch eng=" + std::to_string(e);
+                                return false;
+                            }
                         }
                     }
                 }
             }
             for (size_t e = 0u; e < ne; ++e) {
                 for (const auto& c : chunks[e]) {
-                    if (c.len == 0u || c.len > kMaxEngStaticDescBytes) return false;
+                    if (c.len == 0u || c.len > kMaxEngStaticDescBytes) {
+                        tpc_plan_why = "delta chunk_len=" + std::to_string(c.len) + " eng=" + std::to_string(e);
+                        return false;
+                    }
                 }
                 const uint64_t ch64 = (static_cast<uint64_t>(chunks[e].size()) + 32ULL) / 32ULL;
-                if (ch64 > 0xFFFFULL || ch64 * kEcbChunkBytes > kMaxEngEcbListBytes) return false;
+                if (ch64 > 0xFFFFULL || ch64 * kEcbChunkBytes > kMaxEngEcbListBytes) {
+                    tpc_plan_why = "delta ecb_list overflow ch=" + std::to_string(ch64) + " eng=" + std::to_string(e);
+                    return false;
+                }
                 max_ch = std::max(max_ch, static_cast<uint32_t>(ch64));
             }
         } else {
@@ -8616,28 +8633,43 @@ bool compile_chain_stage1(const std::vector<ChainOpSpec>& ops,
                         end_pos = bd[bi];
                         ++bi;
                     }
-                    if (end_pos == pos || cur_rel > 0xFFFFFFFFULL) return false;
+                    if (end_pos == pos || cur_rel > 0xFFFFFFFFULL) {
+                        tpc_plan_why = "plain split stuck eng=" + std::to_string(e) + " pos=" + std::to_string(pos);
+                        return false;
+                    }
                     chunks[e].push_back(PlainChunk{false, static_cast<uint32_t>(cur_rel), pos, end_pos - pos});
                     cur_rel = align_up_u64(cur_rel + (end_pos - pos), 64ULL);
                     pos = end_pos;
                 }
-                if (pos != tpc_streams[e].size()) return false;
+                if (pos != tpc_streams[e].size()) {
+                    tpc_plan_why = "plain split mismatch eng=" + std::to_string(e);
+                    return false;
+                }
             }
             for (size_t e = 0u; e < ne; ++e) {
                 for (const auto& c : chunks[e]) {
-                    if (c.len == 0u || c.len > kMaxEngStaticDescBytes) return false;
+                    if (c.len == 0u || c.len > kMaxEngStaticDescBytes) {
+                        tpc_plan_why = "plain chunk_len=" + std::to_string(c.len) + " eng=" + std::to_string(e);
+                        return false;
+                    }
                 }
                 const uint64_t ch64 = (static_cast<uint64_t>(chunks[e].size()) + 32ULL) / 32ULL;
-                if (ch64 > 0xFFFFULL || ch64 * kEcbChunkBytes > kMaxEngEcbListBytes) return false;
+                if (ch64 > 0xFFFFULL || ch64 * kEcbChunkBytes > kMaxEngEcbListBytes) {
+                    tpc_plan_why = "plain ecb_list overflow ch=" + std::to_string(ch64) + " eng=" + std::to_string(e);
+                    return false;
+                }
                 max_ch = std::max(max_ch, static_cast<uint32_t>(ch64));
             }
         }
-        if (max_ch > 0xFFFFu) return false;
+        if (max_ch > 0xFFFFu) { tpc_plan_why = "max_ch>65535"; return false; }
         const uint32_t per_eng_bytes = max_ch * kEcbChunkBytes;
         const uint32_t payload_base  = kEcbChunkBytes + static_cast<uint32_t>(ne) * per_eng_bytes;
         const uint64_t total_bytes64 = align_up_u64(static_cast<uint64_t>(payload_base) + cur_rel,
                                                     static_cast<uint64_t>(kEcbChunkBytes));
-        if (total_bytes64 > (64ULL * 1024ULL * 1024ULL)) return false;
+        if (total_bytes64 > (64ULL * 1024ULL * 1024ULL)) {
+            tpc_plan_why = "total_bytes=" + std::to_string(total_bytes64) + " > 64MiB";
+            return false;
+        }
 
         scratch.plan_tpc_max_ch        = max_ch;
         scratch.plan_tpc_per_eng_bytes = per_eng_bytes;
@@ -8773,7 +8805,7 @@ bool compile_chain_stage1(const std::vector<ChainOpSpec>& ops,
     if (tpc_op_cnt > 0u) {
         finalize_tpc_swtc();
         if (!plan_tpc_group_img(out.tpc_stat_chunks, out.tpc_eng_off_chunks, out.tpc_single_static)) {
-            if (err_msg) *err_msg = "Failed to build multi-chunk TPC static ECB for PreparedChain";
+            if (err_msg) *err_msg = "Failed to build multi-chunk TPC static ECB for PreparedChain (" + tpc_plan_why + ")";
             return false;
         }
     }

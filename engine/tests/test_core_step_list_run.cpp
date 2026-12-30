@@ -257,6 +257,39 @@ int main() {
     }
     check_switch();
     check_ordered_group();
+    {
+        CardLog    log;
+        Launches   launches;
+        const auto card = make_card(4u, 3u, log);
+        auto       back = make_backend(launches);
+        int        compile_calls = 0;
+        const auto base_compile  = back.compile_fn;
+        back.compile_fn = [&](const std::vector<ge::ChainOpSpec>& ops, const ge::ChainBuildOptions& opts,
+                              ge::CompiledChainImages& out, std::string* err) {
+            if (++compile_calls == 2) {
+                if (err != nullptr) *err = "injected chain 1 compile failure";
+                return false;
+            }
+            return base_compile(ops, opts, out, err);
+        };
+        sc::StepListOptions o{};
+        o.order          = sc::StepListOrder::kBarrier;
+        o.sums_per_chain = 2u;
+        std::vector<sc::StepListChain> chains;
+        std::string                    err;
+        if (sc::build_step_list_chains(pieces(6u), make_plan(4u, 2048u), card, o, chains, &err) && chains.size() >= 2u) {
+            banz::core::HostEcbArena arena;
+            check(arena.init_cpu(1u << 20u), "rollback test arena");
+            std::vector<sc::StepListStaged> staged;
+            ge::ChainBuildOptions           copts{};
+            copts.in_chain_sob_reset = true;
+            const bool ok = sc::stage_step_list_chains(chains, back, arena, copts, 4u, staged, &err);
+            check(!ok && staged.empty() && arena.used_bytes() == 0u,
+                  "stage_step_list_chains releases host slices of earlier chains on failure");
+        } else {
+            check(false, "rollback test setup needs >=2 chains");
+        }
+    }
     std::printf("core_step_list_run: %d checks, %d failures\n", g_checks, g_failures);
     return g_failures == 0 ? 0 : 1;
 }

@@ -1365,10 +1365,23 @@ template <class Card>
 class CmEcbPatch {
 public:
     using Ops = ecb_patch::Ops;
-    static constexpr size_t   kMaxBytes          = 64u << 20u;  // card visible host memory for images, all templates
+    static constexpr size_t   kMaxBytes          = 64u << 20u;  // card visible host memory default (64 MiB)
     static constexpr uint64_t kCheckedHits       = 2000u;       // of a start, compared with a fresh compile
     static constexpr uint64_t kCheckedOfTemplate = 2u;
     static constexpr uint32_t kAsksForTemplate   = 3u;
+
+    static size_t pool_bytes() noexcept {
+        static const size_t v = []() -> size_t {
+            const char* s = std::getenv("BANZ_CORE_CM_ECB_POOL_MIB");
+            if (s == nullptr || s[0] < '0' || s[0] > '9') return kMaxBytes;
+            char*               end = nullptr;
+            const unsigned long mib = std::strtoul(s, &end, 10);
+            if (end == s || *end != '\0') return kMaxBytes;
+            const unsigned long clamped = mib < 64ul ? 64ul : (mib > 512ul ? 512ul : mib);
+            return static_cast<size_t>(clamped) << 20u;
+        }();
+        return v;
+    }
 
     // To be called before the first layer of a step and whenever a plan is built: matrix templates may be others behind
     // the same pointers.
@@ -1487,7 +1500,7 @@ private:
     bool open_memory(Card& dev) {
         if (opened_) return true;
         std::string err;
-        opened_ = open_image_memory(dev, store_->arena(), ecb_patch::SlicePool::kBlockBytes, kMaxBytes, &err);
+        opened_ = open_image_memory(dev, store_->arena(), ecb_patch::SlicePool::kBlockBytes, pool_bytes(), &err);
         off_    = !opened_;
         if (off_) std::fprintf(stderr, "[WARN] expert chain templates off: %s\n", err.c_str());
         return opened_;

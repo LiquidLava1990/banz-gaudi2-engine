@@ -113,6 +113,32 @@ public:
     HostEcbSlice alloc(size_t bytes) noexcept {
         if (bytes == 0u || slab_bytes_ == 0u) return {};
         const size_t aligned = static_cast<size_t>(chain_align_up(bytes, ::ge::kEcbChunkBytes));
+        // Best-fit reuse from individually released slices before bumping or allocating new slabs.
+        size_t best_idx = free_slices_.size();
+        for (size_t i = 0u; i < free_slices_.size(); ++i) {
+            const HostEcbSlice& fs = free_slices_[i];
+            if (fs.bytes >= aligned && (best_idx == free_slices_.size() || fs.bytes < free_slices_[best_idx].bytes)) {
+                best_idx = i;
+            }
+        }
+        if (best_idx < free_slices_.size()) {
+            HostEcbSlice& fs = free_slices_[best_idx];
+            HostEcbSlice  s{};
+            s.host_ptr  = fs.host_ptr;
+            s.dev_va    = fs.dev_va;
+            s.core_addr = fs.core_addr;
+            s.bytes     = static_cast<uint32_t>(aligned);
+            if (fs.bytes == aligned) {
+                free_slices_.erase(free_slices_.begin() + static_cast<std::ptrdiff_t>(best_idx));
+            } else {
+                fs.host_ptr += aligned;
+                fs.dev_va += aligned;
+                fs.core_addr += static_cast<uint32_t>(aligned);
+                fs.bytes -= static_cast<uint32_t>(aligned);
+            }
+            total_used_ += aligned;
+            return s;
+        }
         Slab* target = nullptr;
         for (auto& sl : slabs_) {
             if (sl.cursor + aligned <= sl.cap) {
@@ -136,8 +162,35 @@ public:
         return s;
     }
 
+    // Returns one slice to the sorted coalescing free list (only when no launch reads it).
+    void release(const HostEcbSlice& s) noexcept {
+        if (!s.valid()) return;
+        total_used_ = (s.bytes <= total_used_) ? (total_used_ - s.bytes) : 0u;
+        auto pos    = std::lower_bound(free_slices_.begin(), free_slices_.end(), s.dev_va,
+                                       [](const HostEcbSlice& a, uint64_t va) { return a.dev_va < va; });
+        pos         = free_slices_.insert(pos, s);
+        // Merge with previous neighbor if contiguous.
+        if (pos != free_slices_.begin()) {
+            auto prev = std::prev(pos);
+            if (prev->host_ptr + prev->bytes == pos->host_ptr && prev->dev_va + prev->bytes == pos->dev_va &&
+                prev->core_addr + prev->bytes == pos->core_addr) {
+                prev->bytes += pos->bytes;
+                pos = free_slices_.erase(pos);
+                --pos;
+            }
+        }
+        // Merge with next neighbor if contiguous.
+        auto next = std::next(pos);
+        if (next != free_slices_.end() && pos->host_ptr + pos->bytes == next->host_ptr &&
+            pos->dev_va + pos->bytes == next->dev_va && pos->core_addr + pos->bytes == next->core_addr) {
+            pos->bytes += next->bytes;
+            free_slices_.erase(next);
+        }
+    }
+
     void rewind_slabs() noexcept {
         for (auto& sl : slabs_) sl.cursor = 0u;
+        free_slices_.clear();
         total_used_ = 0u;
     }
 
@@ -154,6 +207,7 @@ public:
         }
 #endif
         slabs_.clear();
+        free_slices_.clear();
         total_used_ = 0u;
         total_cap_  = 0u;
     }
@@ -173,6 +227,7 @@ public:
 
     size_t used_bytes() const noexcept { return total_used_; }
     size_t capacity_bytes() const noexcept { return total_cap_; }
+    size_t max_bytes() const noexcept { return max_bytes_; }
     size_t slab_count() const noexcept { return slabs_.size(); }
 
     // The card's chain pool budget (BANZ_CHAIN_POOL_BUDGET=1, else nullptr): each new host_shared slab is placed
@@ -303,7 +358,8 @@ private:
         return true;
     }
 
-    std::vector<Slab> slabs_;
+    std::vector<Slab>         slabs_;
+    std::vector<HostEcbSlice> free_slices_;
     ChainPoolBudget*   budget_ = nullptr;
     std::function<bool(size_t)>      cpu_room_;
     std::string                      last_refusal_;

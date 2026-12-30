@@ -119,6 +119,9 @@ pub struct MuseRecipe {
     pub reasoning_effort: Option<String>,
     /// YYYY-MM-DD; left out of the prompt when absent.
     pub current_date: Option<String>,
+    /// When true, strips caller "reasoning strength:" lines and always emits server strength.
+    #[serde(default, skip)]
+    pub lock_effort: bool,
 }
 
 impl Recipe for MuseRecipe {
@@ -126,7 +129,12 @@ impl Recipe for MuseRecipe {
         crate::recipe::params(params)
     }
     fn render(&self, request: &Value) -> Result<Prompt, Error> {
-        render::prompt(&crate::recipe::options("Muse", self, request)?, request)
+        let mut opts = crate::recipe::options("Muse", self, request)?;
+        opts.lock_effort = self.lock_effort;
+        if self.lock_effort {
+            opts.reasoning_effort = self.reasoning_effort.clone();
+        }
+        render::prompt(&opts, request)
     }
     fn create_parser(
         &self,

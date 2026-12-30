@@ -2,6 +2,24 @@
 
 All notable changes to `banz-gaudi2-engine` *(formerly `banz-f1-engine`)* are documented in this file.
 
+## [v1.6.1] - Production Fast-Path Hardening, Locked Reasoning Effort & Concurrent Vision Splice
+
+### Fixed
+- **Global Server-Side Reasoning Effort Lock (`--lock-reasoning-effort`, `dsv41/serve.rs`, `deepseek.rs`, `muse/render.rs`, `http_server.rs`, `muse_serve.rs`, `main.rs`):**
+  - Enforced an unconditional post-render thinking tail (`ASSISTANT + THINKING_START`) on DeepSeek when effort locking is enabled so single-message `system`, `developer`, `latest_reminder`, `latest_reminder + tools`, and trailing `assistant` turns cannot bypass thinking mode.
+  - Mapped `latest_reminder` to `system` when locked, stripped `task`/`wo_eos`/inline effort overrides, and preserved untouched indentation, YAML, and blank lines verbatim.
+  - Replaced quadratic directive scanning with single-pass O(N) output-stack strippers (`strip_dsv41_effort_line` and `strip_effort_line`) using Unicode `char::is_whitespace` so mixed NBSP/VT directives cannot survive normalization.
+- **Concurrent Vision Splicing Fix (`banz_decoder_serve.cpp`, `banz_mg_vision_hook.hpp`, `decoder_crew.cpp`, `decoder_rank.cpp`):**
+  - Added `DecoderCrew::step_picked_watched` so vision requests co-batched into greedy on-card pick steps always splice image embeddings.
+  - Added `StepWatch::stream_rows` passing the actual laid-out/padded row slice (`run.rows`) and firing layer `-1` splicing immediately before layer 0 `pre_mixer_norm`, fixing rare mixed-batch row-shift mis-indexing (16/16 single-card mixed-batch vision and 24/24 under 32-way chaos load).
+  - Removed unused `stream_maker` / `MakeStream` helper.
+- **Core Fast-Path Stability & CI Portability:** Includes all `banz-gaudi2-core v2.2.1` fixes (coalescing `HostEcbArena::release`, partial-staging leak cleanup, 16 MiB slabs, 78% proactive watermark, TP >= 2 `all_agree` retry sync, >64 MiB chain auto-splitting, `CardRoom::give_back`, and AVX-512 guard in `tests/test_core_stage_store.cpp`).
+
+### Verified
+- Strict high-concurrency soak (`soak_fastpath_deep`): PASS (`DS-LOCK-B1 14/14`, `MG-LOCK-B2 3/3`, `DS-PREFIX` 364.7 tok/s R3, `MG-PREFIX` 948.0 tok/s R3, 0 reruns, 0 fallbacks, 0 dropped chains, 0 errors).
+- 8-phase production chaos hammer (24-way DeepSeek, 32-way Muse, 32-way dual-model router, mid-stream disconnects, 16-way prompt stampedes, mixed Anthropic/OpenAI/tool calls, 1-token vs 12K-token co-batch, malformed 4xx inputs): PASS across all 8 phases (192/192 Muse with 24/24 vision, 96/96 DeepSeek with 12/12 vision, 64/64 front router, 0 HTTP 503s, 0 errors, 28.6 to 29.4 GiB free HBM/card).
+- Unit tests: 6 C++ suites (41,240+ checks, 0 failures) + `test_core_stage_store` (83/83) + Rust `resin-recipe` and `banz-f1-server` tests (0 failures).
+
 ## [v1.6.0] - `ds53` Record Silicon Champion (`570.1` 4K 16c, `90.4` 40K 1c), Wave-5 `DSpine2` Hardware Shuffle Fix, Bit-Exact FP4 KV + `MME_IDX=1` & Fused Router Tail Pruning
 
 ### Added

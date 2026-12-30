@@ -19,7 +19,7 @@ pub const THINKING_END: &str = "</think>";
 pub const DSML: &str = "｜DSML｜";
 pub const IMAGE: &str = "<｜deepseek_image｜>";
 const USER: &str = "<｜User｜>";
-const ASSISTANT: &str = "<｜Assistant｜>";
+pub const ASSISTANT: &str = "<｜Assistant｜>";
 const SYSTEM: &str = "<｜System｜>";
 const REMINDER: &str = "<｜latest_reminder｜>";
 
